@@ -18,6 +18,7 @@ set(SOURCES
     part_resources.cc
     pins.cc
     pins.h
+    replicate.cc
     xdc.cc
     xilinx.cc
     xilinx.h

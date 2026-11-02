@@ -135,6 +135,7 @@ struct XilinxImpl : HimbaechelAPI
     void init_database(Arch *arch) override;
 
     void init(Context *ctx) override;
+    void assign_cell_tags(); // the legality tags of every cell (tests call it directly)
 
     // Chipdb bel types that repeat their primitive name (RAMB18E1_RAMB18E1,
     // from prjxray's "<site type>_<bel name>" naming) bucket as the primitive,
@@ -330,6 +331,7 @@ struct XilinxImpl : HimbaechelAPI
     bool is_movable_bram(const CellInfo *ci) const;
     bool place_brams_by_group();
     void replace_around_brams();
+    void replicate_merged_ffs(); // replicate.cc
 
     delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;
@@ -340,7 +342,6 @@ struct XilinxImpl : HimbaechelAPI
     // Bel types (bel_type -> primitive name) whose chipdb name repeats the
     // primitive; lookups happen per cell on the placer's hot path.
     dict<IdString, IdString> primitive_bucket_for_bel_type;
-    void assign_cell_tags();
     void index_control_sets();
 };
 
