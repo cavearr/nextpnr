@@ -3056,6 +3056,13 @@ struct FasmBackend
                     name + (is_clkout_5_or_6 ? "_CLKOUT2_FRACTIONAL_DELAY_TIME[5:0]" : "_CLKOUT2_DELAY_TIME[5:0]");
             write_int_vector(delay_time_feature, delaytime, 6);
 
+            // An output using the dynamic fine phase shift has MX = 01 (Vivado 2024.1, measured
+            // for CLKFBOUT, CLKOUT0 and CLKOUT1; not measured for CLKOUT5/6, whose CLKOUT2 is
+            // the FRACTIONAL register).
+            const bool uses_fine_ps = str_or_default(ci->params, ctx->id(name + "_USE_FINE_PS"), "FALSE") == "TRUE";
+            if (!is_clkout_5_or_6 && uses_fine_ps)
+                write_bit(name + "_CLKOUT2_MX[0]");
+
             if (!is_clkout_5_or_6 && frac != 0) {
                 write_bit(name + "_CLKOUT2_FRAC_EN[0]", 1);
                 write_bit(name + "_CLKOUT2_FRAC_WF_R[0]", frac_wf_r);
@@ -3132,9 +3139,12 @@ struct FasmBackend
         // FILTREG1_RESERVED holds 0x8 (what Vivado programs for every MULT and
         // BANDWIDTH).  POWER_REG is 0x9900 when a fractional counter is in use or an
         // output is shifted by something other than half a VCO period (PHASE_MUX not
-        // a multiple of 4), 0x0100 otherwise.
+        // a multiple of 4), 0x0100 otherwise, and has 0x0099 too when an output uses the
+        // dynamic fine phase shift (CLKFBOUT/CLKOUTn_USE_FINE_PS): 0x0199, or 0x9999 with
+        // a fractional counter (Vivado 2024.1 on an XC7A200T).
         write_int_vector("FILTREG1_RESERVED[11:0]", 0x8, 12);
         bool needs_fractional_power = false;
+        bool uses_fine_phase_shift = false;
         for (const char *name : {"CLKFBOUT", "CLKOUT0", "CLKOUT1", "CLKOUT2", "CLKOUT3", "CLKOUT4", "CLKOUT5", "CLKOUT6"}) {
             const bool is_used = std::string(name) == "CLKFBOUT" || ci->getPort(ctx->id(name)) != nullptr;
             double divide;
@@ -3143,8 +3153,11 @@ struct FasmBackend
             const bool is_phase_off_half_cycle = counter.phasemux % 4 != 0;
             if (is_used && (is_fractional_divide || is_phase_off_half_cycle))
                 needs_fractional_power = true;
+            if (str_or_default(ci->params, ctx->id(std::string(name) + "_USE_FINE_PS"), "FALSE") == "TRUE")
+                uses_fine_phase_shift = true;
         }
-        write_int_vector("POWER_REG_POWER_REG_POWER_REG[15:0]", needs_fractional_power ? 0x9900 : 0x0100, 16);
+        const int power_reg = (needs_fractional_power ? 0x9900 : 0x0100) | (uses_fine_phase_shift ? 0x0099 : 0);
+        write_int_vector("POWER_REG_POWER_REG_POWER_REG[15:0]", power_reg, 16);
         write_bit("LOCKREG3_RESERVED[0]");
         write_int_vector("TABLE[9:0]", filter_lookup[clkfbout_mult - 1], 10);
         pop(2);
