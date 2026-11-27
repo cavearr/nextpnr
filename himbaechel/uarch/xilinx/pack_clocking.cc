@@ -606,9 +606,24 @@ void XC7Packer::pack_clocking()
 void XilinxImpl::route_clocks()
 {
     log_info("Routing global clocks...\n");
-    // Special pass for faster routing of global clock psuedo-net
-    for (auto &net : ctx->nets) {
-        NetInfo *clk_net = net.second.get();
+    // Special pass for faster routing of global clock psuedo-net.
+    //
+    // The arc from a PLL/MMCM to a BUFH goes through the HROW muxes the global clocks take to
+    // their leaves: routed by the main router after them, it could find all those muxes locked
+    // (LiteEth's A7 1000BASE-X PHY, its TX PLL on two BUFHs: "Failed to route arc ... to
+    // BUFHCE_X0Y0.I"). It is routed here, before the other clocks.
+    auto feeds_a_bufh = [&](const NetInfo *n) {
+        return n->users.entries() == 1 && (*n->users.begin()).cell->type == id_BUFHCE_BUFHCE &&
+               (*n->users.begin()).port == id_I;
+    };
+    std::vector<NetInfo *> clock_order;
+    for (auto &net : ctx->nets)
+        if (feeds_a_bufh(net.second.get()))
+            clock_order.push_back(net.second.get());
+    for (auto &net : ctx->nets)
+        if (!feeds_a_bufh(net.second.get()))
+            clock_order.push_back(net.second.get());
+    for (NetInfo *clk_net : clock_order) {
         if (!clk_net->driver.cell)
             continue;
 
@@ -628,6 +643,9 @@ void XilinxImpl::route_clocks()
         else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
                  clk_net->users.entries() == 1 &&
                  ((*clk_net->users.begin()).cell->type.in(id_BUFGCTRL, id_BUFCE_BUFCE, id_BUFGCE_DIV_BUFGCE_DIV)))
+            is_global = true;
+        else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
+                 feeds_a_bufh(clk_net))
             is_global = true;
         else if (clk_net->users.entries() == 1 &&
                  (*clk_net->users.begin()).cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
