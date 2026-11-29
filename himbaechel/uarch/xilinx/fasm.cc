@@ -3533,8 +3533,39 @@ struct FasmBackend
             for (int reg = 0x40; reg < 0x60; reg++) {
                 char name[8];
                 snprintf(name, sizeof(name), "INIT_%02X", reg);
-                const int64_t value = int_or_default(ci->params, ctx->id(name), 0);
-                if (value < 0 || value > 0xffff)
+                int64_t value = 0;
+                bool out_of_range = false;
+                auto found = ci->params.find(ctx->id(name));
+                const bool has_init_param = found != ci->params.end();
+                if (has_init_param) {
+                    const Property &prop = found->second;
+                    const bool is_string_param = prop.is_string;
+                    if (is_string_param) {
+                        try {
+                            size_t end = 0;
+                            value = std::stoll(prop.as_string(), &end, 0);
+                            const bool has_trailing_chars = end != prop.as_string().size();
+                            if (has_trailing_chars)
+                                log_error("XADC '%s': %s = '%s' is not an integer.\n", ci->name.c_str(ctx), name,
+                                          prop.as_string().c_str());
+                        } catch (const std::invalid_argument &) {
+                            log_error("XADC '%s': %s = '%s' is not an integer.\n", ci->name.c_str(ctx), name,
+                                      prop.as_string().c_str());
+                        } catch (const std::out_of_range &) {
+                            log_error("XADC '%s': %s = '%s' does not fit 16 bits.\n", ci->name.c_str(ctx), name,
+                                      prop.as_string().c_str());
+                        }
+                    } else {
+                        value = prop.as_int64();
+                        for (size_t i = 64; i < prop.str.size(); i++) {
+                            const bool high_bit_set = prop.str[i] == Property::S1;
+                            if (high_bit_set)
+                                out_of_range = true;
+                        }
+                    }
+                }
+                const bool invalid_init_value = out_of_range || value < 0 || value > 0xffff;
+                if (invalid_init_value)
                     log_error("XADC '%s': %s = %lld does not fit 16 bits.\n", ci->name.c_str(ctx), name,
                               (long long)value);
                 for (int bit = 0; bit < 16; bit++)
