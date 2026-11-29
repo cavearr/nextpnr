@@ -115,8 +115,9 @@ std::vector<int> kmeans(const std::vector<Pt> &pts, int k, std::vector<Pt> &cent
 
 void XilinxImpl::replicate_merged_ffs()
 {
-    if (ctx->args.options.count("replicate") &&
-        ctx->args.options.at("replicate").as<std::string>() == "off")
+    // Opt-in: -o replicate=on (or 1)
+    const std::string opt = ctx->args.options.count("replicate") ? ctx->args.options.at("replicate").as<std::string>() : "off";
+    if (opt == "off" || opt == "0")
         return;
     // named here, when the pass runs: not a constid, which would renumber every IdString made after it
     const IdString id_MERGED_EQUIV = ctx->id("MERGED_EQUIV");

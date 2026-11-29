@@ -85,7 +85,8 @@ po::options_description XilinxImpl::getUArchOptions()
                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
     specific.add_options()("replicate", po::value<std::string>(),
-                           "off: never split a flip-flop whose sinks the placement spread apart (replicate.cc)");
+                           "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
+                           "group of sinks, where that saves enough wire (replicate.cc; off by default)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");

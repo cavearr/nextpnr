@@ -622,6 +622,8 @@ TEST_F(XilinxReplicateTest, spread_flip_flop_is_split_towards_its_far_sinks)
         ctx->bindBel(b, sinks[i], STRENGTH_WEAK);
     }
 
+    ctx->args.options.insert(
+            std::make_pair(std::string("replicate"), po::variable_value(boost::any(std::string("on")), false)));
     xil->replicate_merged_ffs();
 
     CellInfo *copy = ctx->cells.count(ctx->id("ff$dup1")) ? ctx->cells.at(ctx->id("ff$dup1")).get() : nullptr;
