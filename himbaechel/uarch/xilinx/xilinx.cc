@@ -125,7 +125,8 @@ po::options_description XilinxImpl::getUArchOptions()
                            "on: before packing, remove the flip-flops, LUTs and carry chains whose outputs nothing reads "
                            "(off by default)");
     specific.add_options()("sparse-refine", po::value<std::string>(),
-                           "off: leave DSP and block RAM sites where the placer put them");
+                           "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
+                           "that shortens their nets most (off by default)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");

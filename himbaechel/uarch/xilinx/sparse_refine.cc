@@ -55,7 +55,10 @@ struct Box
 
 void XilinxImpl::refine_sparse_bels()
 {
-    if (ctx->args.options.count("sparse-refine") && ctx->args.options.at("sparse-refine").as<std::string>() == "off")
+    // Opt-in: -o sparse-refine=on (or 1)
+    const std::string opt =
+            ctx->args.options.count("sparse-refine") ? ctx->args.options.at("sparse-refine").as<std::string>() : "off";
+    if (opt == "off" || opt == "0")
         return;
     const int radius = 80;        // tiles, Manhattan, from the cell's current site
     const int max_passes = 8;
