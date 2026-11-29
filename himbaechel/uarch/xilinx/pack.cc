@@ -1797,8 +1797,10 @@ void XilinxImpl::pack()
     if (args.options.count("xdc")) {
         parse_xdc(args.options["xdc"].as<std::string>());
     }
-    const bool sweep_off = args.options.count("sweep") && args.options.at("sweep").as<std::string>() == "off";
-    if (!sweep_off)
+    // Opt-in (-o sweep=on): the pass names the cell types and attributes it looks for, and a new IdString
+    // before packing renumbers every one made after it
+    const std::string sweep = args.options.count("sweep") ? args.options.at("sweep").as<std::string>() : "off";
+    if (sweep != "off" && sweep != "0")
         sweep_unread_logic(ctx);
     resolve_user_bels();
     // The reference placement first for the cells that exist before packing
