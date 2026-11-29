@@ -124,6 +124,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("sweep", po::value<std::string>(),
                            "on: before packing, remove the flip-flops, LUTs and carry chains whose outputs nothing reads "
                            "(off by default)");
+    specific.add_options()("sparse-refine", po::value<std::string>(),
+                           "off: leave DSP and block RAM sites where the placer put them");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
@@ -1195,6 +1197,7 @@ void XilinxImpl::postPlace()
         log_info("timing-opt: radius %d tiles, %d rounds\n", cfg.radius, cfg.iterations);
         timing_opt(ctx, cfg);
     }
+    refine_sparse_bels();
     replicate_merged_ffs();
     fixup_placement();
     ctx->assignArchInfo();

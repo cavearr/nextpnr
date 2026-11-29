@@ -20,6 +20,7 @@ set(SOURCES
     place_metrics.cc
     pins.h
     replicate.cc
+    sparse_refine.cc
     xdc.cc
     xilinx.cc
     xilinx.h
