@@ -87,6 +87,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("arc-delays", po::value<std::string>(),
+                           "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("prerouted", po::value<std::string>(),
                            "before routing, give the nets named in this file the routes they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
@@ -1718,6 +1720,39 @@ void XilinxImpl::postRoute()
     }
     if (args.options.count("placement")) {
         write_placement(args.options["placement"].as<std::string>());
+    }
+    if (args.options.count("arc-delays")) {
+        // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>\t<setup slack, ns>"
+        // per connection (slack empty where the pin has none)
+        std::ofstream out(args.options["arc-delays"].as<std::string>());
+        TimingAnalyser arc_tmg(ctx);
+        arc_tmg.setup_only = true;
+        arc_tmg.with_clock_skew = true;
+        arc_tmg.setup();
+        for (auto &net : ctx->nets) {
+            NetInfo *ni = net.second.get();
+            if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+                continue;
+            auto bel_name = [&](BelId bel) {
+                try {
+                    return get_site_bel_name(bel).str(ctx);
+                } catch (assertion_failure &) {
+                    return std::string(ctx->nameOfBel(bel)); // a bel outside any site
+                }
+            };
+            for (auto &usr : ni->users) {
+                if (usr.cell->bel == BelId())
+                    continue;
+                out << ctx->nameOf(ni->driver.cell) << '\t' << bel_name(ni->driver.cell->bel) << '\t'
+                    << ctx->nameOf(usr.cell) << '\t' << usr.port.c_str(ctx) << '\t'
+                    << bel_name(usr.cell->bel) << '\t'
+                    << ctx->getDelayNS(ctx->getNetinfoRouteDelay(ni, usr)) << '\t';
+                delay_t arrival, slack;
+                if (arc_tmg.get_arrival_slack(CellPortKey(usr), arrival, slack))
+                    out << ctx->getDelayNS(slack);
+                out << '\n';
+            }
+        }
     }
 }
 
