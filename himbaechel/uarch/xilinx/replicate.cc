@@ -118,6 +118,8 @@ void XilinxImpl::replicate_merged_ffs()
     if (ctx->args.options.count("replicate") &&
         ctx->args.options.at("replicate").as<std::string>() == "off")
         return;
+    // named here, when the pass runs: not a constid, which would renumber every IdString made after it
+    const IdString id_MERGED_EQUIV = ctx->id("MERGED_EQUIV");
     const int copy_cost = 24;          // HPWL a copy has to save to be worth a flip-flop and a net
     const size_t min_sinks = 4;
     const int search_radius = 40;      // tiles around a cluster's centre to look for a free site

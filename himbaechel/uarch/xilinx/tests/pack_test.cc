@@ -583,7 +583,7 @@ TEST_F(XilinxReplicateTest, spread_flip_flop_is_split_towards_its_far_sinks)
     setup_nets();
     // the flip-flop, flagged as a merge of three
     CellInfo *ff = packed_ff("ff", n1);
-    ff->attrs[id_MERGED_EQUIV] = Property("ffb;ffc");
+    ff->attrs[ctx->id("MERGED_EQUIV")] = Property("ffb;ffc");
     NetInfo *q = ff->getPort(id_Q);
     // eight LUT sinks: four beside the flip-flop, four 120 tiles away
     BelId home = logic_bel("SLICE_X0Y0.AFF");
@@ -629,7 +629,7 @@ TEST_F(XilinxReplicateTest, spread_flip_flop_is_split_towards_its_far_sinks)
     EXPECT_EQ(copy->type, id_SLICE_FFX);
     EXPECT_EQ(copy->getPort(id_D), n1);
     EXPECT_EQ(copy->getPort(id_CK), clk);
-    EXPECT_EQ(copy->attrs.count(id_MERGED_EQUIV), size_t(0));
+    EXPECT_EQ(copy->attrs.count(ctx->id("MERGED_EQUIV")), size_t(0));
     ASSERT_NE(copy->bel, BelId());
     Loc cl = ctx->getBelLocation(copy->bel);
     EXPECT_GT(cl.x, (hl.x + far_x) / 2); // placed by the far group
