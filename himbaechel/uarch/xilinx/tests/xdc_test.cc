@@ -157,3 +157,35 @@ TEST_F(XilinxXdcTest, two_different_pulls_are_an_error)
                        "set_property PULLUP TRUE [get_ports sda]\n"),
                  log_execution_error_exception);
 }
+
+TEST_F(XilinxXdcTest, lowercase_pulltype_conflicts_with_pullup_true)
+{
+    CellInfo *sda = ctx->createCell(ctx->id("sda"), ctx->id("$nextpnr_iobuf"));
+    EXPECT_THROW(parse("set_property pulltype PULLDOWN [get_ports sda]\n"
+                       "set_property PULLUP TRUE [get_ports sda]\n"),
+                 log_execution_error_exception);
+    ASSERT_EQ(sda->attrs.count(ctx->id("PULLTYPE")), 1U);
+    EXPECT_EQ(sda->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLDOWN");
+}
+
+TEST_F(XilinxXdcTest, quoted_and_braced_pulltype_agree_with_pullup_true)
+{
+    CellInfo *a = ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_iobuf"));
+    CellInfo *b = ctx->createCell(ctx->id("b"), ctx->id("$nextpnr_iobuf"));
+    parse("set_property PULLUP TRUE [get_ports a]\n"
+          "set_property PULLTYPE \"pullup\" [get_ports a]\n"
+          "set_property pulltype {PULLUP} [get_ports b]\n"
+          "set_property PULLUP TRUE [get_ports b]\n");
+    EXPECT_EQ(a->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLUP");
+    EXPECT_EQ(b->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLUP");
+}
+
+TEST_F(XilinxXdcTest, conflicting_pulltype_does_not_overwrite_existing_pull)
+{
+    CellInfo *sda = ctx->createCell(ctx->id("sda"), ctx->id("$nextpnr_iobuf"));
+    EXPECT_THROW(parse("set_property PULLUP TRUE [get_ports sda]\n"
+                       "set_property PULLTYPE PULLDOWN [get_ports sda]\n"),
+                 log_execution_error_exception);
+    ASSERT_EQ(sda->attrs.count(ctx->id("PULLTYPE")), 1U);
+    EXPECT_EQ(sda->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLUP");
+}
