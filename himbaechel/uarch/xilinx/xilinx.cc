@@ -103,6 +103,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("timing-opt", po::value<std::string>(),
                            "after placing, the timing-driven placement optimisation on the critical paths: R[,N] moves a "
                            "cell up to R tiles, N rounds (default 30); off unless given");
+    specific.add_options()("sweep", po::value<std::string>(),
+                           "off: keep the flip-flops, LUTs and carry chains whose outputs nothing reads (removed by default)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
