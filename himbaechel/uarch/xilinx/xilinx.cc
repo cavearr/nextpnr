@@ -2118,8 +2118,42 @@ void XilinxImpl::assign_cell_tags()
             IdString variant = ctx->idf("%s_%s_%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP",
                                         read_sdp ? "RSDP" : "RTDP", write_mode_a, write_mode_b);
             ci->timing_index = ctx->get_cell_timing_idx(variant);
+        } else if (ci->type == id_DSP48E1_DSP48E1 && chipdb_has_dsp_variants()) {
+            // The multiplier or the adder alone, with the product combinational or in the P register (see
+            // the chipdb generator: only a chipdb made with --timing-cal and a "dsp48e1" table has them).
+            auto param_str = [&](const char *name) {
+                auto fnd = ci->params.find(ctx->id(name));
+                return fnd == ci->params.end() ? std::string() : (fnd->second.is_string ? fnd->second.as_string() : std::string());
+            };
+            const bool adder_only = param_str("USE_MULT") == "NONE";
+            const bool preg = int_or_default(ci->params, ctx->id("PREG"), 1) != 0;
+            const int idx = adder_only ? (preg ? dsp_variant_idx[2] : dsp_variant_idx[1]) : (preg ? dsp_variant_idx[0] : -1);
+            if (idx >= 0)
+                ci->timing_index = idx;
         }
     }
+}
+
+// Whether the chipdb carries the DSP48E1 timing variants (X_DSP_PREG, X_DSP_ADD, X_DSP_ADD_PREG), found by name
+// among its cell timings, so that a chipdb without them leaves the cell as it was and makes no new IdString.
+bool XilinxImpl::chipdb_has_dsp_variants()
+{
+    if (!dsp_variants_known) {
+        dsp_variants_known = true;
+        static const char *names[3] = {"X_DSP_PREG", "X_DSP_ADD", "X_DSP_ADD_PREG"};
+        for (int i = 0; i < 3; i++)
+            dsp_variant_idx[i] = -1;
+        if (ctx->speed_grade == nullptr)
+            return false;
+        const auto &types = ctx->speed_grade->cell_types;
+        for (int t = 0; t < types.ssize(); t++) {
+            const std::string &n = IdString(types[t].type_variant).str(ctx);
+            for (int i = 0; i < 3; i++)
+                if (n == names[i])
+                    dsp_variant_idx[i] = t;
+        }
+    }
+    return dsp_variant_idx[0] >= 0 || dsp_variant_idx[1] >= 0 || dsp_variant_idx[2] >= 0;
 }
 
 void XilinxImpl::index_control_sets()
