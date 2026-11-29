@@ -17,6 +17,7 @@ set(SOURCES
     pack_io.cc
     part_resources.cc
     pins.cc
+    place_metrics.cc
     pins.h
     xdc.cc
     xilinx.cc
