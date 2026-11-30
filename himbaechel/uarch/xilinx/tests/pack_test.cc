@@ -19,10 +19,12 @@
 
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
+#include "log.h"
 #include "nextpnr.h"
 #include "uarch/xilinx/pack.h"
 #include "uarch/xilinx/xilinx.h"
@@ -67,6 +69,16 @@ TEST_F(XilinxPackTest, pack_cfg_startupe2)
     EXPECT_EQ(ci->type, id_STARTUP_STARTUP);
     EXPECT_NE(ci->bel, BelId());
     EXPECT_EQ(ctx->getBelType(ci->bel), id_STARTUP_STARTUP);
+}
+
+TEST_F(XilinxPackTest, pack_cfg_xadc_takes_its_site)
+{
+    CellInfo *ci = ctx->createCell(ctx->id("xadc"), id_XADC);
+    XC7Packer p(ctx, xil);
+    p.pack_cfg();
+    EXPECT_EQ(ci->type, id_XADC_XADC);
+    ASSERT_NE(ci->bel, BelId());
+    EXPECT_EQ(ctx->getBelType(ci->bel), id_XADC_XADC);
 }
 
 TEST_F(XilinxPackTest, pack_cfg_bscane2_chain)
@@ -380,6 +392,21 @@ TEST_F(XilinxPackTestK325t, pack_io_pcie_retype_preplace)
     p.pack_gbs();
     EXPECT_NE(ci->bel, BelId());
     EXPECT_EQ(ctx->getBelType(ci->bel), id_PCIE_2_1_PCIE_2_1);
+}
+
+// The kintex7 database does not describe the XADC site yet. preplace_unique bound nothing, and the placer stopped
+// later with a message that did not say why; the packer says it now.
+TEST_F(XilinxPackTestK325t, pack_cfg_xadc_without_a_site_in_the_chipdb_is_an_error)
+{
+    CellInfo *ci = ctx->createCell(ctx->id("xadc"), id_XADC);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    EXPECT_THROW(p.pack_cfg(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(ci->bel, BelId());
+    EXPECT_EQ(errors.str(),
+              "ERROR: XADC 'xadc': the chipdb of xc7k325tffg676-1 has no XADC_XADC site, so it cannot be placed\n");
 }
 
 // Helper: a RAMB36E1 as yosys emits it for a single-port-width memory.
