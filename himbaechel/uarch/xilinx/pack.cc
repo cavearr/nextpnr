@@ -1731,7 +1731,8 @@ void XilinxPacker::pack_inverters()
 // Logic nothing reads.  A mapped netlist can carry flip-flops, LUTs and carry chains whose outputs reach no
 // port and no primitive that is not plain logic (a register bank a parameter left unused, a duplicated
 // register that lost its loads): on legend64 959 cells, which Vivado's opt_design removes and nextpnr placed,
-// routed and timed.  -o sweep=off keeps them; a KEEP or DONT_TOUCH attribute keeps a cell and what feeds it.
+// routed and timed.  -o sweep=on removes them (off by default); a KEEP or DONT_TOUCH attribute on a cell, or on
+// the net it drives, keeps the cell and what feeds it.
 static void sweep_unread_logic(Context *ctx)
 {
     pool<IdString> plain_logic;

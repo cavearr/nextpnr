@@ -21,9 +21,8 @@ the score ranks placements; it is not a slack.
         NAME=placement.json NAME=vivado:cell_sites.txt ...
 
 Registers nothing reads -- whose outputs, through plain logic, reach no port and no
-other primitive -- are left out of the cones: nextpnr's packer removes them (its
-"Removed N cells nothing reads" line, -o sweep=off to keep them), as Vivado's
-opt_design does, so they have no read path to score and their absence from a
+other primitive -- are left out of the cones: nextpnr's packer removes them with -o sweep=on (its
+"Removed N cells nothing reads" line; off by default), as Vivado's opt_design does, so they have no read path to score and their absence from a
 placement is not an omission.
 
 A nextpnr placement is its -o placement=... JSON; a Vivado one is "cell site"
