@@ -468,25 +468,30 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             forward = timing_file.tile_pip(tile.tile_type(), src, dst, xray)
             backward = timing_file.tile_pip(tile.tile_type(), dst, src, xray) if pip.is_bidi() else forward
         else:
-            tcls = timing_pip_classs(pip)
-            ccls = cal_wire_class(dst) if TIMING_CAL is not None else None
-            sc, pu = cal_scale(ccls), cal_per_use(ccls)
-            if sc or pu: tcls = f"{tcls}_cal{ccls}"
-            if tcls not in seen_pip_timings:
-                delay = TimingValue(int(pip.min_delay()*1000), int(pip.max_delay()*1000)) # ps
-                out_res = TimingValue(int(pip.resistance())) # ohms
-                if sc:
-                    delay = cal_tv(pip.min_delay()*1000*sc[0], pip.max_delay()*1000*sc[1])
-                    out_res = TimingValue(int(pip.resistance()*sc[1]))
-                elif pu:
-                    delay = cal_tv(pu[0], pu[1])
-                ch.timing.set_pip_class(f"DEFAULT", tcls,
-                    delay=delay,
-                    in_cap=TimingValue(int(pip.capacitance()*1000)), # aF
-                    out_res=out_res,
-                    is_buffered=pip.is_buffered())
-                seen_pip_timings.add(tcls)
-            forward = backward = tcls
+            def pip_timing_class(to_wire):
+                # with --timing-cal, a pip's class is that of the wire it drives: a bidirectional pip's two
+                # directions are priced each by its own destination
+                tcls = timing_pip_classs(pip)
+                ccls = cal_wire_class(to_wire) if TIMING_CAL is not None else None
+                sc, pu = cal_scale(ccls), cal_per_use(ccls)
+                if sc or pu: tcls = f"{tcls}_cal{ccls}"
+                if tcls not in seen_pip_timings:
+                    delay = TimingValue(int(pip.min_delay()*1000), int(pip.max_delay()*1000)) # ps
+                    out_res = TimingValue(int(pip.resistance())) # ohms
+                    if sc:
+                        delay = cal_tv(pip.min_delay()*1000*sc[0], pip.max_delay()*1000*sc[1])
+                        out_res = TimingValue(int(pip.resistance()*sc[1]))
+                    elif pu:
+                        delay = cal_tv(pu[0], pu[1])
+                    ch.timing.set_pip_class(f"DEFAULT", tcls,
+                        delay=delay,
+                        in_cap=TimingValue(int(pip.capacitance()*1000)), # aF
+                        out_res=out_res,
+                        is_buffered=pip.is_buffered())
+                    seen_pip_timings.add(tcls)
+                return tcls
+            forward = pip_timing_class(dst)
+            backward = pip_timing_class(src) if pip.is_bidi() else forward
         rt = PIP_CFG_ROUTETHRU if pip.is_route_thru() else 0
         # Route-thru pips are not tile config bits at all (they borrow a site
         # bel), so the segbits/ppips test does not apply to them.
@@ -658,7 +663,8 @@ def main():
                         "per physical LUT pin stage costs (see TIMING_CAL above)", type=str)
     args = parser.parse_args()
     # --timing-cal corrects X-Ray's delays; a --timing directory replaces them
-    assert not (args.timing and args.timing_cal), "--timing-cal applies to X-Ray's delays, not to a --timing directory"
+    if args.timing and args.timing_cal:
+        parser.error("--timing-cal applies to X-Ray's delays, not to a --timing directory: give one or the other")
     global TIMING_CAL
     if args.timing_cal:
         import json
