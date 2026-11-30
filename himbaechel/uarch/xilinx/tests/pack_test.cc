@@ -83,6 +83,33 @@ TEST_F(XilinxPackTest, pack_cfg_bscane2_chain)
     EXPECT_EQ(xil->get_site_name(xil->get_bel_site(ci->bel)), ctx->id("BSCAN_X0Y1"));
 }
 
+TEST_F(XilinxPackTest, pack_cfg_icape2_takes_icap_x0y1)
+{
+    // An unplaced ICAPE2 is bound to ICAP_X0Y1, the site Vivado uses: on ICAP_X0Y0,
+    // the first free site, the port does not answer (IDCODE reads 0).
+    CellInfo *ci = ctx->createCell(ctx->id("icap"), id_ICAPE2);
+    XC7Packer p(ctx, xil);
+    p.pack_cfg();
+    EXPECT_EQ(ci->type, id_ICAP_ICAP);
+    ASSERT_NE(ci->bel, BelId());
+    EXPECT_EQ(xil->get_site_name(xil->get_bel_site(ci->bel)), ctx->id("ICAP_X0Y1"));
+}
+
+TEST_F(XilinxPackTest, pack_cfg_icape2_pinned_to_icap_x0y0_keeps_it)
+{
+    // A design that pins the site keeps it.
+    BelId x0y0;
+    for (auto bel : ctx->getBels())
+        if (ctx->getBelType(bel) == id_ICAP_ICAP && xil->get_site_name(xil->get_bel_site(bel)) == ctx->id("ICAP_X0Y0"))
+            x0y0 = bel;
+    ASSERT_NE(x0y0, BelId());
+    CellInfo *ci = ctx->createCell(ctx->id("icap"), id_ICAPE2);
+    ctx->bindBel(x0y0, ci, STRENGTH_USER);
+    XC7Packer p(ctx, xil);
+    p.pack_cfg();
+    EXPECT_EQ(ci->bel, x0y0);
+}
+
 TEST_F(XilinxPackTest, pack_cfg_bscane2_two_chains_do_not_share_a_site)
 {
     // The design that showed the bug: a JTAG clock controller on one chain
