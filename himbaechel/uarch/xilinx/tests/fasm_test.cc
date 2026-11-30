@@ -166,3 +166,73 @@ TEST_F(XilinxFasmTest, a_tile_with_nothing_bound_writes_no_outmux)
     const std::string fasm = write_fasm();
     EXPECT_EQ(fasm.find(xil->tile_name(tile) + ".SLICEL_X0."), std::string::npos) << fasm;
 }
+
+// The XADC's registers INIT_40..5F and its clock inversions, as the writer reads them from the parameters
+class XilinxFasmXadcTest : public XilinxFasmTest
+{
+  protected:
+    void SetUp() override
+    {
+        XilinxFasmTest::SetUp();
+        xadc = ctx->createCell(ctx->id("xadc"), id_XADC_XADC);
+        for (BelId bel : ctx->getBels()) {
+            const bool is_the_xadc_site = ctx->getBelType(bel) == id_XADC_XADC;
+            if (is_the_xadc_site) {
+                ctx->bindBel(bel, xadc, STRENGTH_LOCKED);
+                break;
+            }
+        }
+    }
+
+    // The INIT_40 bits the FASM sets, as a number
+    int written_init_40() const
+    {
+        const std::string fasm = write_fasm();
+        const std::string feature = xil->tile_name(xadc->bel.tile) + ".XADC.INIT_40[";
+        int value = 0;
+        for (int bit = 0; bit < 16; bit++) {
+            const bool is_set = fasm.find(feature + std::to_string(bit) + "]") != std::string::npos;
+            if (is_set)
+                value |= 1 << bit;
+        }
+        return value;
+    }
+
+    CellInfo *xadc = nullptr;
+};
+
+TEST_F(XilinxFasmXadcTest, init_given_as_a_number_is_written)
+{
+    ASSERT_NE(xadc->bel, BelId());
+    xadc->params[ctx->id("INIT_40")] = Property(0x9000, 16);
+    EXPECT_EQ(written_init_40(), 0x9000);
+    xadc->params[ctx->id("INIT_40")] = Property(0x1234, 32);
+    EXPECT_EQ(written_init_40(), 0x1234);
+}
+
+// Vivado reads X and Z bits as 0, without a word; the writer stops instead of writing a value the design did not
+// give.
+TEST_F(XilinxFasmXadcTest, init_or_inversion_with_x_or_z_bits_is_an_error)
+{
+    for (const char *bits : {"1001xxxx00000000", "10010000zzzz0000"}) {
+        xadc->params[ctx->id("INIT_40")] = Property::from_string(bits);
+        EXPECT_THROW(write_fasm(), log_execution_error_exception) << bits;
+    }
+    xadc->params.erase(ctx->id("INIT_40"));
+    xadc->params[ctx->id("IS_DCLK_INVERTED")] = Property::from_string("x");
+    EXPECT_THROW(write_fasm(), log_execution_error_exception);
+}
+
+// yosys writes a Verilog string as it is, and Vivado binds it to this 16-bit parameter by its last two characters
+// read as hex ("0123" is 16'h0023). The writer read it with std::stoll in base 0: "9000" as 9000, "0123" as octal.
+TEST_F(XilinxFasmXadcTest, init_given_as_a_string_is_an_error)
+{
+    for (const char *text : {"9000", "0x9000", "0123", "16'h9000"}) {
+        xadc->params[ctx->id("INIT_40")] = Property(std::string(text));
+        EXPECT_THROW(write_fasm(), log_execution_error_exception) << text;
+    }
+    // a string of 0s and 1s comes with a space at the end, which marks it as a string
+    xadc->params[ctx->id("INIT_40")] = Property::from_string("1010 ");
+    ASSERT_TRUE(xadc->params.at(ctx->id("INIT_40")).is_string);
+    EXPECT_THROW(write_fasm(), log_execution_error_exception);
+}
