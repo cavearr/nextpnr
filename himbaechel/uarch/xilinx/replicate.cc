@@ -221,11 +221,19 @@ void XilinxImpl::replicate_merged_ffs()
         for (int c = 0; c < best_k; c++) {
             if (c == keep || size[c] == 0)
                 continue;
-            n++;
+            // the next number whose cell and net names are both free (a netlist may have either already)
+            do
+                n++;
+            while (ctx->cells.count(ctx->idf("%s$dup%d", ci->name.c_str(ctx), n)) ||
+                   ctx->nets.count(ctx->idf("%s$dup%d$Q", ci->name.c_str(ctx), n)) ||
+                   ctx->net_aliases.count(ctx->idf("%s$dup%d$Q", ci->name.c_str(ctx), n)));
             CellInfo *copy = ctx->createCell(ctx->idf("%s$dup%d", ci->name.c_str(ctx), n), id_SLICE_FFX);
             copy->params = ci->params;
             copy->attrs = ci->attrs;
             copy->attrs.erase(id_MERGED_EQUIV);
+            // a new cell: a BEL the original was pinned to does not name the copy (such an original is bound at
+            // STRENGTH_USER and not a candidate, so this is only defensive)
+            copy->attrs.erase(id_BEL);
             copy->region = ci->region; // a copy keeps to the original's floorplan
             for (auto &port : ci->ports) {
                 if (port.second.type == PORT_OUT)
@@ -334,6 +342,7 @@ void XilinxImpl::replicate_merged_ffs()
             }
             for (CellInfo *drv : drivers)
                 notifyBelChange(drv->bel, drv);
+            ctx->net_aliases.erase(nq->name); // createNet made it its own alias
             ctx->nets.erase(nq->name);
             ctx->cells.erase(copy_name);
             undone++;
