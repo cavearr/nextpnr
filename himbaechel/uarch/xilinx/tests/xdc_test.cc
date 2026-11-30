@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
 #include "log.h"
@@ -188,4 +189,49 @@ TEST_F(XilinxXdcTest, conflicting_pulltype_does_not_overwrite_existing_pull)
                  log_execution_error_exception);
     ASSERT_EQ(sda->attrs.count(ctx->id("PULLTYPE")), 1U);
     EXPECT_EQ(sda->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLUP");
+}
+
+// Vivado reads {TRUE}, "TRUE" and TRUE as one value. A value that kept its braces or quotes read as another
+// one: DIFF_TERM {TRUE} as false, so the pair had no termination; PACKAGE_PIN "E3" as a package pin named "E3".
+TEST_F(XilinxXdcTest, braced_quoted_and_bare_values_are_the_same_value)
+{
+    const std::vector<std::string> ports = {"braced", "quoted", "bare", "in_a_dict"};
+    for (const std::string &port : ports)
+        ctx->createCell(ctx->id(port), ctx->id("$nextpnr_ibuf"));
+    parse("set_property DIFF_TERM {TRUE} [get_ports braced]\n"
+          "set_property IOSTANDARD {LVDS_25} [get_ports braced]\n"
+          "set_property PACKAGE_PIN {E3} [get_ports braced]\n"
+          "set_property DIFF_TERM \"TRUE\" [get_ports quoted]\n"
+          "set_property IOSTANDARD \"LVDS_25\" [get_ports quoted]\n"
+          "set_property PACKAGE_PIN \"E3\" [get_ports quoted]\n"
+          "set_property DIFF_TERM TRUE [get_ports bare]\n"
+          "set_property IOSTANDARD LVDS_25 [get_ports bare]\n"
+          "set_property PACKAGE_PIN E3 [get_ports bare]\n"
+          "set_property -dict {DIFF_TERM {TRUE} IOSTANDARD \"LVDS_25\" PACKAGE_PIN E3} [get_ports in_a_dict]\n");
+    for (const std::string &port : ports) {
+        const CellInfo *cell = ctx->cells.at(ctx->id(port)).get();
+        EXPECT_EQ(cell->attrs.at(ctx->id("DIFF_TERM")).as_string(), "TRUE") << port;
+        EXPECT_EQ(cell->attrs.at(ctx->id("IOSTANDARD")).as_string(), "LVDS_25") << port;
+        EXPECT_EQ(cell->attrs.at(ctx->id("PACKAGE_PIN")).as_string(), "E3") << port;
+        EXPECT_EQ(cell->attrs.at(ctx->id("LOC")).as_string(), "E3") << port;
+    }
+}
+
+// A value in braces is one word, spaces and all: LOCK_PINS takes a list. In a -dict it was split at the spaces,
+// and the dictionary had an odd number of words.
+TEST_F(XilinxXdcTest, a_braced_value_with_spaces_is_kept_whole)
+{
+    CellInfo *a = ctx->createCell(ctx->id("lut_a"), ctx->id("LUT2"));
+    CellInfo *b = ctx->createCell(ctx->id("lut_b"), ctx->id("LUT2"));
+    parse("set_property LOCK_PINS {I0:A6 I1:A5} [get_cells lut_a]\n"
+          "set_property -dict {LOCK_PINS {I0:A6 I1:A5}} [get_cells lut_b]\n");
+    EXPECT_EQ(a->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+    EXPECT_EQ(b->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
+TEST_F(XilinxXdcTest, a_value_with_an_unbalanced_quote_is_an_error)
+{
+    CellInfo *p = ctx->createCell(ctx->id("p"), ctx->id("$nextpnr_ibuf"));
+    EXPECT_THROW(parse("set_property IOSTANDARD \"LVDS_25 [get_ports p]\n"), log_execution_error_exception);
+    EXPECT_EQ(p->attrs.count(ctx->id("IOSTANDARD")), 0U);
 }

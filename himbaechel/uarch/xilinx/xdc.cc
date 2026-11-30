@@ -347,7 +347,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 num_errors++;
                 goto nextline;
             } else if (arguments.at(1) == "-dict") {
-                std::vector<std::string> dict_args = split_to_args(strip_quotes(arguments.at(2)), false);
+                // a Tcl list: a value in braces or quotes is one word, spaces and all
+                std::vector<std::string> dict_args = tcl_words(strip_quotes(arguments.at(2)));
                 if ((dict_args.size() % 2) != 0) {
                     log_nonfatal_error("expected an even number of argument for dictionary (on line %d)\n", lineno);
                     num_errors++;
@@ -360,6 +361,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             } else {
                 arg_pairs.emplace_back(std::move(arguments.at(1)), std::move(arguments.at(2)));
             }
+            // Vivado reads {TRUE}, "TRUE" and TRUE as one value. Kept with its braces or quotes, a value
+            // read as another one: DIFF_TERM {TRUE} as false, PACKAGE_PIN "E3" as a package pin named "E3".
+            for (auto &pair : arg_pairs)
+                pair.second = strip_quotes(pair.second);
             // Warning : ug835 has lowercase example, so probably supporting lowercase too is needed
             if (arg_pairs.size() == 1 && arg_pairs.front().first == "INTERNAL_VREF") { // get_iobanks not supported
                 log_warning("INTERNAL_VREF isn't supported, ignoring (on line %d)\n", lineno);
@@ -405,9 +410,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 // misses are reported (verbose-only) inside get_cells now
                 dest.insert(dest.end(), dest_loc.begin(), dest_loc.end());
             }
-            auto normalize_pull_value = [&](const std::string &raw) {
-                return raw.empty() ? std::string() : boost::algorithm::to_upper_copy(strip_quotes(raw));
-            };
+            auto normalize_pull_value = [](const std::string &raw) { return boost::algorithm::to_upper_copy(raw); };
             for (auto c : dest) {
                 for (const auto &pair : arg_pairs) {
                     if (ctx->debug)
