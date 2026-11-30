@@ -142,19 +142,24 @@ void XilinxImpl::pr_window_index_nets()
 
 bool XilinxImpl::pr_window_net(const NetInfo *net) const { return pr_window_net_class(net) != 0; }
 
-bool XilinxImpl::checkPipAvailForNet(PipId pip, const NetInfo *net) const
+// checkPipAvailForNet (xilinx.h) with a window: a static net keeps out of it, a net wholly inside keeps in it
+bool XilinxImpl::pr_window_pip_avail(PipId pip, const NetInfo *net) const
 {
-    if (is_pip_unavail(pip))
+    const bool pip_is_in_the_window = prw_tile[pip.tile] != 0;
+    const int cls = pr_window_net_class(net);
+    if (pip_is_in_the_window && cls == 0)
         return false;
-    if (prw_active && net != nullptr) {
-        const bool pip_is_in_the_window = prw_tile[pip.tile] != 0;
-        const int cls = pr_window_net_class(net);
-        if (pip_is_in_the_window && cls == 0)
-            return false;
-        if (!pip_is_in_the_window && cls == 2)
-            return false;
-    }
+    if (!pip_is_in_the_window && cls == 2)
+        return false;
     return true;
+}
+
+// checkPipAvail (xilinx.h) with -o pr-reserve: a pip onto a reserved wire or off it.  Both ends, so that router2
+// treats the wire as its own setup would treat an unavailable one: its backward search steps to a pip's source
+// wire, and is_wire_undriveable follows checkPipAvail.
+bool XilinxImpl::pr_reserve_pip_blocked(PipId pip) const
+{
+    return prw_reserved_wires.count(ctx->getPipDstWire(pip)) || prw_reserved_wires.count(ctx->getPipSrcWire(pip));
 }
 
 // -o pr-reserve=<file>: one bel name per line; the wire on each bel's pin
@@ -190,11 +195,12 @@ void XilinxImpl::pr_window_reserve()
         if (bound != nullptr)
             log_error("-o pr-reserve: wire %s of bel '%s' is already used by net '%s'\n", ctx->nameOfWire(w),
                       line.c_str(), bound->name.c_str(ctx));
-        // withheld through checkWireAvail rather than bound to a net: a
-        // driverless net with wires trips router1's final check
+        // withheld through checkWireAvail and checkPipAvail (no pip leads onto it or off it) rather than bound to
+        // a net: a driverless net with wires trips router1's final check
         if (prw_reserved_wires.insert(w).second)
             n++;
     }
+    prw_has_reserved = !prw_reserved_wires.empty();
     log_info("PR window: %d wires reserved from %s\n", n, path.c_str());
 }
 
