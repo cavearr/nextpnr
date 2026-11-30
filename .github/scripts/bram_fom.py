@@ -39,8 +39,10 @@ def load_netlist(path):
     return top["cells"]
 
 
-PLAIN_LOGIC = {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "FDRE", "FDSE", "FDCE", "FDPE", "MUXF7",
-               "MUXF8", "CARRY4", "MUXCY", "XORCY", "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D"}
+PLAIN_LOGIC = {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "LUT6_2", "INV", "FDRE", "FDSE", "FDCE", "FDPE",
+               "FDRE_1", "FDSE_1", "FDCE_1", "FDPE_1", "MUXF7", "MUXF8", "CARRY4", "MUXCY", "XORCY", "RAM32X1S",
+               "RAM32X1D", "RAM64X1S", "RAM64X1D", "RAM128X1S", "RAM128X1D", "RAM256X1S", "RAM256X1D", "RAM512X1S",
+               "RAM512X1D", "RAM32M", "RAM64M"}
 KEEP_ATTRS = ("KEEP", "keep", "DONT_TOUCH", "dont_touch")
 
 
