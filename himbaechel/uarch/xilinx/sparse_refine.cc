@@ -133,12 +133,13 @@ void XilinxImpl::refine_sparse_bels()
             };
             Loc here = ctx->getBelLocation(ci->bel);
             const int64_t cost_here = cost_at(here);
-            BelId best;
-            int64_t best_cost = cost_here;
             auto &candidates = free_bels[ci->type];
             // a cell constrained to a region (a clock region, a macro
             // region, a pblock) stays in it
             const Region *region = ci->region;
+            // every improving site, cheapest first (in candidate order among equals): one the tile's rules
+            // refuse gives way to the next
+            std::vector<std::pair<int64_t, BelId>> better;
             for (BelId bel : candidates) {
                 if (region != nullptr && region->constr_bels && !region->bels.count(bel))
                     continue;
@@ -146,19 +147,29 @@ void XilinxImpl::refine_sparse_bels()
                 if (std::abs(l.x - here.x) + std::abs(l.y - here.y) > radius)
                     continue;
                 int64_t c = cost_at(l);
-                if (c < best_cost) {
-                    best_cost = c;
-                    best = bel;
+                if (c < cost_here)
+                    better.emplace_back(c, bel);
+            }
+            std::stable_sort(better.begin(), better.end(),
+                             [](const std::pair<int64_t, BelId> &a, const std::pair<int64_t, BelId> &b) {
+                                 return a.first < b.first;
+                             });
+            BelId old = ci->bel, best;
+            int64_t best_cost = cost_here;
+            for (auto &cand : better) {
+                ctx->unbindBel(ci->bel);
+                ctx->bindBel(cand.second, ci, STRENGTH_WEAK);
+                if (ctx->isBelLocationValid(cand.second)) {
+                    best = cand.second;
+                    best_cost = cand.first;
+                    break;
                 }
             }
-            if (best == BelId())
-                continue;
-            BelId old = ci->bel;
-            ctx->unbindBel(old);
-            ctx->bindBel(best, ci, STRENGTH_WEAK);
-            if (!ctx->isBelLocationValid(best)) {
-                ctx->unbindBel(best);
-                ctx->bindBel(old, ci, STRENGTH_WEAK);
+            if (best == BelId()) {
+                if (ci->bel != old) {
+                    ctx->unbindBel(ci->bel);
+                    ctx->bindBel(old, ci, STRENGTH_WEAK);
+                }
                 continue;
             }
             // the vacated bel becomes a candidate, the taken one stops being one
