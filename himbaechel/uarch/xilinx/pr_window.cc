@@ -256,6 +256,18 @@ void XilinxImpl::pr_window_constrain_cells()
 // the window build must then drive or consume every one of its nodes.
 void XilinxImpl::pr_window_report()
 {
+    // -o pr-reserve, with or without a window: no route may have taken a withheld wire (a prerouted net or a
+    // hold-fix detour binds wires without the router's check)
+    int reserved_taken = 0;
+    for (WireId w : prw_reserved_wires) {
+        NetInfo *bound = ctx->getBoundWireNet(w);
+        if (bound == nullptr)
+            continue;
+        log_warning("PR window: reserved wire %s is used by net '%s'\n", ctx->nameOfWire(w), bound->name.c_str(ctx));
+        reserved_taken++;
+    }
+    if (reserved_taken != 0)
+        log_error("PR window: %d reserved wire(s) used by a net; they carry static signals\n", reserved_taken);
     if (!prw_active)
         return;
     pr_window_index_nets(); // the verdict below is on the final connectivity
@@ -347,6 +359,35 @@ void XilinxImpl::pr_window_report()
             log_info("PR window: net '%s' crosses %s at %s (consumed by %s)\n", ni->name.c_str(ctx), dir, name.c_str(),
                      ctx->nameOfPip(p));
             lines.push_back(line);
+        }
+        // A sink on the driver's own node (no pip between them) on the other side of the boundary: the node
+        // itself is the crossing.  The source node is the bound wire without a pip.
+        const bool driver_placed = ni->driver.cell != nullptr && ni->driver.cell->bel != BelId();
+        for (auto &w : ni->wires) {
+            if (!driver_placed || w.second.pip != PipId())
+                continue;
+            const bool driver_inside = prw_tile[ni->driver.cell->bel.tile] != 0;
+            for (auto bp : ctx->getWireBelPins(w.first)) {
+                const CellInfo *c = ctx->getBoundBelCell(bp.bel);
+                if (c == nullptr || c == ni->driver.cell || (prw_tile[bp.bel.tile] != 0) == driver_inside)
+                    continue;
+                bool is_a_sink = false;
+                for (auto &port : c->ports)
+                    is_a_sink |= port.second.type == PORT_IN && port.second.net == ni;
+                if (!is_a_sink)
+                    continue;
+                const bool sink_inside = !driver_inside;
+                const char *dir = sink_inside ? "in" : "out";
+                (sink_inside ? ins : outs)++;
+                std::string name = real_wire_name(w.first);
+                std::string line = stringf("%s\t%s\t%s", ni->name.c_str(ctx), dir, name.c_str());
+                if (seen_lines.count(line))
+                    continue;
+                seen_lines.insert(line);
+                log_info("PR window: net '%s' crosses %s at %s (driver and sink on one node)\n", ni->name.c_str(ctx),
+                         dir, name.c_str());
+                lines.push_back(line);
+            }
         }
         const bool net_crosses = ins + outs > 0;
         if (net_crosses)

@@ -135,7 +135,8 @@ static bool detour_arc(Context *ctx, NetInfo *net, WireId sink_wire, delay_t ext
     };
     auto usable = [&](WireId w) {
         NetInfo *b = ctx->getBoundWireNet(w);
-        return b == nullptr || b == net; // free, or already ours (the branch/tree)
+        // already ours (the branch/tree), or free and not withheld by the arch (-o pr-reserve)
+        return b == net || (b == nullptr && ctx->checkWireAvail(w));
     };
 
     // Dijkstra backwards from the sink over uphill pips: distT[w] = cheapest
@@ -582,6 +583,9 @@ void XilinxImpl::fixup_hold()
 
             NetInfo *buf_out = ctx->createNet(ctx->idf("%s$holdbuf%d$net", net->name.c_str(ctx), total_buffers));
             CellInfo *buf = ctx->createCell(ctx->idf("%s$holdbuf%d", net->name.c_str(ctx), total_buffers), id_SLICE_LUTX);
+            // -o pr-window: the buffer is on the sink's side of the boundary, whatever the net is called
+            if (prw_active && pr_window_cell(sink))
+                prw_cells.insert(buf->name);
             buf->addInput(id_A1);
             buf->addOutput(id_O6);
             // Present the cell as a packed LUT1 identity buffer, exactly as the

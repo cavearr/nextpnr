@@ -1355,6 +1355,14 @@ void XilinxImpl::preRoute()
     find_source_sink_locs();
     pr_window_reserve();
     pr_window_index_nets();
+    if (prw_active) {
+        // the window's net-class rules are in checkPipAvailForNet, which router1 does not ask
+        std::string router = str_or_default(ctx->settings, ctx->id("router"), "default");
+        if (router == "default")
+            router = getDefaultRouter();
+        if (router != "router2")
+            log_error("-o pr-window needs router2 (--router router2), not %s\n", router.c_str());
+    }
     route_clocks();
     apply_prerouted();
 }
@@ -1704,13 +1712,14 @@ bool XilinxImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString 
 
 void XilinxImpl::postRoute()
 {
-    pr_window_report();
     // Insert feedthrough buffers on hold-violating arcs and reroute, before
     // routing is finalised and FASM is written.  No-op unless -o hold-fix.
     fixup_hold();
     // Again: the hold-fix buffers are LUT cells, and FASM is written next.
     check_part_limits();
     fixup_routing();
+    // -o pr-window: the crossings of the final routing, after hold-fix and the LUT input re-binding
+    pr_window_report();
     ctx->assignArchInfo();
     // The router's own timing report came before fixup_routing moved the permuted LUT inputs to their physical pins and
     // re-bound their routes, so it used estimates for them; analyse again, so the logged Fmax and --report agree with
