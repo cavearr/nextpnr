@@ -34,9 +34,16 @@ import argparse, collections, json, os, re, statistics
 
 
 def load_netlist(path):
+    """The top module's cells, and the bits whose drivers are kept whatever reads them: the
+    output and inout ports (nextpnr makes a cell of each, which is not plain logic) and
+    the nets with a keep attribute."""
     mods = json.load(open(path))["modules"]
     top = max(mods.values(), key=lambda m: len(m["cells"]))
-    return top["cells"]
+    kept = [b for p in top.get("ports", {}).values() if p.get("direction") in ("output", "inout")
+            for b in p.get("bits", [])]
+    kept += [b for n in top.get("netnames", {}).values() if any(k in n.get("attributes", {}) for k in KEEP_ATTRS)
+             for b in n.get("bits", [])]
+    return top["cells"], {b for b in kept if not isinstance(b, str)}
 
 
 PLAIN_LOGIC = {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "LUT6_2", "INV", "FDRE", "FDSE", "FDCE", "FDPE",
@@ -46,9 +53,10 @@ PLAIN_LOGIC = {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "LUT6_2", "INV", 
 KEEP_ATTRS = ("KEEP", "keep", "DONT_TOUCH", "dont_touch")
 
 
-def read_cells(cells):
+def read_cells(cells, kept_bits=()):
     """The cells nextpnr's packer keeps (pack.cc sweep_unread_logic): every cell that
-    is not plain logic or carries a keep attribute, and everything driving one."""
+    is not plain logic or carries a keep attribute, the drivers of kept_bits, and
+    everything driving one."""
     drivers = collections.defaultdict(list)
     for name, c in cells.items():
         for port, bits in c["connections"].items():
@@ -58,6 +66,7 @@ def read_cells(cells):
                         drivers[b].append(name)
     work = [n for n, c in cells.items()
             if c["type"] not in PLAIN_LOGIC or any(k in c.get("attributes", {}) for k in KEEP_ATTRS)]
+    work += [d for b in kept_bits for d in drivers[b]]
     live = set(work)
     while work:
         c = cells[work.pop()]
@@ -74,7 +83,7 @@ def read_cells(cells):
     return live
 
 
-def read_cones(cells, depth=24, max_fanout=64):
+def read_cones(cells, kept_bits=(), depth=24, max_fanout=64):
     users = collections.defaultdict(list)
     for name, c in cells.items():
         for port, bits in c["connections"].items():
@@ -94,7 +103,7 @@ def read_cones(cells, depth=24, max_fanout=64):
                 if not isinstance(b, str) and len(users[b]) <= max_fanout:
                     yield from users[b]
 
-    live = read_cells(cells)
+    live = read_cells(cells, kept_bits)
     is_comb = lambda t: t.startswith(("LUT", "MUXF", "CARRY"))
     is_reg = lambda t: t.startswith("FD")
     cones = {}
@@ -196,8 +205,8 @@ def main():
     ap.add_argument("placements", nargs="+", help="NAME=placement.json or NAME=vivado:cell_sites.txt")
     a = ap.parse_args()
 
-    cells = load_netlist(a.netlist)
-    cones = read_cones(cells)
+    cells, kept_bits = load_netlist(a.netlist)
+    cones = read_cones(cells, kept_bits)
     tg = json.load(open(a.tilegrid))
     site_xy = {s: (t["grid_x"], t["grid_y"]) for t in tg.values() for s in t.get("sites", {})}
     # "formula" (or no file): nextpnr's fallback formula, whose scores are not

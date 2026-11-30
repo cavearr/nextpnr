@@ -1753,6 +1753,19 @@ static void sweep_unread_logic(Context *ctx)
             work.push_back(ci);
         }
     }
+    // a keep attribute on a net keeps its driver (and so what feeds it)
+    for (auto &net : ctx->nets) {
+        CellInfo *drv = net.second->driver.cell;
+        if (drv == nullptr || live.count(drv->name))
+            continue;
+        bool kept = false;
+        for (IdString k : keep_attrs)
+            kept |= net.second->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(drv->name);
+            work.push_back(drv);
+        }
+    }
     while (!work.empty()) {
         CellInfo *ci = work.back();
         work.pop_back();
