@@ -584,6 +584,12 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
         if (sink_unconstrained) {
             ctx->constrainCellToRegion(tgt->name, rname);
             ++n;
+        } else if (tgt->region->name != rname) {
+            // a cell has one region: a sink already held to another (clocked by a second regional buffer, say)
+            // keeps it, and may then end up outside this buffer's clock region
+            log_warning("%s '%s': sink '%s' is already constrained to region '%s', not to this buffer's clock "
+                        "region\n",
+                        buf->type.c_str(ctx), ctx->nameOf(buf), ctx->nameOf(tgt), tgt->region->name.c_str(ctx));
         }
     }
     log_info("    Constrained %d sink(s) of %s '%s' to its clock region x%d..%d y%d..%d\n", n, buf->type.c_str(ctx),

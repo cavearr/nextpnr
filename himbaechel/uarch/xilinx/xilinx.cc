@@ -90,6 +90,21 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("arc-delays", po::value<std::string>(),
+                           "after routing, write each connection's routed delay and setup slack to this file");
+    specific.add_options()("place-metrics", po::value<std::string>(),
+                           "after placing, write a figure of merit for the placement to this file: detour ratio of "
+                           "the worst paths, critical wire length, long hops (place_metrics.cc); with -o arc-delays, "
+                           "that file also gets each connection's predicted delay and slack");
+    specific.add_options()("place-metrics-paths", po::value<std::string>(),
+                           "number of worst paths -o place-metrics looks at (default 200)");
+    specific.add_options()("place-metrics-arcs", po::value<std::string>(),
+                           "with -o place-metrics: also write every timed connection (places, distance, fanout, "
+                           "predicted delay, slack) to this file");
+    specific.add_options()("place-metrics-hops", po::value<std::string>(),
+                           "with -o place-metrics: also write every hop of the worst paths to this file");
+    specific.add_options()("place-metrics-hops-paths", po::value<std::string>(),
+                           "number of worst paths in the -o place-metrics-hops file (default: as place-metrics-paths)");
     specific.add_options()("prerouted", po::value<std::string>(),
                            "before routing, give the nets named in this file the routes they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
@@ -112,6 +127,10 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
+    specific.add_options()("macro-region", po::value<std::string>(),
+                           "<prefix>:<buffer>[:<rows>][,...]: confine every cell whose name begins with <prefix> to the "
+                           "clock region of the placed regional buffer (BUFHCE/BUFR/BUFIO) <buffer>, not only its clock "
+                           "sinks; with <rows>, cells it does not clock may lie that many tile rows above or below");
     return specific;
 }
 
@@ -1180,6 +1199,7 @@ void XilinxImpl::postPlace()
     fixup_placement();
     ctx->assignArchInfo();
     check_user_bels();
+    place_metrics(); // -o place-metrics: measures, changes nothing
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)
@@ -1721,6 +1741,57 @@ void XilinxImpl::postRoute()
     }
     if (args.options.count("placement")) {
         write_placement(args.options["placement"].as<std::string>());
+    }
+    if (args.options.count("arc-delays")) {
+        // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>\t<setup slack, ns>"
+        // per connection (slack empty where the pin has none)
+        const std::string arc_path = args.options["arc-delays"].as<std::string>();
+        std::ofstream out(arc_path);
+        if (!out)
+            log_error("cannot write arc-delays file '%s'\n", arc_path.c_str());
+        TimingAnalyser arc_tmg(ctx);
+        arc_tmg.setup_only = true;
+        arc_tmg.with_clock_skew = true;
+        arc_tmg.setup();
+        for (auto &net : ctx->nets) {
+            NetInfo *ni = net.second.get();
+            if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+                continue;
+            auto bel_name = [&](BelId bel) {
+                try {
+                    return get_site_bel_name(bel).str(ctx);
+                } catch (assertion_failure &) {
+                    return std::string(ctx->nameOfBel(bel)); // a bel outside any site
+                }
+            };
+            for (auto &usr : ni->users) {
+                if (usr.cell->bel == BelId())
+                    continue;
+                out << ctx->nameOf(ni->driver.cell) << '\t' << bel_name(ni->driver.cell->bel) << '\t'
+                    << ctx->nameOf(usr.cell) << '\t' << usr.port.c_str(ctx) << '\t'
+                    << bel_name(usr.cell->bel) << '\t'
+                    << ctx->getDelayNS(ctx->getNetinfoRouteDelay(ni, usr)) << '\t';
+                delay_t arrival, slack;
+                if (arc_tmg.get_arrival_slack(CellPortKey(usr), arrival, slack))
+                    out << ctx->getDelayNS(slack);
+                // -o place-metrics as well: "\t<predicted delay after placement, ns>\t<slack then, ns>" (empty for a
+                // connection made since, or one that had no slack)
+                if (args.options.count("place-metrics")) {
+                    auto pre = preroute_estimates.find(
+                            std::make_pair(ni->driver.cell->name, std::make_pair(usr.cell->name, usr.port)));
+                    out << '\t';
+                    if (pre != preroute_estimates.end())
+                        out << ctx->getDelayNS(pre->second.first);
+                    out << '\t';
+                    if (pre != preroute_estimates.end() && pre->second.second != std::numeric_limits<delay_t>::max())
+                        out << ctx->getDelayNS(pre->second.second);
+                }
+                out << '\n';
+            }
+        }
+        out.close();
+        if (!out)
+            log_error("could not write arc-delays file '%s'\n", arc_path.c_str());
     }
 }
 
