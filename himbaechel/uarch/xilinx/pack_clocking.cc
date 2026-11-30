@@ -774,6 +774,10 @@ void XilinxImpl::route_clocks()
             is_global = true;
         else if (driven_by_bufr)
             is_global = true;
+        // A BUFH output too: left to the main router, its loads got the clock
+        // through LUT route-throughs and the fabric.
+        else if (clk_net->driver.cell->type == id_BUFHCE_BUFHCE && clk_net->driver.port == id_O)
+            is_global = true;
         else if (feeds_only_a_bufr)
             is_global = true;
         else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
