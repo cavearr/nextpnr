@@ -183,7 +183,7 @@ void XilinxImpl::replicate_merged_ffs()
         // A split has to buy a quarter of the net's wirelength, not just beat
         // it: clustering always finds something marginally shorter, and a
         // copy is a flip-flop, a site and a net.
-        int best_k = 1;
+        int best_k = 1, best_keep = 0;
         int64_t best_cost = single * 3 / 4;
         std::vector<int> best_assign;
         std::vector<Pt> best_centres;
@@ -191,6 +191,11 @@ void XilinxImpl::replicate_merged_ffs()
         for (int k = 2; k <= kmax; k++) {
             std::vector<Pt> centres;
             std::vector<int> assign = kmeans(pts, k, centres);
+            // the biggest cluster keeps the original, which stays where it is; each copy sits by its cluster
+            std::vector<int> csize(k, 0);
+            for (int a : assign)
+                csize[a]++;
+            const int keep = int(std::max_element(csize.begin(), csize.end()) - csize.begin());
             int64_t cost = int64_t(k - 1) * copy_cost;
             for (int c = 0; c < k; c++) {
                 std::vector<Pt> members;
@@ -199,12 +204,13 @@ void XilinxImpl::replicate_merged_ffs()
                         members.push_back(pts[i]);
                 if (members.empty())
                     continue;
-                members.push_back(centres[c]); // the copy sits by its cluster
+                members.push_back(c == keep ? Pt{here.x, here.y} : centres[c]);
                 cost += hpwl(members);
             }
             if (cost < best_cost) {
                 best_cost = cost;
                 best_k = k;
+                best_keep = keep;
                 best_assign = assign;
                 best_centres = centres;
             }
@@ -212,11 +218,11 @@ void XilinxImpl::replicate_merged_ffs()
         if (best_k == 1)
             continue;
         best_cost = std::min(best_cost, single); // the saving below is against the whole net
-        // the biggest cluster keeps the original
+        // the biggest cluster keeps the original (as costed above)
         std::vector<int> size(best_k, 0);
         for (int a : best_assign)
             size[a]++;
-        int keep = int(std::max_element(size.begin(), size.end()) - size.begin());
+        const int keep = best_keep;
         int n = 0;
         for (int c = 0; c < best_k; c++) {
             if (c == keep || size[c] == 0)
