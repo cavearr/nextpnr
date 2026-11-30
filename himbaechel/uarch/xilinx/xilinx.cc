@@ -1738,7 +1738,10 @@ void XilinxImpl::postRoute()
     if (args.options.count("arc-delays")) {
         // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>\t<setup slack, ns>"
         // per connection (slack empty where the pin has none)
-        std::ofstream out(args.options["arc-delays"].as<std::string>());
+        const std::string arc_path = args.options["arc-delays"].as<std::string>();
+        std::ofstream out(arc_path);
+        if (!out)
+            log_error("cannot write arc-delays file '%s'\n", arc_path.c_str());
         TimingAnalyser arc_tmg(ctx);
         arc_tmg.setup_only = true;
         arc_tmg.with_clock_skew = true;
@@ -1767,7 +1770,8 @@ void XilinxImpl::postRoute()
                 // -o place-metrics as well: "\t<predicted delay after placement, ns>\t<slack then, ns>" (empty for a
                 // connection made since, or one that had no slack)
                 if (args.options.count("place-metrics")) {
-                    auto pre = preroute_estimates.find(std::make_pair(usr.cell->name, usr.port));
+                    auto pre = preroute_estimates.find(
+                            std::make_pair(ni->driver.cell->name, std::make_pair(usr.cell->name, usr.port)));
                     out << '\t';
                     if (pre != preroute_estimates.end())
                         out << ctx->getDelayNS(pre->second.first);
@@ -1778,6 +1782,9 @@ void XilinxImpl::postRoute()
                 out << '\n';
             }
         }
+        out.close();
+        if (!out)
+            log_error("could not write arc-delays file '%s'\n", arc_path.c_str());
     }
 }
 

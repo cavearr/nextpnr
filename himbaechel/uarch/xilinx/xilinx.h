@@ -206,8 +206,9 @@ struct XilinxImpl : HimbaechelAPI
     void postRoute() override;
     // -o place-metrics=<file> (place_metrics.cc): a figure of merit for the placement, written after placing
     void place_metrics();
-    // with -o arc-delays as well: each connection's predicted delay and slack at that point, by sink (cell, port)
-    dict<std::pair<IdString, IdString>, std::pair<delay_t, delay_t>> preroute_estimates;
+    // with -o arc-delays as well: each connection's predicted delay and slack at that point, by driver cell and sink
+    // (cell, port), so a connection hold-fix has since put a buffer on is not matched to the original one
+    dict<std::pair<IdString, std::pair<IdString, IdString>>, std::pair<delay_t, delay_t>> preroute_estimates;
     void postRouteArchInfo() override;
     void write_fasm(const std::string &filename);
     void write_fasm(std::ostream &out); // the walk itself, for a test to read back

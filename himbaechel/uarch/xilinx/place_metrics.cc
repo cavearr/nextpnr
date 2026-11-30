@@ -92,8 +92,7 @@ void XilinxImpl::place_metrics()
     // -o place-metrics-hops-paths=<M>: the hops file covers the M worst paths (the report still the N worst)
     int n_hops_paths = n_paths;
     if (args.options.count("place-metrics-hops-paths"))
-        n_hops_paths = std::max(
-                n_paths, std::atoi(args.options.at("place-metrics-hops-paths").as<std::string>().c_str()));
+        n_hops_paths = std::max(0, std::atoi(args.options.at("place-metrics-hops-paths").as<std::string>().c_str()));
     const int long_hop = 50, min_span = 4, reversal_min = 10;
 
     FILE *out = std::fopen(path.c_str(), "w");
@@ -126,7 +125,7 @@ void XilinxImpl::place_metrics()
             delay_t arrival, slack;
             const bool timed = tmg.get_arrival_slack(CellPortKey(usr), arrival, slack);
             if (keep_estimates)
-                preroute_estimates[std::make_pair(usr.cell->name, usr.port)] =
+                preroute_estimates[std::make_pair(ni->driver.cell->name, std::make_pair(usr.cell->name, usr.port))] =
                         std::make_pair(est, timed ? slack : std::numeric_limits<delay_t>::max());
             if (!timed)
                 continue;
@@ -191,7 +190,7 @@ void XilinxImpl::place_metrics()
 
     // ---- the worst path into each of the N worst endpoints ----
     std::vector<Path> paths;
-    for (int i = 0; i < int(eps.size()) && i < n_hops_paths; i++) {
+    for (int i = 0; i < int(eps.size()) && i < std::max(n_paths, n_hops_paths); i++) {
         Path p;
         p.end = eps[i].cell;
         p.end_port = eps[i].port;
@@ -277,12 +276,12 @@ void XilinxImpl::place_metrics()
         paths.push_back(std::move(p));
     }
 
-    std::vector<Path> all_paths;
-    if (int(paths.size()) > n_paths) {
-        all_paths = paths;
+    // the report has the N worst paths and the hops file the M worst, M more or fewer than N
+    std::vector<Path> hops_paths;
+    if (args.options.count("place-metrics-hops"))
+        hops_paths.assign(paths.begin(), paths.begin() + std::min<size_t>(paths.size(), n_hops_paths));
+    if (int(paths.size()) > n_paths)
         paths.resize(n_paths);
-    }
-    const std::vector<Path> &hops_paths = all_paths.empty() ? paths : all_paths;
 
     // ---- report ----
     std::fprintf(out, "# nextpnr place-metrics: placement figure of merit (no routing; predicted delays)\n");
@@ -543,13 +542,18 @@ void XilinxImpl::place_metrics()
                          have_ref ? stringf("[%c%c] ", ref_tag(h.driver), ref_tag(h.sink)).c_str() : "",
                          ctx->nameOf(h.sink), h.sink_port.c_str(ctx));
     }
-    std::fclose(out);
+    const bool written = !std::ferror(out);
+    if (std::fclose(out) != 0 || !written)
+        log_error("could not write place-metrics file '%s'\n", path.c_str());
     log_info("place-metrics: %d paths, estimated Fmax %.2f MHz, written to %s\n", int(paths.size()),
              1000.0 / (period_ns - worst_ns), path.c_str());
 
     // the hops of all the paths, one per line
     if (args.options.count("place-metrics-hops")) {
-        std::ofstream hops(args.options.at("place-metrics-hops").as<std::string>());
+        const std::string hops_path = args.options.at("place-metrics-hops").as<std::string>();
+        std::ofstream hops(hops_path);
+        if (!hops)
+            log_error("cannot write place-metrics-hops file '%s'\n", hops_path.c_str());
         hops << "#path\thop\tdriver\tdx\tdy\tsink\tport\tsx\tsy\tdist\tfanout\test_ns\tslack_ns\tdriver_ref\tsink_ref\n";
         for (size_t i = 0; i < hops_paths.size(); i++)
             for (size_t k = 0; k < hops_paths[i].hops.size(); k++) {
@@ -560,11 +564,17 @@ void XilinxImpl::place_metrics()
                      << '\t' << ctx->getDelayNS(h.slack) << '\t' << ref_tag(h.driver) << '\t' << ref_tag(h.sink)
                      << '\n';
             }
+        hops.close();
+        if (!hops)
+            log_error("could not write place-metrics-hops file '%s'\n", hops_path.c_str());
     }
 
     // every timed connection, for analysis outside
     if (args.options.count("place-metrics-arcs")) {
-        std::ofstream arcs(args.options.at("place-metrics-arcs").as<std::string>());
+        const std::string arcs_path = args.options.at("place-metrics-arcs").as<std::string>();
+        std::ofstream arcs(arcs_path);
+        if (!arcs)
+            log_error("cannot write place-metrics-arcs file '%s'\n", arcs_path.c_str());
         arcs << "#driver\tdx\tdy\tsink\tport\tsx\tsy\tdist\tfanout\test_ns\tslack_ns\tdriver_ref\tsink_ref\n";
         for (auto &c : conns) {
             const Loc a = ctx->getBelLocation(c.net->driver.cell->bel), b = ctx->getBelLocation(c.usr->cell->bel);
@@ -573,6 +583,9 @@ void XilinxImpl::place_metrics()
                  << int(c.net->users.entries()) << '\t' << ctx->getDelayNS(c.est) << '\t' << ctx->getDelayNS(c.slack)
                  << '\t' << ref_tag(c.net->driver.cell) << '\t' << ref_tag(c.usr->cell) << '\n';
         }
+        arcs.close();
+        if (!arcs)
+            log_error("could not write place-metrics-arcs file '%s'\n", arcs_path.c_str());
     }
 }
 

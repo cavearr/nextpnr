@@ -1817,7 +1817,9 @@ void XilinxImpl::pack()
                 item.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
                 size_t c2 = item.rfind(':', colon - 1);
                 if (c2 != std::string::npos && colon > 0) {
-                    margin = std::stoi(item.substr(colon + 1));
+                    // more rows than the die has is the whole height: clipped below, and never an int overflow
+                    const std::string rows = item.substr(colon + 1);
+                    margin = rows.size() > 6 ? ctx->getGridDimY() : std::min(std::stoi(rows), ctx->getGridDimY());
                     item = item.substr(0, colon);
                     colon = c2;
                 }
@@ -1843,12 +1845,17 @@ void XilinxImpl::pack()
                     y0 = std::min(y0, l.y);
                     y1 = std::max(y1, l.y);
                 }
-                target = ctx->id("macroregion_" + buf.str(ctx));
+                // One region per buffer and margin, made once: a second entry for the same buffer must not
+                // replace a region that cells constrained by the first entry already point to.
+                target = ctx->id(stringf("macroregion_%s_%d", buf.c_str(ctx), margin));
                 // the margin stays on the die: getBelsByTile does not check
-                ctx->createRectangularRegion(target, x0, std::max(0, y0 - margin), x1,
-                                             std::min(ctx->getGridDimY() - 1, y1 + margin));
+                if (!ctx->region.count(target))
+                    ctx->createRectangularRegion(target, x0, std::max(0, y0 - margin), x1,
+                                                 std::min(ctx->getGridDimY() - 1, y1 + margin));
             }
+            const Region *target_region = ctx->region.at(target).get();
             int n = 0, matched = 0, outside = 0, conflicts = 0;
+            pool<IdString> placed_outside;
             for (auto &cell : ctx->cells) {
                 CellInfo *ci = cell.second.get();
                 if (!has_prefix(ci))
@@ -1860,8 +1867,13 @@ void XilinxImpl::pack()
                     ++outside;
                     continue;
                 }
-                if (tgt->bel != BelId())
+                if (tgt->bel != BelId()) {
+                    // placed already (a LOC): it stays, but say so when that is outside the block's region
+                    if (!target_region->bels.count(tgt->bel) && placed_outside.insert(tgt->name).second)
+                        log_warning("macro-region: '%s' is placed at %s, outside region '%s'\n", tgt->name.c_str(ctx),
+                                    ctx->nameOfBel(tgt->bel), target.c_str(ctx));
                     continue;
+                }
                 if (tgt->region != nullptr) {
                     // its own clock region (a sink of the buffer) lies inside
                     // the macro region; any other region is a contradiction,
