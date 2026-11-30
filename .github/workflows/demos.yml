@@ -153,7 +153,10 @@ env:
   # Pinned to make the gate reproducible: the chipdb is generated from
   # prjxray-db and the frames from prjxray's fasm2frames, so a moving
   # database or tool revision would change what is measured.
-  PRJXRAY_DB_REV: b12466df16ecb6fe194fe436ec020ac08d32d61e
+  # 6ce4c9ce (master, 2026-11-30) carries CFG_CENTER_MID.ICAP.IN_USE for every
+  # family (008fd15e, a6063936), without which fasm2frames cannot assemble a
+  # design that uses an ICAPE2.
+  PRJXRAY_DB_REV: 6ce4c9ce5126517ca7c688994629e4d2496575c7
   # virtex7-capable fasm2frames, used for every family; see header
   PRJXRAY_REV: 54fea88cc61b58b76a83d0be7b1194a5ec1d7d2d
   # demo-projects commit carrying the five pre-synthesized .json netlists
