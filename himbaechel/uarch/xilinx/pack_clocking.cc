@@ -36,6 +36,43 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// find_bel_with_short_route() the other way: a free bel whose belpin reaches the
+// sink wire through the clock network, nearest first.
+BelId XilinxPacker::find_bel_upstream(WireId sink, IdString beltype, IdString belpin)
+{
+    if (sink == WireId())
+        return BelId();
+    const size_t max_visit = 1000000; // effort/runtime tradeoff
+    pool<WireId> visited;
+    std::queue<WireId> visit;
+    visit.push(sink);
+    while (!visit.empty() && visited.size() < max_visit) {
+        WireId cursor = visit.front();
+        visit.pop();
+        for (auto bp : ctx->getWireBelPins(cursor))
+            if (bp.pin == belpin && ctx->getBelType(bp.bel) == beltype && ctx->checkBelAvail(bp.bel))
+                return bp.bel;
+        for (auto pip : ctx->getPipsUphill(cursor)) {
+            WireId src = ctx->getPipSrcWire(pip);
+
+            IdString intent = ctx->getWireType(src);
+            // The wire types route_clocks() refuses, as in find_bel_with_short_route().
+            const bool wire_is_not_clock_routing =
+                    intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD,
+                              id_NODE_SINGLE, id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG,
+                              id_HQUAD, id_OPTDELAY, id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+            if (wire_is_not_clock_routing)
+                continue;
+
+            if (visited.count(src))
+                continue;
+            visit.push(src);
+            visited.insert(src);
+        }
+    }
+    return BelId();
+}
+
 BelId XilinxPacker::find_bel_with_short_route(WireId source, IdString beltype, IdString belpin)
 {
     if (source == WireId())
@@ -594,6 +631,105 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
     }
     log_info("    Constrained %d sink(s) of %s '%s' to its clock region x%d..%d y%d..%d\n", n, buf->type.c_str(ctx),
              ctx->nameOf(buf), x0, x1, y0, y1);
+}
+
+// A BUFH clocks its own clock region only, the GT channels in it included.
+// preplace_clocking() puts a PLL fed by a BUFG on any CMT, and its BUFHs next
+// to it, before pack_gt() has placed the GT channels: a BUFH clocking a GT
+// channel can land a clock region away from it.  HW-measured with LiteEth's
+// A7 1000BASE-X PHY (its TX PLL on two BUFHs): TXUSRCLK/TXUSRCLK2 came through
+// a LUT and the fabric, timing was met and the link never came up.  Vivado
+// puts the PLL and the BUFHs in the GT's clock region; do the same here, now
+// that the GT channels have their sites, and place the other buffers of the
+// PLL/MMCM again from its new site.
+void XC7Packer::constrain_gt_bufhs()
+{
+    for (auto &cell : ctx->cells) {
+        CellInfo *buf = cell.second.get();
+        const bool is_unpinned_bufh = buf->type == id_BUFHCE_BUFHCE && !buf->attrs.count(id_BEL);
+        if (!is_unpinned_bufh)
+            continue;
+        NetInfo *o = buf->getPort(id_O);
+        if (o == nullptr)
+            continue;
+
+        const CellInfo *gt = nullptr;
+        WireId gt_pin;
+        for (auto &usr : o->users) {
+            const bool usr_is_a_placed_gt_channel =
+                    usr.cell->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL) && usr.cell->bel != BelId();
+            if (!usr_is_a_placed_gt_channel)
+                continue;
+            gt = usr.cell;
+            gt_pin = ctx->getBelPinWire(usr.cell->bel, usr.port);
+            break;
+        }
+        const bool clocks_a_gt_channel = gt_pin != WireId();
+        if (!clocks_a_gt_channel)
+            continue;
+
+        // Its current site, if that one reaches the GT pin, else the nearest one that does.
+        BelId old_bufh = buf->bel;
+        if (old_bufh != BelId())
+            ctx->unbindBel(old_bufh);
+        BelId bufh = find_bel_upstream(gt_pin, id_BUFHCE_BUFHCE, id_O);
+        if (bufh == BelId()) {
+            if (old_bufh != BelId())
+                ctx->bindBel(old_bufh, buf, STRENGTH_LOCKED);
+            log_warning("no BUFHCE site reaches %s '%s' through the clock network\n", gt->type.c_str(ctx),
+                        ctx->nameOf(gt));
+            continue;
+        }
+        ctx->bindBel(bufh, buf, STRENGTH_LOCKED);
+        const bool bufh_moved = bufh != old_bufh;
+        if (!bufh_moved)
+            continue;
+        log_info("    Constrained %s '%s' to bel '%s' (clock region of %s '%s')\n", buf->type.c_str(ctx),
+                 ctx->nameOf(buf), ctx->nameOfBel(bufh), gt->type.c_str(ctx), ctx->nameOf(gt));
+
+        NetInfo *i = buf->getPort(id_I);
+        if (i == nullptr || i->driver.cell == nullptr)
+            continue;
+        CellInfo *drv = i->driver.cell;
+        const bool driven_by_an_unpinned_cmt =
+                drv->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) && !drv->attrs.count(id_BEL);
+        if (!driven_by_an_unpinned_cmt)
+            continue;
+        BelId old_cmt = drv->bel;
+        if (old_cmt != BelId())
+            ctx->unbindBel(old_cmt);
+        BelId cmt = find_bel_upstream(ctx->getBelPinWire(bufh, id_I), drv->type, i->driver.port);
+        if (cmt == BelId()) {
+            if (old_cmt != BelId())
+                ctx->bindBel(old_cmt, drv, STRENGTH_LOCKED);
+            log_warning("no %s site reaches '%s'\n", drv->type.c_str(ctx), ctx->nameOfBel(bufh));
+            continue;
+        }
+        ctx->bindBel(cmt, drv, STRENGTH_LOCKED);
+        const bool cmt_moved = cmt != old_cmt;
+        if (!cmt_moved)
+            continue;
+        log_info("    Constrained %s '%s' to bel '%s' (drives %s '%s')\n", drv->type.c_str(ctx), ctx->nameOf(drv),
+                 ctx->nameOfBel(cmt), buf->type.c_str(ctx), ctx->nameOf(buf));
+
+        for (auto &port : drv->ports) {
+            NetInfo *n = port.second.net;
+            if (n == nullptr || port.second.type != PORT_OUT)
+                continue;
+            for (auto &usr : n->users) {
+                CellInfo *other = usr.cell;
+                const bool is_bufh_input = other->type == id_BUFHCE_BUFHCE && usr.port == id_I;
+                const bool is_bufg_input = other->type == id_BUFGCTRL && usr.port == id_I0;
+                const bool to_place_again =
+                        other != buf && !other->attrs.count(id_BEL) && (is_bufh_input || is_bufg_input);
+                if (!to_place_again)
+                    continue;
+                if (other->bel != BelId())
+                    ctx->unbindBel(other->bel);
+                try_preplace(other, usr.port);
+            }
+        }
+    }
 }
 
 void XC7Packer::pack_clocking()
