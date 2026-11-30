@@ -1138,6 +1138,40 @@ struct FasmBackend
 
     bool warned_dci = false;
 
+    // DIFF_TERM of the pair of a pad: set on the port in the XDC (set_property DIFF_TERM TRUE),
+    // or a parameter of the differential input buffer, which packing keeps on the input buffer of
+    // the pad.
+    bool pad_diff_term(const CellInfo *pad) const
+    {
+        auto is_true = [](const Property &value) {
+            const bool is_string = value.is_string;
+            if (is_string) {
+                std::string text = boost::algorithm::to_upper_copy(value.as_string());
+                return text == "TRUE" || text == "1";
+            }
+            return value.as_bool();
+        };
+        auto attr = pad->attrs.find(id_DIFF_TERM);
+        const bool has_diff_term_attr = attr != pad->attrs.end();
+        if (has_diff_term_attr)
+            return is_true(attr->second);
+        const NetInfo *pad_net = pad->getPort(id_PAD);
+        const bool no_pad_net = pad_net == nullptr;
+        if (no_pad_net)
+            return false;
+        for (auto &usr : pad_net->users) {
+            const bool user_is_inbuf = boost::contains(usr.cell->type.str(ctx), "INBUF");
+            const bool skip_user = !user_is_inbuf || usr.port != id_PAD;
+            if (skip_user)
+                continue;
+            auto param = usr.cell->params.find(id_DIFF_TERM);
+            const bool inbuf_enables_diff_term = param != usr.cell->params.end() && is_true(param->second);
+            if (inbuf_enables_diff_term)
+                return true;
+        }
+        return false;
+    }
+
     void write_io_config(CellInfo *pad)
     {
         NetInfo *pad_net = pad->getPort(id_PAD);
@@ -1649,6 +1683,12 @@ struct FasmBackend
                         write_bit("TMDS_33.IN_DIFF");
                 } else {
                     write_bit("LVDS_25_SSTL135_SSTL15.IN_DIFF");
+                    // The 100 ohm termination of an LVDS_25 input pair (DIFF_TERM TRUE, from the
+                    // XDC or the IBUFDS), configured on the P half as Vivado does. It needs a
+                    // database with the HR IOB33 LVDS_25.DIFF_TERM feature.
+                    const bool emit_diff_term = is_lvds25 && is_master_half && pad_diff_term(pad);
+                    if (emit_diff_term)
+                        write_bit("LVDS_25.DIFF_TERM");
                 }
 
                 if (pad->attrs.count(id_IN_TERM))
@@ -3412,6 +3452,21 @@ struct FasmBackend
             if (!boost::starts_with(tile_name, "CFG_CENTER_"))
                 continue;
 
+            // DNA_PORT sits in CFG_CENTER_TOP, a tile with no configuration frames: its enable
+            // is in the frames of CFG_CENTER_MID, as the one of the ICAP. Without it DOUT
+            // reads 0 (measured with Vivado on an XC7A200T).
+            const bool is_dna_port = ci->type == id_DNA_PORT_DNA_PORT;
+            if (is_dna_port) {
+                std::string cfg_center_mid = cfg_center_mid_tile();
+                const bool no_cfg_center_mid = cfg_center_mid.empty();
+                if (no_cfg_center_mid)
+                    log_error("DNA_PORT '%s': no CFG_CENTER_MID tile for its enable.\n", ci->name.c_str(ctx));
+                push(cfg_center_mid);
+                write_bit("DNA_PORT.IN_USE");
+                pop();
+                continue;
+            }
+
             push(tile_name);
             if (ci->type == id_BSCAN) {
                 push("BSCAN");
@@ -3450,6 +3505,83 @@ struct FasmBackend
                 write_bit("STARTUP.USRCCLKO_CONNECTED", usrcclko_connected);
             }
             pop();
+        }
+    }
+
+    // The CFG_CENTER_MID tile of the device (one per device).
+    std::string cfg_center_mid_tile()
+    {
+        for (int tile = 0; tile < int(ctx->chip_info->tile_insts.ssize()); tile++) {
+            std::string name = uarch->tile_name(tile);
+            const bool is_cfg_center_mid = boost::starts_with(name, "CFG_CENTER_MID_");
+            if (is_cfg_center_mid)
+                return name;
+        }
+        return "";
+    }
+
+    // XADC: its configuration registers INIT_40..INIT_5F (16 bits each, one bitstream bit per
+    // register bit), its enable and its clock inversions, in the MONITOR_BOT tile (openXC7/prjxray-db, measured on an
+    // XC7A200T with Vivado). The DRP and the alarms are routed as any site pin.
+    void write_xadc()
+    {
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            const bool skip_cell = ci->type != id_XADC_XADC || ci->bel == BelId();
+            if (skip_cell)
+                continue;
+            push(uarch->tile_name(ci->bel.tile));
+            push("XADC");
+            write_bit("IN_USE");
+            // The clock inputs are inverted unless their ZINV bit is set. A clock input tied to 0
+            // is VCC inverted after packing, as Vivado sets it (CONVSTCLK of a LiteX XADC).
+            for (auto clk_port : {"CONVSTCLK", "DCLK"}) {
+                const bool is_inverted =
+                        int_or_default(ci->params, ctx->id(std::string("IS_") + clk_port + "_INVERTED"), 0) != 0;
+                write_bit(std::string("ZINV_") + clk_port, !is_inverted);
+            }
+            for (int reg = 0x40; reg < 0x60; reg++) {
+                char name[8];
+                snprintf(name, sizeof(name), "INIT_%02X", reg);
+                int64_t value = 0;
+                bool out_of_range = false;
+                auto found = ci->params.find(ctx->id(name));
+                const bool has_init_param = found != ci->params.end();
+                if (has_init_param) {
+                    const Property &prop = found->second;
+                    const bool is_string_param = prop.is_string;
+                    if (is_string_param) {
+                        try {
+                            size_t end = 0;
+                            value = std::stoll(prop.as_string(), &end, 0);
+                            const bool has_trailing_chars = end != prop.as_string().size();
+                            if (has_trailing_chars)
+                                log_error("XADC '%s': %s = '%s' is not an integer.\n", ci->name.c_str(ctx), name,
+                                          prop.as_string().c_str());
+                        } catch (const std::invalid_argument &) {
+                            log_error("XADC '%s': %s = '%s' is not an integer.\n", ci->name.c_str(ctx), name,
+                                      prop.as_string().c_str());
+                        } catch (const std::out_of_range &) {
+                            log_error("XADC '%s': %s = '%s' does not fit 16 bits.\n", ci->name.c_str(ctx), name,
+                                      prop.as_string().c_str());
+                        }
+                    } else {
+                        value = prop.as_int64();
+                        for (size_t i = 64; i < prop.str.size(); i++) {
+                            const bool high_bit_set = prop.str[i] == Property::S1;
+                            if (high_bit_set)
+                                out_of_range = true;
+                        }
+                    }
+                }
+                const bool invalid_init_value = out_of_range || value < 0 || value > 0xffff;
+                if (invalid_init_value)
+                    log_error("XADC '%s': %s = %lld does not fit 16 bits.\n", ci->name.c_str(ctx), name,
+                              (long long)value);
+                for (int bit = 0; bit < 16; bit++)
+                    write_bit(std::string(name) + "[" + std::to_string(bit) + "]", (value >> bit) & 1);
+            }
+            pop(2);
         }
     }
 
@@ -5587,6 +5719,7 @@ struct FasmBackend
         populate_bufgctrl_bound_slots(); // must run before any pip emission
         write_logic();
         write_cfg();
+        write_xadc();
         write_io();
         write_routing();
         // After write_routing: it is write_pip that fills pips_by_tile, and

@@ -405,9 +405,11 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 // misses are reported (verbose-only) inside get_cells now
                 dest.insert(dest.end(), dest_loc.begin(), dest_loc.end());
             }
+            auto normalize_pull_value = [&](const std::string &raw) {
+                return raw.empty() ? std::string() : boost::algorithm::to_upper_copy(strip_quotes(raw));
+            };
             for (auto c : dest) {
                 for (const auto &pair : arg_pairs) {
-                    IdString id_prop = ctx->id(pair.first);
                     if (ctx->debug)
                         log_info("applying property '%s' = '%s' to cell '%s' (on line %d)\n", pair.first.c_str(),
                                  pair.second.c_str(), c->name.c_str(ctx), lineno);
@@ -418,10 +420,11 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                     const bool is_pull_property =
                             property == "PULLUP" || property == "PULLDOWN" || property == "KEEPER";
                     if (is_pull_property) {
-                        const std::string value = boost::algorithm::to_upper_copy(strip_quotes(pair.second));
+                        const std::string value = normalize_pull_value(pair.second);
                         const bool enabled = value == "TRUE" || value == "1";
                         const bool disabled = value == "FALSE" || value == "0";
-                        if (!enabled && !disabled) {
+                        const bool invalid_pull_value = !enabled && !disabled;
+                        if (invalid_pull_value) {
                             log_nonfatal_error("set_property %s expects TRUE or FALSE, not '%s' (on line %d)\n",
                                                pair.first.c_str(), pair.second.c_str(), lineno);
                             num_errors++;
@@ -430,7 +433,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                         if (disabled)
                             continue;
                         auto pulltype = c->attrs.find(id_PULLTYPE);
-                        const bool other_pull = pulltype != c->attrs.end() && pulltype->second.as_string() != property;
+                        const bool other_pull = pulltype != c->attrs.end() &&
+                                                normalize_pull_value(pulltype->second.as_string()) != property;
                         if (other_pull) {
                             log_nonfatal_error("cell '%s' has PULLTYPE %s, and set_property %s TRUE (on line %d)\n",
                                                c->name.c_str(ctx), pulltype->second.as_string().c_str(),
@@ -441,18 +445,23 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                         c->attrs[id_PULLTYPE] = property;
                         continue;
                     }
+                    const bool is_pulltype = property == "PULLTYPE";
+                    IdString id_prop = is_pulltype ? id_PULLTYPE : ctx->id(pair.first);
+                    const std::string prop_value = is_pulltype ? normalize_pull_value(pair.second) : pair.second;
                     auto existing = c->attrs.find(id_prop);
-                    if (existing != c->attrs.end()) {
+                    const bool has_existing_prop = existing != c->attrs.end();
+                    if (has_existing_prop) {
                         // PULLTYPE set again to the pull a PULLUP/PULLDOWN/KEEPER TRUE already selected.
                         const bool same_pulltype =
-                                id_prop == id_PULLTYPE && existing->second.as_string() == std::string(pair.second);
+                                is_pulltype && normalize_pull_value(existing->second.as_string()) == prop_value;
                         if (!same_pulltype) {
                             log_nonfatal_error("found multiple properties '%s' for cell '%s' (on line %d)\n",
                                                pair.first.c_str(), c->name.c_str(ctx), lineno);
                             num_errors++;
+                            continue;
                         }
                     }
-                    c->attrs[id_prop] = std::string(pair.second);
+                    c->attrs[id_prop] = prop_value;
                     if (pair.first == "PACKAGE_PIN")
                         c->attrs[id_LOC] = std::string(pair.second);
                 }
