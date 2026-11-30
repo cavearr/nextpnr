@@ -119,6 +119,8 @@ void XilinxImpl::replicate_merged_ffs()
     const std::string opt = ctx->args.options.count("replicate") ? ctx->args.options.at("replicate").as<std::string>() : "off";
     if (opt == "off" || opt == "0")
         return;
+    if (opt != "on" && opt != "1")
+        log_error("-o replicate=%s: expected on, 1, off or 0\n", opt.c_str());
     // named here, when the pass runs: not a constid, which would renumber every IdString made after it
     const IdString id_MERGED_EQUIV = ctx->id("MERGED_EQUIV");
     const int copy_cost = 24;          // HPWL a copy has to save to be worth a flip-flop and a net
