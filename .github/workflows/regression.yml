@@ -36,8 +36,8 @@ permissions:
 env:
   # The database the chipdbs are generated from, and the demo-projects commit
   # carrying the cases.  Fixed revisions, because the chipdb decides what the
-  # cases do.
-  PRJXRAY_DB_REV: a8b09269beb6e3d3c07e2a0901f845420df1c802
+  # cases do.  The same revision as demos.yml.
+  PRJXRAY_DB_REV: 6ce4c9ce5126517ca7c688994629e4d2496575c7
   DEMO_PROJECTS_REV: 730096d9c38ba3b95a106253b844376079c5b241
 
 jobs:
