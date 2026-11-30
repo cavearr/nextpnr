@@ -1783,6 +1783,15 @@ static void sweep_unread_logic(Context *ctx)
     for (auto &net : ctx->nets)
         if (net.second->driver.cell == nullptr && net.second->users.empty())
             dead_nets.push_back(net.first);
+    // and every alias naming one (createNet makes a net its own alias; the frontend adds the netlist's other
+    // names), or a later lookup by alias or a new net of the same name would find a net that is gone
+    pool<IdString> gone(dead_nets.begin(), dead_nets.end());
+    std::vector<IdString> dead_aliases;
+    for (auto &alias : ctx->net_aliases)
+        if (gone.count(alias.second))
+            dead_aliases.push_back(alias.first);
+    for (IdString alias : dead_aliases)
+        ctx->net_aliases.erase(alias);
     for (IdString name : dead_nets)
         ctx->nets.erase(name);
     std::string types;
