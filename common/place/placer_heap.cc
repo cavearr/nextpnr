@@ -39,6 +39,7 @@
 #include <limits>
 #include <Eigen/Core>
 #include <Eigen/IterativeLinearSolvers>
+#include <boost/lexical_cast.hpp>
 #include <boost/optional.hpp>
 #include <chrono>
 #include <deque>
@@ -2443,6 +2444,20 @@ int HeAPPlacer::CutSpreader::seq = 0;
 
 bool placer_heap(Context *ctx, PlacerHeapCfg cfg) { return HeAPPlacer(ctx, cfg).place(); }
 
+namespace {
+// A setting looked up by name, for the options this placer added: ctx->setting() and ctx->id() make the IdString,
+// and ctx->setting() with a default also stores the default in ctx->settings, on every run without the option.
+// A new IdString renumbers every one made after it.
+template <typename T> T setting_by_name(const Context *ctx, const char *name, T default_value)
+{
+    for (auto &s : ctx->settings)
+        if (s.first.str(ctx) == name)
+            return boost::lexical_cast<T>(s.second.is_string ? s.second.as_string()
+                                                             : std::to_string(s.second.as_int64()));
+    return default_value;
+}
+} // namespace
+
 PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
 {
     alpha = ctx->setting<float>("placerHeap/alpha");
@@ -2450,7 +2465,7 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     criticalityExponent = ctx->setting<int>("placerHeap/criticalityExponent");
     timingWeight = ctx->setting<int>("placerHeap/timingWeight");
     congestionSpread = ctx->setting<bool>("placerHeap/congestionSpread", false);
-    legaliseEffort = ctx->setting<int>("placerHeap/legaliseEffort", 8);
+    legaliseEffort = setting_by_name<int>(ctx, "placerHeap/legaliseEffort", 8);
     congestionWeight = ctx->setting<float>("placerHeap/congestionWeight", 0.5f);
     parallelRefine = ctx->setting<bool>("placerHeap/parallelRefine", false);
     netShareWeight = ctx->setting<float>("placerHeap/netShareWeight", 0);
@@ -2460,8 +2475,8 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     solverTolerance = 1e-5;
     placeAllAtOnce = false;
     chainRipup = false;
-    seedFile = ctx->settings.count(ctx->id("placerHeap/seedFile")) ? ctx->setting<std::string>("placerHeap/seedFile") : "";
-    legaliseOnly = ctx->setting<bool>("placerHeap/legaliseOnly", false);
+    seedFile = setting_by_name<std::string>(ctx, "placerHeap/seedFile", "");
+    legaliseOnly = setting_by_name<bool>(ctx, "placerHeap/legaliseOnly", false);
 
     int timeout_divisor = ctx->setting<int>("placerHeap/cellPlacementTimeout", 8);
     if (timeout_divisor > 0) {
