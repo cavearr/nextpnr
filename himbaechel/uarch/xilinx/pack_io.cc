@@ -1953,14 +1953,16 @@ void XC7Packer::pack_cfg()
         // The analog inputs of the XADC (VP/VN, VAUXP/VAUXN) have dedicated analog routing, not
         // reachable from the fabric: tied to a constant, they are left unconnected, as Vivado
         // does (LiteX's S7SystemMonitor ties the unused ones to 0).
-        if (ci->type == id_XADC_XADC) {
+        const bool is_xadc = ci->type == id_XADC_XADC;
+        if (is_xadc) {
             std::vector<IdString> analog_tied_to_constant;
             for (auto &port : ci->ports) {
                 const std::string name = port.first.str(ctx);
                 const bool is_analog = name == "VP" || name == "VN" || boost::starts_with(name, "VAUXP") ||
                                        boost::starts_with(name, "VAUXN");
                 const NetInfo *net = port.second.net;
-                if (!is_analog || net == nullptr)
+                const bool skip_port = !is_analog || net == nullptr;
+                if (skip_port)
                     continue;
                 const bool is_constant = net->name == ctx->id("$PACKER_GND_NET") ||
                                          net->name == ctx->id("$PACKER_VCC_NET") ||
@@ -1976,7 +1978,7 @@ void XC7Packer::pack_cfg()
             for (auto port : analog_tied_to_constant)
                 ci->disconnectPort(port);
         }
-        bool is_single_site_config_primitive =
+        const bool is_single_site_config_primitive =
                 ci->type.in(id_DCIRESET_DCIRESET, id_DNA_PORT_DNA_PORT, id_EFUSE_USR_EFUSE_USR, id_ICAP_ICAP,
                             id_FRAME_ECC_FRAME_ECC, id_STARTUP_STARTUP, id_USR_ACCESS_USR_ACCESS, id_XADC_XADC);
         if (is_single_site_config_primitive)
@@ -2189,83 +2191,88 @@ void XC7Packer::pack_gt()
                     // no route from the fabric, so leave them unconnected, as
                     // for a GTREFCLK tied to a constant.
                     ci->disconnectPort(port.first);
-                } else if (boost::starts_with(port_name, "GTGREFCLK")) {
-                    // A fabric reference clock given as Vivado takes it, on GTGREFCLK (the
-                    // unused one tied to a constant): the input is enabled as for a clock
-                    // given on GTREFCLK from a BUFG, which is renamed to it below. Only
-                    // GTGREFCLK0 of a GTPE2_COMMON has an enable in the database, and Vivado
-                    // routes a fabric reference clock to it.
-                    if (port_net == nullptr)
-                        continue;
-                    if (!used) {
-                        ci->disconnectPort(port.first);
-                        continue;
-                    }
-                    const bool is_gtgrefclk1 = is_gtp && port_name == "GTGREFCLK1";
-                    if (is_gtgrefclk1) {
-                        const NetInfo *gtgrefclk0 = ci->getPort(id_GTGREFCLK0);
-                        const bool gtgrefclk0_has_a_clock = gtgrefclk0 != nullptr &&
-                                                            gtgrefclk0->name != ctx->id("$PACKER_GND_NET") &&
-                                                            gtgrefclk0->name != ctx->id("$PACKER_VCC_NET");
-                        if (gtgrefclk0_has_a_clock)
-                            log_error("GTPE2_COMMON '%s': GTGREFCLK0 and GTGREFCLK1 both have a clock, only one "
-                                      "fabric reference clock is supported\n",
-                                      ci->name.c_str(ctx));
-                        to_rename.emplace_back(port.first, id_GTGREFCLK0);
-                    }
-                    ci->params[ctx->id("_GTGREFCLK_USED")] = Property(1, 1);
-                } else if (boost::starts_with(port_name, "GTREFCLK")) {
-                    if (port_net == nullptr)
-                        continue;
-                    CellInfo *driver = port_net->driver.cell;
-                    if (driver == nullptr)
-                        log_error("Port %s connected to net %s has no driver!\n", port_name.c_str(),
-                                  port_net->name.c_str(ctx));
-                    bool refclk_tied_to_constant =
-                            !used || driver->type == id_PSEUDO_GND || driver->type == id_PSEUDO_VCC;
-                    if (refclk_tied_to_constant) {
-                        // unused, not a clock
-                        ci->disconnectPort(port.first);
-                        continue;
-                    }
-                    if (driver->type != id_IBUFDS_GTE2) {
-                        if (driver->type != id_BUFGCTRL)
-                            log_error("%s COMMON GTREFCLK connected to unsupported cell type %s\n",
-                                      is_gtp ? "GTPE2" : "GTXE2", driver->type.c_str(ctx));
-                        // Vivado internally always connects to GTGREFCLK0
-                        auto gtg_port = is_gtp ? id_GTGREFCLK0 : id_GTGREFCLK;
-                        log_warning("Internal REFCLK is used for instance '%s', which is not recommended. "
-                                    "Connecting refclock to port %s instead.\n",
-                                    ci->name.c_str(ctx), gtg_port.c_str(ctx));
-                        to_rename.emplace_back(port.first, gtg_port);
-                        internal_refclk = true;
-                        ci->params[ctx->id("_GTGREFCLK_USED")] = Property(1, 1);
-                    } else { // driver is IBUFDS_GTE2
-                        if (used) {
-                            int64_t rel_buf_y = ci->params.count(ctx->id("_REL_BUF_Y"))
-                                                        ? 0
-                                                        : int_or_default(driver->params, ctx->id("_REL_BUF_Y"), 0);
-                            // GTREFCLK0 is hardwired to the lower IBUFDS_GTE2,
-                            // GTREFCLK1 to the upper: disconnect (no routing
-                            // needed) and mark the used input
+                } else {
+                    const bool is_gtgrefclk = boost::starts_with(port_name, "GTGREFCLK");
+                    if (is_gtgrefclk) {
+                        // A fabric reference clock given as Vivado takes it, on GTGREFCLK (the
+                        // unused one tied to a constant): the input is enabled as for a clock
+                        // given on GTREFCLK from a BUFG, which is renamed to it below. Only
+                        // GTGREFCLK0 of a GTPE2_COMMON has an enable in the database, and Vivado
+                        // routes a fabric reference clock to it.
+                        const bool no_port_net = port_net == nullptr;
+                        if (no_port_net)
+                            continue;
+                        const bool gtgrefclk_tied_to_constant = !used;
+                        if (gtgrefclk_tied_to_constant) {
                             ci->disconnectPort(port.first);
-                            if (rel_buf_y == 1) {
-                                refclk1_used = true;
-                                ci->params[refclk1_used_attr] = Property(1, 1);
-                            } else {
-                                refclk0_used = true;
-                                ci->params[refclk0_used_attr] = Property(1, 1);
-                            }
                             continue;
                         }
-                    }
-                    if (!internal_refclk) {
-                        if (boost::ends_with(port_name, "0")) {
-                            refclk0_used = used;
-                            ci->params[refclk0_used_attr] = Property(used);
-                        } else {
-                            refclk1_used = used;
-                            ci->params[refclk1_used_attr] = Property(used);
+                        const bool is_gtgrefclk1 = is_gtp && port_name == "GTGREFCLK1";
+                        if (is_gtgrefclk1) {
+                            const NetInfo *gtgrefclk0 = ci->getPort(id_GTGREFCLK0);
+                            const bool gtgrefclk0_has_a_clock = gtgrefclk0 != nullptr &&
+                                                                gtgrefclk0->name != ctx->id("$PACKER_GND_NET") &&
+                                                                gtgrefclk0->name != ctx->id("$PACKER_VCC_NET");
+                            if (gtgrefclk0_has_a_clock)
+                                log_error("GTPE2_COMMON '%s': GTGREFCLK0 and GTGREFCLK1 both have a clock, only one "
+                                          "fabric reference clock is supported\n",
+                                          ci->name.c_str(ctx));
+                            to_rename.emplace_back(port.first, id_GTGREFCLK0);
+                        }
+                        ci->params[ctx->id("_GTGREFCLK_USED")] = Property(1, 1);
+                    } else if (boost::starts_with(port_name, "GTREFCLK")) {
+                        if (port_net == nullptr)
+                            continue;
+                        CellInfo *driver = port_net->driver.cell;
+                        if (driver == nullptr)
+                            log_error("Port %s connected to net %s has no driver!\n", port_name.c_str(),
+                                      port_net->name.c_str(ctx));
+                        bool refclk_tied_to_constant =
+                                !used || driver->type == id_PSEUDO_GND || driver->type == id_PSEUDO_VCC;
+                        if (refclk_tied_to_constant) {
+                            // unused, not a clock
+                            ci->disconnectPort(port.first);
+                            continue;
+                        }
+                        if (driver->type != id_IBUFDS_GTE2) {
+                            if (driver->type != id_BUFGCTRL)
+                                log_error("%s COMMON GTREFCLK connected to unsupported cell type %s\n",
+                                          is_gtp ? "GTPE2" : "GTXE2", driver->type.c_str(ctx));
+                            // Vivado internally always connects to GTGREFCLK0
+                            auto gtg_port = is_gtp ? id_GTGREFCLK0 : id_GTGREFCLK;
+                            log_warning("Internal REFCLK is used for instance '%s', which is not recommended. "
+                                        "Connecting refclock to port %s instead.\n",
+                                        ci->name.c_str(ctx), gtg_port.c_str(ctx));
+                            to_rename.emplace_back(port.first, gtg_port);
+                            internal_refclk = true;
+                            ci->params[ctx->id("_GTGREFCLK_USED")] = Property(1, 1);
+                        } else { // driver is IBUFDS_GTE2
+                            if (used) {
+                                int64_t rel_buf_y = ci->params.count(ctx->id("_REL_BUF_Y"))
+                                                            ? 0
+                                                            : int_or_default(driver->params, ctx->id("_REL_BUF_Y"), 0);
+                                // GTREFCLK0 is hardwired to the lower IBUFDS_GTE2,
+                                // GTREFCLK1 to the upper: disconnect (no routing
+                                // needed) and mark the used input
+                                ci->disconnectPort(port.first);
+                                if (rel_buf_y == 1) {
+                                    refclk1_used = true;
+                                    ci->params[refclk1_used_attr] = Property(1, 1);
+                                } else {
+                                    refclk0_used = true;
+                                    ci->params[refclk0_used_attr] = Property(1, 1);
+                                }
+                                continue;
+                            }
+                        }
+                        if (!internal_refclk) {
+                            if (boost::ends_with(port_name, "0")) {
+                                refclk0_used = used;
+                                ci->params[refclk0_used_attr] = Property(used);
+                            } else {
+                                refclk1_used = used;
+                                ci->params[refclk1_used_attr] = Property(used);
+                            }
                         }
                     }
                 }

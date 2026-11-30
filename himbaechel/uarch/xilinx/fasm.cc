@@ -1144,24 +1144,29 @@ struct FasmBackend
     bool pad_diff_term(const CellInfo *pad) const
     {
         auto is_true = [](const Property &value) {
-            if (value.is_string) {
+            const bool is_string = value.is_string;
+            if (is_string) {
                 std::string text = boost::algorithm::to_upper_copy(value.as_string());
                 return text == "TRUE" || text == "1";
             }
             return value.as_bool();
         };
         auto attr = pad->attrs.find(id_DIFF_TERM);
-        if (attr != pad->attrs.end())
+        const bool has_diff_term_attr = attr != pad->attrs.end();
+        if (has_diff_term_attr)
             return is_true(attr->second);
         const NetInfo *pad_net = pad->getPort(id_PAD);
-        if (pad_net == nullptr)
+        const bool no_pad_net = pad_net == nullptr;
+        if (no_pad_net)
             return false;
         for (auto &usr : pad_net->users) {
             const bool user_is_inbuf = boost::contains(usr.cell->type.str(ctx), "INBUF");
-            if (!user_is_inbuf || usr.port != id_PAD)
+            const bool skip_user = !user_is_inbuf || usr.port != id_PAD;
+            if (skip_user)
                 continue;
             auto param = usr.cell->params.find(id_DIFF_TERM);
-            if (param != usr.cell->params.end() && is_true(param->second))
+            const bool inbuf_enables_diff_term = param != usr.cell->params.end() && is_true(param->second);
+            if (inbuf_enables_diff_term)
                 return true;
         }
         return false;
@@ -1681,7 +1686,8 @@ struct FasmBackend
                     // The 100 ohm termination of an LVDS_25 input pair (DIFF_TERM TRUE, from the
                     // XDC or the IBUFDS), configured on the P half as Vivado does. It needs a
                     // database with the HR IOB33 LVDS_25.DIFF_TERM feature.
-                    if (is_lvds25 && is_master_half && pad_diff_term(pad))
+                    const bool emit_diff_term = is_lvds25 && is_master_half && pad_diff_term(pad);
+                    if (emit_diff_term)
                         write_bit("LVDS_25.DIFF_TERM");
                 }
 
@@ -3449,9 +3455,11 @@ struct FasmBackend
             // DNA_PORT sits in CFG_CENTER_TOP, a tile with no configuration frames: its enable
             // is in the frames of CFG_CENTER_MID, as the one of the ICAP. Without it DOUT
             // reads 0 (measured with Vivado on an XC7A200T).
-            if (ci->type == id_DNA_PORT_DNA_PORT) {
+            const bool is_dna_port = ci->type == id_DNA_PORT_DNA_PORT;
+            if (is_dna_port) {
                 std::string cfg_center_mid = cfg_center_mid_tile();
-                if (cfg_center_mid.empty())
+                const bool no_cfg_center_mid = cfg_center_mid.empty();
+                if (no_cfg_center_mid)
                     log_error("DNA_PORT '%s': no CFG_CENTER_MID tile for its enable.\n", ci->name.c_str(ctx));
                 push(cfg_center_mid);
                 write_bit("DNA_PORT.IN_USE");
@@ -3505,7 +3513,8 @@ struct FasmBackend
     {
         for (int tile = 0; tile < int(ctx->chip_info->tile_insts.ssize()); tile++) {
             std::string name = uarch->tile_name(tile);
-            if (boost::starts_with(name, "CFG_CENTER_MID_"))
+            const bool is_cfg_center_mid = boost::starts_with(name, "CFG_CENTER_MID_");
+            if (is_cfg_center_mid)
                 return name;
         }
         return "";
@@ -3518,17 +3527,18 @@ struct FasmBackend
     {
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
-            if (ci->type != id_XADC_XADC || ci->bel == BelId())
+            const bool skip_cell = ci->type != id_XADC_XADC || ci->bel == BelId();
+            if (skip_cell)
                 continue;
             push(uarch->tile_name(ci->bel.tile));
             push("XADC");
             write_bit("IN_USE");
             // The clock inputs are inverted unless their ZINV bit is set. A clock input tied to 0
             // is VCC inverted after packing, as Vivado sets it (CONVSTCLK of a LiteX XADC).
-            for (auto pin : {"CONVSTCLK", "DCLK"}) {
+            for (auto clk_port : {"CONVSTCLK", "DCLK"}) {
                 const bool is_inverted =
-                        int_or_default(ci->params, ctx->id(std::string("IS_") + pin + "_INVERTED"), 0) != 0;
-                write_bit(std::string("ZINV_") + pin, !is_inverted);
+                        int_or_default(ci->params, ctx->id(std::string("IS_") + clk_port + "_INVERTED"), 0) != 0;
+                write_bit(std::string("ZINV_") + clk_port, !is_inverted);
             }
             for (int reg = 0x40; reg < 0x60; reg++) {
                 char name[8];
