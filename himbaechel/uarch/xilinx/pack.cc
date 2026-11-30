@@ -1728,12 +1728,105 @@ void XilinxPacker::pack_inverters()
     }
 }
 
+// Logic nothing reads.  A mapped netlist can carry flip-flops, LUTs and carry chains whose outputs reach no
+// port and no primitive that is not plain logic (a register bank a parameter left unused, a duplicated
+// register that lost its loads): on legend64 959 cells, which Vivado's opt_design removes and nextpnr placed,
+// routed and timed.  -o sweep=on removes them (off by default); a KEEP or DONT_TOUCH attribute on a cell, or on
+// the net it drives, keeps the cell and what feeds it.
+static void sweep_unread_logic(Context *ctx)
+{
+    pool<IdString> plain_logic;
+    for (const char *t : {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "LUT6_2", "INV", "FDRE", "FDSE", "FDCE",
+                          "FDPE", "FDRE_1", "FDSE_1", "FDCE_1", "FDPE_1", "MUXF7", "MUXF8", "CARRY4", "MUXCY", "XORCY",
+                          "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D", "RAM128X1S", "RAM128X1D", "RAM256X1S",
+                          "RAM256X1D", "RAM512X1S", "RAM512X1D", "RAM32M", "RAM64M"})
+        plain_logic.insert(ctx->id(t));
+    const IdString keep_attrs[] = {ctx->id("KEEP"), ctx->id("keep"), ctx->id("DONT_TOUCH"), ctx->id("dont_touch")};
+    pool<IdString> live;
+    std::vector<CellInfo *> work;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        bool kept = !plain_logic.count(ci->type);
+        for (IdString k : keep_attrs)
+            kept |= ci->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(ci->name);
+            work.push_back(ci);
+        }
+    }
+    // a keep attribute on a net keeps its driver (and so what feeds it)
+    for (auto &net : ctx->nets) {
+        CellInfo *drv = net.second->driver.cell;
+        if (drv == nullptr || live.count(drv->name))
+            continue;
+        bool kept = false;
+        for (IdString k : keep_attrs)
+            kept |= net.second->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(drv->name);
+            work.push_back(drv);
+        }
+    }
+    while (!work.empty()) {
+        CellInfo *ci = work.back();
+        work.pop_back();
+        for (auto &port : ci->ports) {
+            if (port.second.type == PORT_OUT || port.second.net == nullptr)
+                continue;
+            CellInfo *drv = port.second.net->driver.cell;
+            if (drv != nullptr && live.insert(drv->name).second)
+                work.push_back(drv);
+        }
+    }
+    std::vector<IdString> dead;
+    dict<IdString, int> by_type;
+    for (auto &cell : ctx->cells)
+        if (!live.count(cell.first)) {
+            dead.push_back(cell.first);
+            by_type[cell.second->type]++;
+        }
+    if (dead.empty())
+        return;
+    for (IdString name : dead) {
+        CellInfo *ci = ctx->cells.at(name).get();
+        for (auto &port : ci->ports)
+            if (port.second.net != nullptr)
+                ci->disconnectPort(port.first);
+    }
+    for (IdString name : dead)
+        ctx->cells.erase(name);
+    std::vector<IdString> dead_nets;
+    for (auto &net : ctx->nets)
+        if (net.second->driver.cell == nullptr && net.second->users.empty())
+            dead_nets.push_back(net.first);
+    // and every alias naming one (createNet makes a net its own alias; the frontend adds the netlist's other
+    // names), or a later lookup by alias or a new net of the same name would find a net that is gone
+    pool<IdString> gone(dead_nets.begin(), dead_nets.end());
+    std::vector<IdString> dead_aliases;
+    for (auto &alias : ctx->net_aliases)
+        if (gone.count(alias.second))
+            dead_aliases.push_back(alias.first);
+    for (IdString alias : dead_aliases)
+        ctx->net_aliases.erase(alias);
+    for (IdString name : dead_nets)
+        ctx->nets.erase(name);
+    std::string types;
+    for (auto &t : by_type)
+        types += stringf(" %d %s", t.second, t.first.c_str(ctx));
+    log_info("Removed %d cells nothing reads:%s\n", int(dead.size()), types.c_str());
+}
+
 void XilinxImpl::pack()
 {
     const ArchArgs &args = ctx->args;
     if (args.options.count("xdc")) {
         parse_xdc(args.options["xdc"].as<std::string>());
     }
+    // Opt-in (-o sweep=on): the pass names the cell types and attributes it looks for, and a new IdString
+    // before packing renumbers every one made after it
+    const std::string sweep = args.options.count("sweep") ? args.options.at("sweep").as<std::string>() : "off";
+    if (sweep != "off" && sweep != "0")
+        sweep_unread_logic(ctx);
     resolve_user_bels();
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site
