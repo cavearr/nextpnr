@@ -136,6 +136,21 @@ def cal_scale(c):
 def cal_per_use(c):
     if TIMING_CAL is None or c is None or c not in TIMING_CAL.get("per_use", {}): return None
     v = TIMING_CAL["per_use"][c]; return (float(v["rise"]), float(v["fall"]))
+SITE_ZERO_SEEN = set()
+def site_pip_zero(bel_name, src_wire):
+    """--timing-cal "site_zero": true: slice-internal pips that Vivado times as a zero net delay cost 0 instead of the 20 ps
+    stub: COUTUSED (CARRY4 CO3 to the COUT pin, the carry chain's link to the next slice) and the flip-flop input muxes
+    ([A-D]FFMUX, [A-D]5FFMUX) when fed from inside the slice (LUT O5/O6, CARRY4 sum/carry, F7/F8), not from the AX-DX
+    bypass pin (that stub stays: the fit's BYP cost was measured with it)"""
+    if TIMING_CAL is None or not TIMING_CAL.get("site_zero"): return False
+    z = bel_name == "COUTUSED" or (_re.fullmatch(r'[A-D]5?FFMUX', bel_name) is not None
+                                   and _re.fullmatch(r'[A-D]X', src_wire) is None)
+    if z: SITE_ZERO_SEEN.add((bel_name, src_wire))
+    return z
+def cal_pair(section, pin, dflt):
+    """--timing-cal "setup" / "hold" {pin: [min, max]} (ps): a measured figure in place of a stub"""
+    v = TIMING_CAL.get(section, {}).get(pin) if TIMING_CAL is not None else None
+    return TimingValue(int(v[0]), int(v[1])) if v else dflt
 def cal_tv(lo, hi):
     lo, hi = int(round(max(lo, 0))), int(round(max(hi, 0)))
     return TimingValue(min(lo, hi), max(lo, hi))
@@ -455,7 +470,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                     site_key=variant_key,
                     bel_name=bel_name,
                     pip_config=ch.strs.id(bel_pin).index,
-                    timing=site_timing.internal(site_pip.src_wire().name(), site_pip.dst_wire().name()) if site_timing else "SITE_NULL"
+                    timing=site_timing.internal(site_pip.src_wire().name(), site_pip.dst_wire().name()) if site_timing
+                        else ("SITE_ZERO" if site_pip_zero(bel_name, site_pip.src_wire().name()) else "SITE_NULL")
                 )
     # Import tile pips
     for pip in tile.pips():
@@ -551,24 +567,40 @@ def import_bram_timings(timing, sdf, device):
             port = port[:-1]
         return table.get(port)
 
-    def import_bus_sethold(cell, port, width, clock, entry):
+    # --timing-cal "bram": {"setup"|"hold": {key: [min, max]}, "clk_q": {"DO": [min, max]}} (ps) replaces the figures above
+    # pin by pin: keys ADDR, WE, EN, RST, DI_WF / DI_RF / DI_NC (data in, by WRITE_MODE), DO (clock to out, no output register)
+    bcal = TIMING_CAL.get("bram", {}) if TIMING_CAL is not None else {}
+    def bram_key(port):
+        p = port[:-1] if port[-1:] in ("L", "U") else port
+        for pre, k in (("ADDR", "ADDR"), ("WE", "WE"), ("EN", "EN"), ("RSTRAM", "RST")):
+            if p.startswith(pre): return k
+        return None
+    def bram_tv(kind, key, dflt):
+        v = bcal.get(kind, {}).get(key) if key else None
+        return TimingValue(int(v[0]), int(v[1])) if v else dflt
+
+    def import_bus_sethold(cell, port, width, clock, entry, key=None):
+        key = key or bram_key(port)
         override = vivado_hold_ps(port)
         hold = TimingValue(override) if override is not None else TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000))
+        hold = bram_tv("hold", key, hold)
+        setup = bram_tv("setup", key, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)))
         for i in range(width):
-            cell.add_setup_hold(clock, f"{port}{i}", ClockEdge.RISING, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)),
-                hold)
+            cell.add_setup_hold(clock, f"{port}{i}", ClockEdge.RISING, setup, hold)
 
     def import_bus_clkq(cell, port, width, clock, entry):
-        for i in range(width):
-            cell.add_clock_out(clock, f"{port}{i}", ClockEdge.RISING, TimingValue(int(min(entry.rising.minv, entry.falling.minv)*1000),
+        tv = bram_tv("clk_q", "DO", TimingValue(int(min(entry.rising.minv, entry.falling.minv)*1000),
                 int(max(entry.rising.maxv, entry.falling.maxv)*1000)))
+        for i in range(width):
+            cell.add_clock_out(clock, f"{port}{i}", ClockEdge.RISING, tv)
 
 
     def import_pin_sethold(cell, port, clock, entry):
         override = vivado_hold_ps(port)
         hold = TimingValue(override) if override is not None else TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000))
-        cell.add_setup_hold(clock, f"{port}", ClockEdge.RISING, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)),
-                hold)
+        key = bram_key(port)
+        cell.add_setup_hold(clock, f"{port}", ClockEdge.RISING,
+                bram_tv("setup", key, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000))), bram_tv("hold", key, hold))
 
     # The data-in setup and hold depend on the port's WRITE_MODE: the SDF has
     # one cell per RAM_MODE and WRITE_MODE (NC = NO_CHANGE, RF = READ_FIRST,
@@ -583,10 +615,10 @@ def import_bram_timings(timing, sdf, device):
             sdfcell = sdf.cells[(f"RAMBFIFO36E1RAM_MODE_{ram_mode}_U_WRITE_MODE_U_{mode}_EN_ECC_READ_FALSE_EN_ECC_WRITE_FALSE", "RAMBFIFO36E1")]
             for entry in sdfcell.entries:
                 if isinstance(entry, parse_sdf.SetupHoldCheck):
-                    if port == "A" and entry.pin == "DIADIU": import_bus_sethold(cell, "DIADI", di_width, clock_a, entry)
-                    if port == "A" and entry.pin == "DIPADIPU": import_bus_sethold(cell, "DIPADIP", dip_width, clock_a, entry)
-                    if port == "B" and entry.pin == "DIBDIU": import_bus_sethold(cell, "DIBDI", di_width, "CLKBWRCLK" + clk_sfx, entry)
-                    if port == "B" and entry.pin == "DIPBDIPU": import_bus_sethold(cell, "DIPBDIP", dip_width, "CLKBWRCLK" + clk_sfx, entry)
+                    if port == "A" and entry.pin == "DIADIU": import_bus_sethold(cell, "DIADI", di_width, clock_a, entry, key="DI_" + mode)
+                    if port == "A" and entry.pin == "DIPADIPU": import_bus_sethold(cell, "DIPADIP", dip_width, clock_a, entry, key="DI_" + mode)
+                    if port == "B" and entry.pin == "DIBDIU": import_bus_sethold(cell, "DIBDI", di_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
+                    if port == "B" and entry.pin == "DIPBDIPU": import_bus_sethold(cell, "DIPBDIP", dip_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
 
     write_modes = ("NC", "RF", "WF")
     for wsdp, rsdp, mode_a, mode_b in itertools.product((False, True), (False, True), write_modes, write_modes):
@@ -879,6 +911,9 @@ def main():
     else:
         # Stub timing class
         ch.timing.set_pip_class("DEFAULT", "SITE_NULL", delay=TimingValue(20))
+        if TIMING_CAL is not None and TIMING_CAL.get("site_zero"):
+            ch.timing.set_pip_class("DEFAULT", "SITE_ZERO", delay=TimingValue(0))
+            print(f"--timing-cal site_zero: {sorted(SITE_ZERO_SEEN)}", file=sys.stderr)
         if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
             # a stage on pin j costs lut_pin[Aj] beyond its IMUX pip: LUTPIN<j> + the LUT arc (LUT_CAL_BASE) + what nextpnr already
             # prices in every stage outside the fit's IMUX/wire classes (site exit stub, CLB tile pips): lut_stage_overhead, measured by
@@ -903,22 +938,27 @@ def main():
         ff_d_setup = TimingValue(34) if is_virtex7 else TimingValue(100, 100)
         ff_d_hold = TimingValue(87) if is_virtex7 else TimingValue(200, 200)
         ff_clk_q = TimingValue(100, 303) if is_virtex7 else TimingValue(300, 350)
+        # --timing-cal "clk_q" [min, max] (ps): the flip-flop's clock to out, measured, in place of the stub
+        if TIMING_CAL is not None and "clk_q" in TIMING_CAL:
+            ff_clk_q = TimingValue(int(TIMING_CAL["clk_q"][0]), int(TIMING_CAL["clk_q"][1]))
         def add_lut_timing(lut):
             for i in range(1, 6+1):
                 lut.add_comb_arc(f"A{i}", "O6", lut_delay or TimingValue(100, 125))
                 if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut_delay or TimingValue(120, 150))
             for i in range(1, 8+1):
-                lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, TimingValue(100, 500), TimingValue(100, 200))
-            lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, TimingValue(100, 600), TimingValue(100, 100))
-            lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, TimingValue(100, 100), TimingValue(100, 100))
+                lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, cal_pair("setup", "WA", TimingValue(100, 500)),
+                    cal_pair("hold", "WA", TimingValue(100, 200)))
+            lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, cal_pair("setup", "WE", TimingValue(100, 600)), cal_pair("hold", "WE", TimingValue(100, 100)))
+            lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
             # DI2 is the data input of the O6 half of a 32-deep LUT-RAM (RAMD32 at
             # O6) and of an SRL16E: without a setup check those writes go untimed.
-            lut.add_setup_hold("CLK", "DI2", ClockEdge.RISING, TimingValue(100, 100), TimingValue(100, 100))
+            lut.add_setup_hold("CLK", "DI2", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
         add_lut_timing(ch.timing.add_cell_variant("DEFAULT", "SLICE_LUTX"))
         ff = ch.timing.add_cell_variant("DEFAULT", "SLICE_FFX")
-        ff.add_setup_hold("CK", "CE", ClockEdge.RISING, TimingValue(100, 100), TimingValue(0, 0))
-        ff.add_setup_hold("CK", "SR", ClockEdge.RISING, TimingValue(100, 100), TimingValue(0, 0))
-        ff.add_setup_hold("CK", "D", ClockEdge.RISING, ff_d_setup, ff_d_hold)
+        # --timing-cal "setup" / "hold" {D, CE, SR} (ps, [min, max]): the flip-flop's, measured, in place of the stubs
+        ff.add_setup_hold("CK", "CE", ClockEdge.RISING, cal_pair("setup", "CE", TimingValue(100, 100)), cal_pair("hold", "CE", TimingValue(0, 0)))
+        ff.add_setup_hold("CK", "SR", ClockEdge.RISING, cal_pair("setup", "SR", TimingValue(100, 100)), cal_pair("hold", "SR", TimingValue(0, 0)))
+        ff.add_setup_hold("CK", "D", ClockEdge.RISING, cal_pair("setup", "D", ff_d_setup), cal_pair("hold", "D", ff_d_hold))
         ff.add_clock_out("CK", "Q", ClockEdge.RISING, ff_clk_q)
 
         # Load SDF for carry and mux
