@@ -60,6 +60,8 @@ void XilinxImpl::refine_sparse_bels()
             ctx->args.options.count("sparse-refine") ? ctx->args.options.at("sparse-refine").as<std::string>() : "off";
     if (opt == "off" || opt == "0")
         return;
+    if (opt != "on" && opt != "1")
+        log_error("-o sparse-refine=%s: expected on, 1, off or 0\n", opt.c_str());
     const int radius = 80;        // tiles, Manhattan, from the cell's current site
     const int max_passes = 8;
     const size_t big_net = 2000;  // a clock or reset: moving one pin changes nothing worth the time
