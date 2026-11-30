@@ -33,7 +33,10 @@
 
 #include "placer_heap.h"
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <Eigen/Core>
 #include <Eigen/IterativeLinearSolvers>
 #include <boost/optional.hpp>
@@ -177,12 +180,37 @@ class HeAPPlacer
             if (!in)
                 log_error("cannot read placer seed file '%s'\n", cfg.seedFile.c_str());
             std::string line;
+            int line_no = 0;
+            // "<cell>\t<x>\t<y>[\t...]": a coordinate must be a whole integer
+            auto parse_int = [](const std::string &field, int &value) {
+                if (field.empty())
+                    return false;
+                char *end = nullptr;
+                errno = 0;
+                long v = std::strtol(field.c_str(), &end, 10);
+                if (errno != 0 || *end != '\0' || v < std::numeric_limits<int>::min() ||
+                    v > std::numeric_limits<int>::max())
+                    return false;
+                value = int(v);
+                return true;
+            };
             while (std::getline(in, line)) {
+                ++line_no;
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                if (line.empty() || line[0] == '#')
+                    continue;
                 auto t1 = line.find('\t');
                 auto t2 = line.find('\t', t1 + 1);
                 if (t1 == std::string::npos || t2 == std::string::npos)
                     continue;
-                seed[ctx->id(line.substr(0, t1))] = std::make_pair(std::atoi(line.c_str() + t1 + 1), std::atoi(line.c_str() + t2 + 1));
+                auto t3 = line.find('\t', t2 + 1);
+                int x = 0, y = 0;
+                if (!parse_int(line.substr(t1 + 1, t2 - t1 - 1), x) ||
+                    !parse_int(line.substr(t2 + 1, t3 == std::string::npos ? std::string::npos : t3 - t2 - 1), y))
+                    log_error("placer seed file '%s', line %d: the coordinates are not integers: '%s'\n",
+                              cfg.seedFile.c_str(), line_no, line.c_str());
+                seed[ctx->id(line.substr(0, t1))] = std::make_pair(x, y);
             }
             log_info("placer seed: %zu cell positions from %s\n", seed.size(), cfg.seedFile.c_str());
         }
@@ -212,7 +240,14 @@ class HeAPPlacer
                 seeded++;
             }
             log_info("placer seed: %d of %zu movable cells start at their seeded positions\n", seeded, place_cells.size());
+            if (cfg.legaliseOnly && seeded < int(place_cells.size()))
+                log_warning("placer seed: --placer-heap-legalise-only with %d movable cells not in the seed; they are "
+                            "legalised from their random initial positions\n",
+                            int(place_cells.size()) - seeded);
         }
+        if (cfg.legaliseOnly && seed.empty())
+            log_error("--placer-heap-legalise-only needs a seed (--placer-heap-seed): there is no placement to "
+                      "legalise\n");
         update_all_chains();
         wirelen_t hpwl = total_hpwl();
         log_info("Creating initial analytic placement for %d cells, %s placement wirelen = %d.\n",
@@ -1250,9 +1285,19 @@ class HeAPPlacer
                 // Say what would not settle: the unplaced cells by type and
                 // region, and the cells ripped up and re-legalised most often.
                 dict<std::pair<IdString, IdString>, int> unplaced;
-                for (auto cell : p->solve_cells)
-                    if (cell->bel == BelId())
-                        ++unplaced[{cell->type, cell->region ? cell->region->name : IdString()}];
+                for (auto cell : p->solve_cells) {
+                    if (cell->bel != BelId())
+                        continue;
+                    const IdString region = cell->region ? cell->region->name : IdString();
+                    // a cluster root stands for its whole cluster, which is unplaced with it
+                    if (cell->cluster != ClusterId() && p->cluster2cells.count(cell->cluster)) {
+                        for (auto member : p->cluster2cells.at(cell->cluster))
+                            if (member->bel == BelId())
+                                ++unplaced[{member->type, region}];
+                    } else {
+                        ++unplaced[{cell->type, region}];
+                    }
+                }
                 log_info("Legaliser gave up after %lld legalisations, on '%s' (%s%s%s); unplaced:\n",
                          (long long)total_iters_noreset, ctx->nameOf(ci), ci->type.c_str(ctx),
                          ci->region ? ", region " : "", ci->region ? ci->region->name.c_str(ctx) : "");
