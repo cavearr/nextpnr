@@ -22,3 +22,7 @@ Vivado does.
 `.github/scripts/check-bufr-routethru.sh` fails on any
 `HCLK_IOI_RCLK_BEFORE_DIV<i>` whose BUFR slot isn't in use. Before the fix it
 failed on this design for every seed tried (no seed and seeds 1-5).
+
+On the board, main's bitstream leaves `led[0]` (the BUFG's counter) dark;
+with the fix it flashes about once every 1.4 s, as a 24-bit counter at
+12 MHz should. `led[1]` stays off in both, since nothing drives C17.
