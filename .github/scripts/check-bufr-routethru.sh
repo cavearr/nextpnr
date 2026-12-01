@@ -13,6 +13,10 @@
 # Usage: check-bufr-routethru.sh <produced.fasm>
 set -euo pipefail
 fasm="${1:?usage: $0 <fasm>}"
+if [ ! -r "$fasm" ]; then
+    echo "::error::cannot read $fasm"
+    exit 2
+fi
 bad=0
 while read -r tile i; do
     case "$i" in 2) y=0 ;; 3) y=1 ;; 0) y=2 ;; 1) y=3 ;; *) echo "unexpected divider input $i"; exit 2 ;; esac
