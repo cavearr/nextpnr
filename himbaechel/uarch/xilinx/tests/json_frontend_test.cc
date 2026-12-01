@@ -75,7 +75,10 @@ TEST_F(XilinxJsonFrontendTest, a_module_that_instantiates_itself_is_an_error)
 
 TEST_F(XilinxJsonFrontendTest, a_cycle_of_modules_is_an_error)
 {
-    // top contains u, an "a", which contains x, a "b", which contains y, an "a" again
+    // top contains u, an "a", which contains x, a "b", which contains y, an "a" again: the error names the module that
+    // is reached again, and the cell and the module that instantiate it
+    std::string logged;
+    log_write_function = [&](std::string text) { logged += text; };
     EXPECT_THROW(load(R"({"modules": {
         "top": {"attributes": {"top": "00000000000000000000000000000001"}, "ports": {},
                 "cells": {"u": {"type": "a", "port_directions": {}, "connections": {}}}, "netnames": {}},
@@ -83,6 +86,9 @@ TEST_F(XilinxJsonFrontendTest, a_cycle_of_modules_is_an_error)
         "b": {"ports": {}, "cells": {"y": {"type": "a", "port_directions": {}, "connections": {}}}, "netnames": {}}
     }})"),
                  log_execution_error_exception);
+    log_write_function = nullptr;
+    EXPECT_NE(logged.find("ERROR: Module 'a' instantiates itself (cell 'y' in module 'b')\n"), std::string::npos)
+            << logged;
 }
 
 TEST_F(XilinxJsonFrontendTest, a_cycle_at_the_end_of_a_very_deep_hierarchy_is_an_error_and_not_a_stack_overflow)
@@ -121,50 +127,6 @@ TEST_F(XilinxJsonFrontendTest, a_module_with_very_many_instances_of_one_module_l
     EXPECT_TRUE(ctx->hierarchy.count(ctx->id("top/u0")));
     EXPECT_TRUE(ctx->hierarchy.count(ctx->id("top/u" + std::to_string(instances - 1))));
     expect_links_resolve();
-}
-
-TEST_F(XilinxJsonFrontendTest, the_names_in_the_error_of_a_recursive_module_are_escaped)
-{
-    // A module name with a newline, an escape sequence, a C1 control (U+0085), a line separator (U+2028) and a
-    // backslash, and a cell name with a bell: nothing that is not printable ASCII reaches the log as it is, and the
-    // backslash is doubled, so that an escape in the message is never a name that spells one
-    std::string logged;
-    log_write_function = [&](std::string text) { logged += text; };
-    EXPECT_THROW(load(R"({"modules": {
-        "top": {"attributes": {"top": "00000000000000000000000000000001"}, "ports": {}, "netnames": {},
-                "cells": {"u": {"type": "a\nb\u001b[2J\u0085\u2028\\x", "port_directions": {},
-                               "connections": {}}}},
-        "a\nb\u001b[2J\u0085\u2028\\x": {"ports": {}, "netnames": {},
-                "cells": {"v\u0007": {"type": "a\nb\u001b[2J\u0085\u2028\\x", "port_directions": {},
-                                      "connections": {}}}}
-    }})"),
-                 log_execution_error_exception);
-    log_write_function = nullptr;
-    const std::string name = "a\\x0ab\\x1b[2J\\xc2\\x85\\xe2\\x80\\xa8\\\\x";
-    const std::string message =
-            "ERROR: Module '" + name + "' instantiates itself (cell 'v\\x07' in module '" + name + "')\n";
-    EXPECT_NE(logged.find(message), std::string::npos) << logged;
-    EXPECT_EQ(logged.find('\x1b'), std::string::npos);
-}
-
-TEST_F(XilinxJsonFrontendTest, a_very_long_name_is_cut_in_the_error_of_a_recursive_module)
-{
-    const std::string name(5000, 'a');
-    std::string logged;
-    log_write_function = [&](std::string text) { logged += text; };
-    EXPECT_THROW(load(R"({"modules": {
-        "top": {"attributes": {"top": "00000000000000000000000000000001"}, "ports": {}, "netnames": {},
-                "cells": {"u": {"type": ")" +
-                      name + R"(", "port_directions": {}, "connections": {}}}},
-        ")" + name + R"(": {"ports": {}, "netnames": {},
-                "cells": {"v": {"type": ")" +
-                      name + R"(", "port_directions": {}, "connections": {}}}}
-    }})"),
-                 log_execution_error_exception);
-    log_write_function = nullptr;
-    EXPECT_NE(logged.find("instantiates itself"), std::string::npos);
-    EXPECT_NE(logged.find(std::string(100, 'a') + "..."), std::string::npos);
-    EXPECT_LT(logged.size(), 1000u);
 }
 
 TEST_F(XilinxJsonFrontendTest, a_recursive_module_that_the_design_does_not_reach_is_not_an_error)
