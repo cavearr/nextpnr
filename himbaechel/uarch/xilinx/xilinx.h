@@ -184,8 +184,45 @@ struct XilinxImpl : HimbaechelAPI
     // Cached: is_pip_unavail is on the router's hot path.
     mutable bool design_has_bufr = false;
     mutable bool design_has_bufr_valid = false;
-    bool checkPipAvail(PipId pip) const override { return !is_pip_unavail(pip); }
-    bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override { return !is_pip_unavail(pip); }
+    // Both inline, as on main: the router asks for every pip it explores.  Without -o pr-reserve and -o pr-window
+    // they are the one is_pip_unavail call; those options' rules are out of line (pr_window.cc).
+    bool checkPipAvail(PipId pip) const override
+    {
+        if (is_pip_unavail(pip))
+            return false;
+        return !prw_has_reserved || !pr_reserve_pip_blocked(pip);
+    }
+    bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override
+    {
+        if (!checkPipAvail(pip))
+            return false;
+        return !prw_active || net == nullptr || pr_window_pip_avail(pip, net);
+    }
+
+    // -o pr-window=x0,y0,x1,y1 with -o pr-cells=<prefix>: a reconfigurable
+    // window of the tile grid (pr_window.cc).  The cells named by the prefix
+    // are placed inside it and no other cell is; a pip inside it may only be
+    // used by a net with a pin inside, so the static design never routes
+    // through the window and the window's frames can be rewritten alone.
+    bool prw_active = false;
+    bool prw_has_reserved = false; // -o pr-reserve withheld a wire: checkPipAvail asks pr_reserve_pip_blocked
+    int prw_x0 = 0, prw_y0 = 0, prw_x1 = -1, prw_y1 = -1;
+    std::string prw_prefix;
+    std::vector<uint8_t> prw_tile;               // tile index -> inside the window
+    std::vector<int8_t> prw_net_class;           // net name index -> class, read-only while a router runs (-1: not indexed)
+    pool<IdString> prw_cells;                    // the window cells: the prefix, and their whole clusters
+    void init_pr_window();
+    bool pr_window_cell(const CellInfo *ci) const;
+    bool pr_window_net(const NetInfo *net) const;
+    bool pr_window_pip_avail(PipId pip, const NetInfo *net) const; // the window rule, prw_active only
+    bool pr_reserve_pip_blocked(PipId pip) const;                 // the pip leads onto or off a reserved wire
+    int pr_window_net_class(const NetInfo *net) const; // 0 static, 1 crossing, 2 internal
+    void pr_window_index_nets();                        // single-threaded, before each router entry
+    void pr_window_reserve();                           // -o pr-reserve=<file>, a window build
+    pool<WireId> prw_reserved_wires;
+    bool checkWireAvail(WireId wire) const override { return prw_reserved_wires.empty() || !prw_reserved_wires.count(wire); }
+    void pr_window_constrain_cells();
+    void pr_window_report();
 
     // Flow management
     void parse_xdc(const std::string &filename);

@@ -112,6 +112,17 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("holdbufs", po::value<std::string>(),
                            "before placing, re-create the reference build's hold-fix feedthrough buffers listed in "
                            "this file (scripts/routing_dump.py), so -o preplaced / -o prerouted replay them too");
+    specific.add_options()("pr-window", po::value<std::string>(),
+                           "x0,y0,x1,y1 (tile grid, inclusive): a reconfigurable window. The cells named by -o pr-cells "
+                           "are placed inside it and nothing else is; a pip inside it may only be used by a net with a "
+                           "pin inside, so the static design never routes through it (pr_window.cc)");
+    specific.add_options()("pr-cells", po::value<std::string>(), "name prefix of the cells inside the -o pr-window");
+    specific.add_options()("pr-reserve", po::value<std::string>(),
+                           "one bel name per line: the wire on each bel's pin is withheld from every net "
+                           "(a window build keeps off the nodes the static design drives into the window)");
+    specific.add_options()("pr-interface", po::value<std::string>(),
+                           "after routing, write the -o pr-window boundary crossings here, one per line: "
+                           "\"<net>\\t<in|out|reentry|reexit>\\t<tile>/<wire>\" (real tile names), what a window-only build routes from");
     specific.add_options()("clock-tree", po::value<std::string>(),
                            "global clock insertion delay model: on (default; dies with measured clock delays only), "
                            "off, or force (an uncalibrated die takes the xc7vx485t's); see clock_tree.cc");
@@ -267,6 +278,7 @@ void XilinxImpl::init(Context *ctx)
         tile_status.at(i).site_variant.resize(extra_data->sites.ssize());
     }
     init_part_resources();
+    init_pr_window();
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
@@ -1148,6 +1160,7 @@ void XilinxImpl::prePlace()
     check_part_limits();
     apply_preplaced();
     close_routed_tiles();
+    pr_window_constrain_cells();
     // Before placement, so the measured table reaches the placer (through
     // predictDelay and criticality) as well as the router's A* guidance.  On by
     // default: the measured matrix converges the router (rocket goes from 672
@@ -1371,6 +1384,16 @@ void XilinxImpl::preRoute()
         }
     }
     find_source_sink_locs();
+    pr_window_reserve();
+    pr_window_index_nets();
+    if (prw_active) {
+        // the window's net-class rules are in checkPipAvailForNet, which router1 does not ask
+        std::string router = str_or_default(ctx->settings, ctx->id("router"), "default");
+        if (router == "default")
+            router = getDefaultRouter();
+        if (router != "router2")
+            log_error("-o pr-window needs router2 (--router router2), not %s\n", router.c_str());
+    }
     route_clocks();
     apply_prerouted();
 }
@@ -1726,6 +1749,8 @@ void XilinxImpl::postRoute()
     // Again: the hold-fix buffers are LUT cells, and FASM is written next.
     check_part_limits();
     fixup_routing();
+    // -o pr-window: the crossings of the final routing, after hold-fix and the LUT input re-binding
+    pr_window_report();
     ctx->assignArchInfo();
     // The router's own timing report came before fixup_routing moved the permuted LUT inputs to their physical pins and
     // re-bound their routes, so it used estimates for them; analyse again, so the logged Fmax and --report agree with
