@@ -33,9 +33,13 @@
 
 #include "placer_heap.h"
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <Eigen/Core>
 #include <Eigen/IterativeLinearSolvers>
+#include <boost/lexical_cast.hpp>
 #include <boost/optional.hpp>
 #include <chrono>
 #include <deque>
@@ -172,7 +176,47 @@ class HeAPPlacer
         for (auto &cell : ctx->cells)
             if (!cell.second->isPseudo() && cell.second->cluster != ClusterId())
                 cluster2cells[cell.second->cluster].push_back(cell.second.get());
+        if (!cfg.seedFile.empty()) {
+            std::ifstream in(cfg.seedFile);
+            if (!in)
+                log_error("cannot read placer seed file '%s'\n", cfg.seedFile.c_str());
+            std::string line;
+            int line_no = 0;
+            // "<cell>\t<x>\t<y>[\t...]": a coordinate must be a whole integer
+            auto parse_int = [](const std::string &field, int &value) {
+                if (field.empty())
+                    return false;
+                char *end = nullptr;
+                errno = 0;
+                long v = std::strtol(field.c_str(), &end, 10);
+                if (errno != 0 || *end != '\0' || v < std::numeric_limits<int>::min() ||
+                    v > std::numeric_limits<int>::max())
+                    return false;
+                value = int(v);
+                return true;
+            };
+            while (std::getline(in, line)) {
+                ++line_no;
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                if (line.empty() || line[0] == '#')
+                    continue;
+                auto t1 = line.find('\t');
+                auto t2 = line.find('\t', t1 + 1);
+                if (t1 == std::string::npos || t2 == std::string::npos)
+                    continue;
+                auto t3 = line.find('\t', t2 + 1);
+                int x = 0, y = 0;
+                if (!parse_int(line.substr(t1 + 1, t2 - t1 - 1), x) ||
+                    !parse_int(line.substr(t2 + 1, t3 == std::string::npos ? std::string::npos : t3 - t2 - 1), y))
+                    log_error("placer seed file '%s', line %d: the coordinates are not integers: '%s'\n",
+                              cfg.seedFile.c_str(), line_no, line.c_str());
+                seed[ctx->id(line.substr(0, t1))] = std::make_pair(x, y);
+            }
+            log_info("placer seed: %zu cell positions from %s\n", seed.size(), cfg.seedFile.c_str());
+        }
     }
+    dict<IdString, std::pair<int, int>> seed;
 
     bool place()
     {
@@ -183,11 +227,33 @@ class HeAPPlacer
         build_fast_bels();
         alloc_control_sets();
         seed_placement();
+        if (!seed.empty()) {
+            int seeded = 0;
+            for (auto cell : place_cells) {
+                auto it = seed.find(cell->name);
+                if (it == seed.end())
+                    continue;
+                auto &cl = cell_locs.at(cell->name);
+                cl.x = std::max(0, std::min(max_x, it->second.first));
+                cl.y = std::max(0, std::min(max_y, it->second.second));
+                cl.rawx = cl.x;
+                cl.rawy = cl.y;
+                seeded++;
+            }
+            log_info("placer seed: %d of %zu movable cells start at their seeded positions\n", seeded, place_cells.size());
+            if (cfg.legaliseOnly && seeded < int(place_cells.size()))
+                log_warning("placer seed: --placer-heap-legalise-only with %d movable cells not in the seed; they are "
+                            "legalised from their random initial positions\n",
+                            int(place_cells.size()) - seeded);
+        }
+        if (cfg.legaliseOnly && seed.empty())
+            log_error("--placer-heap-legalise-only needs a seed (--placer-heap-seed): there is no placement to "
+                      "legalise\n");
         update_all_chains();
         wirelen_t hpwl = total_hpwl();
-        log_info("Creating initial analytic placement for %d cells, random placement wirelen = %d.\n",
-                 int(place_cells.size()), int(hpwl));
-        for (int i = 0; i < 4; i++) {
+        log_info("Creating initial analytic placement for %d cells, %s placement wirelen = %d.\n",
+                 int(place_cells.size()), seed.empty() ? "random" : "seeded", int(hpwl));
+        for (int i = 0; i < 4 && !cfg.legaliseOnly; i++) {
             setup_solve_cells();
             auto solve_startt = std::chrono::high_resolution_clock::now();
 #ifdef NPNR_DISABLE_THREADS
@@ -248,7 +314,7 @@ class HeAPPlacer
                      cfg.cell_placement_timeout);
         else
             log_info("Running main analytical placer.\n");
-        while (stalled < 5 && (solved_hpwl <= legal_hpwl * 0.8)) {
+        while (stalled < 5 && (solved_hpwl <= legal_hpwl * 0.8) && !(cfg.legaliseOnly && iter > 0)) {
             // Alternate between particular bel types and all bels
             for (auto &run : heap_runs) {
                 auto run_startt = std::chrono::high_resolution_clock::now();
@@ -260,6 +326,9 @@ class HeAPPlacer
                 auto solve_startt = std::chrono::high_resolution_clock::now();
 
                 // Build the connectivity matrix and run the solver; multithreaded between x and y axes if applicable
+                if (cfg.legaliseOnly) {
+                    // the seeded positions are the solution: spread and legalise them
+                } else
 #ifndef NPNR_DISABLE_THREADS
                 if (solve_cells.size() >= 500) {
                     boost::thread xaxis([&]() { build_solve_direction(false, (iter == 0) ? -1 : iter); });
@@ -927,6 +996,8 @@ class HeAPPlacer
             func(usr.value, usr.index);
     }
 
+    double arc_weight = getenv("NPNR_HEAP_ARC_WEIGHT") ? atof(getenv("NPNR_HEAP_ARC_WEIGHT")) : 0.0;
+    double arc_crit_min = getenv("NPNR_HEAP_ARC_CRIT") ? atof(getenv("NPNR_HEAP_ARC_CRIT")) : 0.5;
     // Build the system of equations for either X or Y
     void build_equations(EquationSystem<double> &es, bool yaxis, int iter = -1)
     {
@@ -1005,6 +1076,29 @@ class HeAPPlacer
                 process_arc(lbport);
                 process_arc(ubport);
             });
+            // Driver to critical sink, directly. The bound-to-bound terms above tie a pin only to the two
+            // ends of its net and divide by the fanout, so on a net of many loads the distance from the
+            // driver to the one sink that matters is hardly in the objective at all: a critical path's
+            // cells could be placed zig-zag across the device at no cost. This term is a two-pin
+            // connection driver-sink for each critical sink, weighted by its criticality and not
+            // divided by the fanout. (NPNR_HEAP_ARC_WEIGHT: 0 or unset = off.)
+            if (arc_weight > 0 && ni->users.entries() > 1) {
+                PortRef &drv = ni->driver;
+                int d_pos = cell_pos(drv.cell);
+                for (auto &usr : ni->users) {
+                    double crit = tmg.get_criticality(CellPortKey(usr));
+                    if (crit < arc_crit_min)
+                        continue;
+                    int u_pos = cell_pos(usr.cell);
+                    double weight = arc_weight * std::pow(crit, cfg.criticalityExponent) /
+                                    std::max<double>(1, (yaxis ? cfg.hpwl_scale_y : cfg.hpwl_scale_x) *
+                                                                std::abs(u_pos - d_pos));
+                    stamp_equation(drv, drv, weight);
+                    stamp_equation(drv, usr, -weight);
+                    stamp_equation(usr, usr, weight);
+                    stamp_equation(usr, drv, -weight);
+                }
+            }
         }
         if (iter != -1) {
             float alpha = cfg.alpha;
@@ -1186,7 +1280,40 @@ class HeAPPlacer
                 ripup_radius = std::min(std::max(p->max_x, p->max_y), ripup_radius * 2);
             }
 
-            if (total_iters_noreset > std::max(5000, 8 * int(ctx->cells.size()))) {
+            const int64_t budget = std::max<int64_t>(5000, int64_t(p->cfg.legaliseEffort) * int64_t(ctx->cells.size()));
+            ++legalise_count[ci->name];
+            if (total_iters_noreset > budget) {
+                // Say what would not settle: the unplaced cells by type and
+                // region, and the cells ripped up and re-legalised most often.
+                dict<std::pair<IdString, IdString>, int> unplaced;
+                for (auto cell : p->solve_cells) {
+                    if (cell->bel != BelId())
+                        continue;
+                    const IdString region = cell->region ? cell->region->name : IdString();
+                    // a cluster root stands for its whole cluster, which is unplaced with it
+                    if (cell->cluster != ClusterId() && p->cluster2cells.count(cell->cluster)) {
+                        for (auto member : p->cluster2cells.at(cell->cluster))
+                            if (member->bel == BelId())
+                                ++unplaced[{member->type, region}];
+                    } else {
+                        ++unplaced[{cell->type, region}];
+                    }
+                }
+                log_info("Legaliser gave up after %lld legalisations, on '%s' (%s%s%s); unplaced:\n",
+                         (long long)total_iters_noreset, ctx->nameOf(ci), ci->type.c_str(ctx),
+                         ci->region ? ", region " : "", ci->region ? ci->region->name.c_str(ctx) : "");
+                for (auto &u : unplaced)
+                    log_info("    %6d %s%s%s\n", u.second, u.first.first.c_str(ctx), u.first.second != IdString() ? " in " : "",
+                             u.first.second != IdString() ? u.first.second.c_str(ctx) : "");
+                std::vector<std::pair<int, IdString>> churn;
+                for (auto &lc : legalise_count)
+                    churn.emplace_back(lc.second, lc.first);
+                std::sort(churn.rbegin(), churn.rend());
+                for (size_t i = 0; i < std::min<size_t>(10, churn.size()); ++i) {
+                    const CellInfo *cc = ctx->cells.at(churn[i].second).get();
+                    log_info("    legalised %d times: %s (%s%s%s)\n", churn[i].first, ctx->nameOf(cc), cc->type.c_str(ctx),
+                             cc->region ? ", region " : "", cc->region ? cc->region->name.c_str(ctx) : "");
+                }
                 log_error("Unable to find legal placement for all cells, design is probably at utilisation limit.\n");
             }
 
@@ -1310,6 +1437,7 @@ class HeAPPlacer
         Context *ctx;
 
         int ripup_radius, chain_ripup_radius, total_iters, total_iters_noreset;
+        dict<IdString, int> legalise_count; // per cell, for the give-up report
 
         FastBels::FastBelsData *fb;
 
@@ -2316,6 +2444,20 @@ int HeAPPlacer::CutSpreader::seq = 0;
 
 bool placer_heap(Context *ctx, PlacerHeapCfg cfg) { return HeAPPlacer(ctx, cfg).place(); }
 
+namespace {
+// A setting looked up by name, for the options this placer added: ctx->setting() and ctx->id() make the IdString,
+// and ctx->setting() with a default also stores the default in ctx->settings, on every run without the option.
+// A new IdString renumbers every one made after it.
+template <typename T> T setting_by_name(const Context *ctx, const char *name, T default_value)
+{
+    for (auto &s : ctx->settings)
+        if (s.first.str(ctx) == name)
+            return boost::lexical_cast<T>(s.second.is_string ? s.second.as_string()
+                                                             : std::to_string(s.second.as_int64()));
+    return default_value;
+}
+} // namespace
+
 PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
 {
     alpha = ctx->setting<float>("placerHeap/alpha");
@@ -2323,6 +2465,7 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     criticalityExponent = ctx->setting<int>("placerHeap/criticalityExponent");
     timingWeight = ctx->setting<int>("placerHeap/timingWeight");
     congestionSpread = ctx->setting<bool>("placerHeap/congestionSpread", false);
+    legaliseEffort = setting_by_name<int>(ctx, "placerHeap/legaliseEffort", 8);
     congestionWeight = ctx->setting<float>("placerHeap/congestionWeight", 0.5f);
     parallelRefine = ctx->setting<bool>("placerHeap/parallelRefine", false);
     netShareWeight = ctx->setting<float>("placerHeap/netShareWeight", 0);
@@ -2332,6 +2475,8 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     solverTolerance = 1e-5;
     placeAllAtOnce = false;
     chainRipup = false;
+    seedFile = setting_by_name<std::string>(ctx, "placerHeap/seedFile", "");
+    legaliseOnly = setting_by_name<bool>(ctx, "placerHeap/legaliseOnly", false);
 
     int timeout_divisor = ctx->setting<int>("placerHeap/cellPlacementTimeout", 8);
     if (timeout_divisor > 0) {
