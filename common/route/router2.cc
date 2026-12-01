@@ -983,9 +983,12 @@ struct Router2
             int toexplore = 25000 * std::max(1, (ad.bb.x1 - ad.bb.x0) + (ad.bb.y1 - ad.bb.y0));
             int iter = 0;
 
-            // Mode 0 required both queues to be live
-            while (((mode == 0) ? (!t.fwd_queue.empty() && !t.bwd_queue.empty())
-                                : (!t.fwd_queue.empty() || !t.bwd_queue.empty())) &&
+            // Both queues must be live. The source and the sink start out visited and both
+            // directions apply the same checks to the wires they add, so once one queue runs
+            // empty without meeting the other search, the box has no path the searches can use.
+            // Only a dedicated constant net in mode 1 searches backwards alone.
+            const bool backwards_only = (mode == 1) && const_mode;
+            while ((backwards_only ? !t.bwd_queue.empty() : (!t.fwd_queue.empty() && !t.bwd_queue.empty())) &&
                    ((!is_bb && midpoint_wire == -1) || iter < toexplore)) {
                 ++iter;
                 const bool time_to_report_progress = (iter % 5000000) == 0;
