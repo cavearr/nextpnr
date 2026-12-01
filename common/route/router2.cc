@@ -198,7 +198,8 @@ struct Router2
                 nets.at(i).cx += usr_loc.x;
                 nets.at(i).cy += usr_loc.y;
             }
-            if (nets.at(i).bb.x0 <= nets.at(i).bb.x1 && nets.at(i).bb.y0 <= nets.at(i).bb.y1) {
+            const bool bb_was_updated = nets.at(i).bb.x0 <= nets.at(i).bb.x1 && nets.at(i).bb.y0 <= nets.at(i).bb.y1;
+            if (bb_was_updated) {
                 nets.at(i).hpwl = std::max(std::abs(nets.at(i).bb.y1 - nets.at(i).bb.y0) +
                                                    std::abs(nets.at(i).bb.x1 - nets.at(i).bb.x0),
                                            1);
