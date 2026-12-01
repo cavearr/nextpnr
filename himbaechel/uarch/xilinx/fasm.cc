@@ -2448,10 +2448,27 @@ struct FasmBackend
                     write_bit(s + "_ACTIVE");
                 }
             } else if (boost::starts_with(type, "HCLK_CMT")) {
-                auto used_ccio = used_wires_starting_with(tile, "HCLK_CMT_CCIO", true);
-                for (auto s : used_ccio) {
-                    write_bit(s + "_ACTIVE");
-                    write_bit(s + "_USED");
+                // A CCIO feeding only a BUFMR (HCLK_CMT_BUFMR_INP*) is
+                // ACTIVE but not USED: Vivado sets USED only when the pad's
+                // clock also leaves the tile (HCLK_CMT_MUX_CLK* towards the
+                // BUFGs), as seen with a pad driving both a BUFG and a BUFMR.
+                std::map<std::string, bool> ccio_used;
+                if (pips_by_tile.count(tile)) {
+                    for (auto pip : pips_by_tile[tile]) {
+                        auto &pd = chip_pip_info(ctx->chip_info, pip);
+                        std::string src =
+                                IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.src_wire)).name).str(ctx);
+                        if (!boost::starts_with(src, "HCLK_CMT_CCIO"))
+                            continue;
+                        std::string dst =
+                                IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
+                        const bool feeds_only_a_bufmr = boost::starts_with(dst, "HCLK_CMT_BUFMR_INP");
+                        ccio_used[src] = ccio_used[src] || !feeds_only_a_bufmr;
+                    }
+                }
+                for (auto &c : ccio_used) {
+                    write_bit(c.first + "_ACTIVE");
+                    write_bit(c.first + "_USED", c.second);
                 }
                 auto used_hclk = used_wires_starting_with(tile, "HCLK_CMT_CK_", true);
                 for (auto s : used_hclk) {
