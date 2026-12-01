@@ -1845,6 +1845,7 @@ void XilinxImpl::pack()
     packer.pack_cfg();
     packer.pack_clocking();
     packer.pack_gt();
+    packer.constrain_gt_bufhs();
     packer.generate_constraints();
     packer.pack_muxfs();
     packer.pack_carries();

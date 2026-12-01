@@ -163,6 +163,7 @@ struct XilinxPacker
 
     // Clocking
     BelId find_bel_with_short_route(WireId source, IdString beltype, IdString belpin);
+    BelId find_bel_upstream(WireId sink, IdString beltype, IdString belpin);
     bool try_preplace(CellInfo *cell, IdString port);
     void preplace_unique(CellInfo *cell);
     void generate_constraints();
@@ -234,6 +235,9 @@ struct XC7Packer : public XilinxPacker
     // from pack_gbs(), after pack_io() has placed the pads.
     void constrain_bufios();
     void constrain_regional_clock_sinks(CellInfo *buf);
+    // Move a BUFH clocking a GT channel, and its PLL/MMCM, to the GT's clock
+    // region; run after pack_gt(), which places the GT channels.
+    void constrain_gt_bufhs();
     void pack_clocking();
 
     // BRAM
