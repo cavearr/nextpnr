@@ -351,6 +351,11 @@ void XC7Packer::prepare_clocking()
             if (ce_is_connected)
                 ci->disconnectPort(id_CE);
             tie_port(ci, "CE", true, true);
+        } else if (ci->type == id_BUFMR) {
+            // BUFMR is a BUFMRCE with CE tied active: the same site, and the
+            // same bits (Vivado folds a constant CE, see prjxray 045b).
+            ci->type = id_BUFMRCE;
+            tie_port(ci, "CE", true, true);
         } else if (ci->type == id_BUFR) {
             // BUFR pins (I/CE/CLR/O) match the BUFR_BUFR bel one-to-one
             ci->type = id_BUFR_BUFR;
