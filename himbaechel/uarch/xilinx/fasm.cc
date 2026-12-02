@@ -3550,11 +3550,21 @@ struct FasmBackend
             push(uarch->tile_name(ci->bel.tile));
             push("XADC");
             write_bit("IN_USE");
+            // An X or Z bit has no value to write. Vivado reads it as 0 without a word; stop instead.
+            auto error_if_undefined = [&](IdString param) {
+                auto found = ci->params.find(param);
+                const bool has_x_or_z =
+                        found != ci->params.end() && !found->second.is_string && !found->second.is_fully_def();
+                if (has_x_or_z)
+                    log_error("XADC '%s': %s = %s has X or Z bits; give every bit a value.\n", ci->name.c_str(ctx),
+                              param.c_str(ctx), found->second.to_string().c_str());
+            };
             // The clock inputs are inverted unless their ZINV bit is set. A clock input tied to 0
             // is VCC inverted after packing, as Vivado sets it (CONVSTCLK of a LiteX XADC).
             for (auto clk_port : {"CONVSTCLK", "DCLK"}) {
-                const bool is_inverted =
-                        int_or_default(ci->params, ctx->id(std::string("IS_") + clk_port + "_INVERTED"), 0) != 0;
+                const IdString inverted_param = ctx->id(std::string("IS_") + clk_port + "_INVERTED");
+                error_if_undefined(inverted_param);
+                const bool is_inverted = int_or_default(ci->params, inverted_param, 0) != 0;
                 write_bit(std::string("ZINV_") + clk_port, !is_inverted);
             }
             for (int reg = 0x40; reg < 0x60; reg++) {
@@ -3562,33 +3572,25 @@ struct FasmBackend
                 snprintf(name, sizeof(name), "INIT_%02X", reg);
                 int64_t value = 0;
                 bool out_of_range = false;
-                auto found = ci->params.find(ctx->id(name));
+                const IdString init_param = ctx->id(name);
+                auto found = ci->params.find(init_param);
                 const bool has_init_param = found != ci->params.end();
                 if (has_init_param) {
                     const Property &prop = found->second;
+                    // yosys writes a Verilog string as it is, and Vivado binds a string to this 16-bit
+                    // parameter by its last two characters read as hex: "0123" is 16'h0023, "9000" and
+                    // "0x9000" are 16'h0000. No reading of the string as a number agrees with that.
                     const bool is_string_param = prop.is_string;
-                    if (is_string_param) {
-                        try {
-                            size_t end = 0;
-                            value = std::stoll(prop.as_string(), &end, 0);
-                            const bool has_trailing_chars = end != prop.as_string().size();
-                            if (has_trailing_chars)
-                                log_error("XADC '%s': %s = '%s' is not an integer.\n", ci->name.c_str(ctx), name,
-                                          prop.as_string().c_str());
-                        } catch (const std::invalid_argument &) {
-                            log_error("XADC '%s': %s = '%s' is not an integer.\n", ci->name.c_str(ctx), name,
-                                      prop.as_string().c_str());
-                        } catch (const std::out_of_range &) {
-                            log_error("XADC '%s': %s = '%s' does not fit 16 bits.\n", ci->name.c_str(ctx), name,
-                                      prop.as_string().c_str());
-                        }
-                    } else {
-                        value = prop.as_int64();
-                        for (size_t i = 64; i < prop.str.size(); i++) {
-                            const bool high_bit_set = prop.str[i] == Property::S1;
-                            if (high_bit_set)
-                                out_of_range = true;
-                        }
+                    if (is_string_param)
+                        log_error("XADC '%s': %s = \"%s\" is a string, which Vivado reads by its last two "
+                                  "characters; give it as a number (16'h...).\n",
+                                  ci->name.c_str(ctx), name, prop.as_string().c_str());
+                    error_if_undefined(init_param);
+                    value = prop.as_int64();
+                    for (size_t i = 64; i < prop.str.size(); i++) {
+                        const bool high_bit_set = prop.str[i] == Property::S1;
+                        if (high_bit_set)
+                            out_of_range = true;
                     }
                 }
                 const bool invalid_init_value = out_of_range || value < 0 || value > 0xffff;
