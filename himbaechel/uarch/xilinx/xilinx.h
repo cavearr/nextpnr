@@ -385,6 +385,10 @@ struct XilinxImpl : HimbaechelAPI
     // Bel types (bel_type -> primitive name) whose chipdb name repeats the
     // primitive; lookups happen per cell on the placer's hot path.
     dict<IdString, IdString> primitive_bucket_for_bel_type;
+    // DSP48E1 timing variants of a --timing-cal chipdb, by cell timing index (-1: the chipdb has none)
+    bool chipdb_has_dsp_variants();
+    bool dsp_variants_known = false;
+    int dsp_variant_idx[3] = {-1, -1, -1};
     void index_control_sets();
 };
 

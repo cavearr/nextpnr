@@ -108,6 +108,60 @@ def timing_pip_classs(pip: xilinx_device.PIP):
 seen_pip_timings = set()
 seen_node_timings = set()
 
+# --- measured timing calibration (--timing-cal) ------------------------------
+# A JSON written by a fit of nextpnr's own pip delays to silicon (synthgui runs/2026-11-09-npcal/calfit.py):
+#   classes: {class: {rise: f, fall: f}}  scale factor on nextpnr's delay for pips into that wire class
+#   per_use: {class: {rise: ps, fall: ps}} a fixed delay for pips into that class (FAN/BYP, which prjxray gives about 0 ps)
+#   lut_pin: {A1..A6: {rise: ps, fall: ps}} cost of a LUT stage entered on that physical pin, beyond its IMUX pip
+# Scaling a class's pip intrinsic delay, pip output resistance and node resistance by f scales Arch::getPipDelay's
+# (int_delay + RC) for that class by f, with no change to nextpnr itself. nextpnr times one value per pip (slow_max):
+# max takes the fall figure, min the rise figure. Without --timing-cal nothing below changes the chipdb.
+import re as _re
+TIMING_CAL = None
+LUT_CAL_BASE = 10  # ps left on the LUT cell arc; the rest of a stage's cost goes on the physical pin's permutation pip
+def cal_wire_class(dst):
+    """Same classes as runs/2026-11-09-npcal/npmodel.py wire_class: a pip's class is its destination wire's."""
+    for pat, c in [(r'(EE|WW|NN|SS|NE|NW|SE|SW|EL|ER|WL|WR|NL|NR|SL|SR)1BEG(_[NS])?\d', 'sgl'),
+                   (r'(EE|WW|NN|SS|NE|NW|SE|SW)2BEG\d', 'dbl'),
+                   (r'(EE|WW)4BEG\d', 'quad'),
+                   (r'(NN|SS|NE|NW|SE|SW)6BEG\d', 'hex'),
+                   (r'LVB(_L)?\d+', 'lvb'), (r'LV(_L)?\d+', 'lv'), (r'LH\d+', 'lh'),
+                   (r'(FAN_ALT|FAN_BOUNCE|GFAN)\d+', 'fan'), (r'(BYP_ALT|BYP_BOUNCE)\d+', 'byp')]:
+        if _re.fullmatch(pat, dst): return c
+    return None
+def cal_scale(c):
+    """(rise, fall) scale factors for class c, or None"""
+    if TIMING_CAL is None or c is None or c not in TIMING_CAL.get("classes", {}): return None
+    v = TIMING_CAL["classes"][c]; return (float(v["rise"]), float(v["fall"]))
+def cal_per_use(c):
+    if TIMING_CAL is None or c is None or c not in TIMING_CAL.get("per_use", {}): return None
+    v = TIMING_CAL["per_use"][c]; return (float(v["rise"]), float(v["fall"]))
+SITE_ZERO_SEEN = set()
+def site_pip_zero(bel_name, src_wire):
+    """--timing-cal "site_zero": true: slice-internal pips that Vivado times as a zero net delay cost 0 instead of the 20 ps
+    stub: COUTUSED (CARRY4 CO3 to the COUT pin, the carry chain's link to the next slice) and the flip-flop input muxes
+    ([A-D]FFMUX, [A-D]5FFMUX) when fed from inside the slice (LUT O5/O6, CARRY4 sum/carry, F7/F8), not from the AX-DX
+    bypass pin (that stub stays: the fit's BYP cost was measured with it)"""
+    if TIMING_CAL is None or not TIMING_CAL.get("site_zero"): return False
+    z = bel_name == "COUTUSED" or (_re.fullmatch(r'[A-D]5?FFMUX', bel_name) is not None
+                                   and _re.fullmatch(r'[A-D]X', src_wire) is None)
+    if z: SITE_ZERO_SEEN.add((bel_name, src_wire))
+    return z
+def cal_pair(section, pin, dflt):
+    """--timing-cal "setup" / "hold" {pin: [min, max]} (ps): a measured figure in place of a stub"""
+    v = TIMING_CAL.get(section, {}).get(pin) if TIMING_CAL is not None else None
+    return TimingValue(int(v[0]), int(v[1])) if v else dflt
+def cal_tv(lo, hi):
+    lo, hi = int(round(max(lo, 0))), int(round(max(hi, 0)))
+    return TimingValue(min(lo, hi), max(lo, hi))
+def cal_node_class(wires):
+    """class of a node for scaling its resistance: the class of the first of its wires that has one"""
+    if TIMING_CAL is None: return None
+    for w in wires:
+        c = cal_wire_class(w.name())
+        if cal_scale(c): return c
+    return None
+
 # --- prjxray bitstream-representation lookup -------------------------------
 # A tile-routing pip is only usable if the bitstream can express it, i.e. its
 # fasm feature "<TILETYPE>.<dst_wire>.<src_wire>" appears in either
@@ -298,11 +352,13 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                         pip_config = ("ABCDEFGH".index(swn[0]) << 8) | ((j - 1) << 4) | (i - 1)
                         if s.rel_xy()[0] == 1:
                             pip_config |= (4 << 8)
+                        # physical pin j: with --timing-cal its measured stage cost (LUTPIN<j>), else the stub
                         add_pip(s.pin(f"{swn[0]}{j}").tile_wire().name(), lookup_site_wire(pin.site_wire()),
                             pip_class=PipClass.LUT_PERMUTATION,
                             pip_config=pip_config,
                             site_key=(s.index << 8),
-                            timing=site_timing.entrance(f"{swn[0]}{j}") if site_timing else "SITE_NULL"
+                            timing=site_timing.entrance(f"{swn[0]}{j}") if site_timing else
+                                (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
                         )
                     # Add LUT route-through pseudo-pip
                     rt_config = ("ABCDEFGH".index(swn[0]) << 8)
@@ -313,7 +369,9 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                             pip_class=PipClass.LUT_ROUTETHRU,
                             pip_config=rt_config,
                             site_key=(s.index << 8),
-                            timing=site_timing.route_through(swn[0], i) if site_timing else "SITE_NULL"
+                            # with --timing-cal a route-through on physical pin i costs a stage on that pin (LUTRT<i>)
+                            timing=site_timing.route_through(swn[0], i) if site_timing else
+                                (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
                         )
 
                     return
@@ -412,7 +470,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                     site_key=variant_key,
                     bel_name=bel_name,
                     pip_config=ch.strs.id(bel_pin).index,
-                    timing=site_timing.internal(site_pip.src_wire().name(), site_pip.dst_wire().name()) if site_timing else "SITE_NULL"
+                    timing=site_timing.internal(site_pip.src_wire().name(), site_pip.dst_wire().name()) if site_timing
+                        else ("SITE_ZERO" if site_pip_zero(bel_name, site_pip.src_wire().name()) else "SITE_NULL")
                 )
     # Import tile pips
     for pip in tile.pips():
@@ -425,14 +484,30 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             forward = timing_file.tile_pip(tile.tile_type(), src, dst, xray)
             backward = timing_file.tile_pip(tile.tile_type(), dst, src, xray) if pip.is_bidi() else forward
         else:
-            forward = backward = timing_pip_classs(pip)
-            if forward not in seen_pip_timings:
-                ch.timing.set_pip_class(f"DEFAULT", forward,
-                    delay=TimingValue(int(pip.min_delay()*1000), int(pip.max_delay()*1000)), # ps
-                    in_cap=TimingValue(int(pip.capacitance()*1000)), # aF
-                    out_res=TimingValue(int(pip.resistance())), # ohms
-                    is_buffered=pip.is_buffered())
-                seen_pip_timings.add(forward)
+            def pip_timing_class(to_wire):
+                # with --timing-cal, a pip's class is that of the wire it drives: a bidirectional pip's two
+                # directions are priced each by its own destination
+                tcls = timing_pip_classs(pip)
+                ccls = cal_wire_class(to_wire) if TIMING_CAL is not None else None
+                sc, pu = cal_scale(ccls), cal_per_use(ccls)
+                if sc or pu: tcls = f"{tcls}_cal{ccls}"
+                if tcls not in seen_pip_timings:
+                    delay = TimingValue(int(pip.min_delay()*1000), int(pip.max_delay()*1000)) # ps
+                    out_res = TimingValue(int(pip.resistance())) # ohms
+                    if sc:
+                        delay = cal_tv(pip.min_delay()*1000*sc[0], pip.max_delay()*1000*sc[1])
+                        out_res = TimingValue(int(pip.resistance()*sc[1]))
+                    elif pu:
+                        delay = cal_tv(pu[0], pu[1])
+                    ch.timing.set_pip_class(f"DEFAULT", tcls,
+                        delay=delay,
+                        in_cap=TimingValue(int(pip.capacitance()*1000)), # aF
+                        out_res=out_res,
+                        is_buffered=pip.is_buffered())
+                    seen_pip_timings.add(tcls)
+                return tcls
+            forward = pip_timing_class(dst)
+            backward = pip_timing_class(src) if pip.is_bidi() else forward
         rt = PIP_CFG_ROUTETHRU if pip.is_route_thru() else 0
         # Route-thru pips are not tile config bits at all (they borrow a site
         # bel), so the segbits/ppips test does not apply to them.
@@ -492,24 +567,40 @@ def import_bram_timings(timing, sdf, device):
             port = port[:-1]
         return table.get(port)
 
-    def import_bus_sethold(cell, port, width, clock, entry):
+    # --timing-cal "bram": {"setup"|"hold": {key: [min, max]}, "clk_q": {"DO": [min, max]}} (ps) replaces the figures above
+    # pin by pin: keys ADDR, WE, EN, RST, DI_WF / DI_RF / DI_NC (data in, by WRITE_MODE), DO (clock to out, no output register)
+    bcal = TIMING_CAL.get("bram", {}) if TIMING_CAL is not None else {}
+    def bram_key(port):
+        p = port[:-1] if port[-1:] in ("L", "U") else port
+        for pre, k in (("ADDR", "ADDR"), ("WE", "WE"), ("EN", "EN"), ("RSTRAM", "RST")):
+            if p.startswith(pre): return k
+        return None
+    def bram_tv(kind, key, dflt):
+        v = bcal.get(kind, {}).get(key) if key else None
+        return TimingValue(int(v[0]), int(v[1])) if v else dflt
+
+    def import_bus_sethold(cell, port, width, clock, entry, key=None):
+        key = key or bram_key(port)
         override = vivado_hold_ps(port)
         hold = TimingValue(override) if override is not None else TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000))
+        hold = bram_tv("hold", key, hold)
+        setup = bram_tv("setup", key, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)))
         for i in range(width):
-            cell.add_setup_hold(clock, f"{port}{i}", ClockEdge.RISING, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)),
-                hold)
+            cell.add_setup_hold(clock, f"{port}{i}", ClockEdge.RISING, setup, hold)
 
     def import_bus_clkq(cell, port, width, clock, entry):
-        for i in range(width):
-            cell.add_clock_out(clock, f"{port}{i}", ClockEdge.RISING, TimingValue(int(min(entry.rising.minv, entry.falling.minv)*1000),
+        tv = bram_tv("clk_q", "DO", TimingValue(int(min(entry.rising.minv, entry.falling.minv)*1000),
                 int(max(entry.rising.maxv, entry.falling.maxv)*1000)))
+        for i in range(width):
+            cell.add_clock_out(clock, f"{port}{i}", ClockEdge.RISING, tv)
 
 
     def import_pin_sethold(cell, port, clock, entry):
         override = vivado_hold_ps(port)
         hold = TimingValue(override) if override is not None else TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000))
-        cell.add_setup_hold(clock, f"{port}", ClockEdge.RISING, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)),
-                hold)
+        key = bram_key(port)
+        cell.add_setup_hold(clock, f"{port}", ClockEdge.RISING,
+                bram_tv("setup", key, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000))), bram_tv("hold", key, hold))
 
     # The data-in setup and hold depend on the port's WRITE_MODE: the SDF has
     # one cell per RAM_MODE and WRITE_MODE (NC = NO_CHANGE, RF = READ_FIRST,
@@ -524,10 +615,10 @@ def import_bram_timings(timing, sdf, device):
             sdfcell = sdf.cells[(f"RAMBFIFO36E1RAM_MODE_{ram_mode}_U_WRITE_MODE_U_{mode}_EN_ECC_READ_FALSE_EN_ECC_WRITE_FALSE", "RAMBFIFO36E1")]
             for entry in sdfcell.entries:
                 if isinstance(entry, parse_sdf.SetupHoldCheck):
-                    if port == "A" and entry.pin == "DIADIU": import_bus_sethold(cell, "DIADI", di_width, clock_a, entry)
-                    if port == "A" and entry.pin == "DIPADIPU": import_bus_sethold(cell, "DIPADIP", dip_width, clock_a, entry)
-                    if port == "B" and entry.pin == "DIBDIU": import_bus_sethold(cell, "DIBDI", di_width, "CLKBWRCLK" + clk_sfx, entry)
-                    if port == "B" and entry.pin == "DIPBDIPU": import_bus_sethold(cell, "DIPBDIP", dip_width, "CLKBWRCLK" + clk_sfx, entry)
+                    if port == "A" and entry.pin == "DIADIU": import_bus_sethold(cell, "DIADI", di_width, clock_a, entry, key="DI_" + mode)
+                    if port == "A" and entry.pin == "DIPADIPU": import_bus_sethold(cell, "DIPADIP", dip_width, clock_a, entry, key="DI_" + mode)
+                    if port == "B" and entry.pin == "DIBDIU": import_bus_sethold(cell, "DIBDI", di_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
+                    if port == "B" and entry.pin == "DIPBDIPU": import_bus_sethold(cell, "DIPBDIP", dip_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
 
     write_modes = ("NC", "RF", "WF")
     for wsdp, rsdp, mode_a, mode_b in itertools.product((False, True), (False, True), write_modes, write_modes):
@@ -600,7 +691,19 @@ def main():
                         "node crossing the window's edge (a window build's interface to the static design around it)",
                         type=str)
     parser.add_argument("--window-map", help="with --window: JSON of the boundary nodes, their wires and bels", type=str)
+    parser.add_argument("--timing-cal", help="JSON of measured timing: per wire class scale factors and per-use delays, "
+                        "per physical LUT pin stage costs (see TIMING_CAL above)", type=str)
     args = parser.parse_args()
+    # --timing-cal corrects X-Ray's delays; a --timing directory replaces them
+    if args.timing and args.timing_cal:
+        parser.error("--timing-cal applies to X-Ray's delays, not to a --timing directory: give one or the other")
+    global TIMING_CAL
+    if args.timing_cal:
+        import json
+        with open(args.timing_cal) as f:
+            TIMING_CAL = json.load(f)
+        print(f"--timing-cal {args.timing_cal}: classes {sorted(TIMING_CAL.get('classes', {}))}, "
+              f"per use {sorted(TIMING_CAL.get('per_use', {}))}, lut pins {'lut_pin' in TIMING_CAL}", file=sys.stderr)
 
     # Init database paths
     metadata_root = args.metadata
@@ -731,6 +834,11 @@ def main():
                         timing_class = timing_file.node_class([(w.tile.tile_type(), w.name()) for w in n.wires])
                     else:
                         timing_class = f"node_c{node_cap}_c{node_res}"
+                        if is_boundary or len(node_wires) > 1:
+                            ncls = cal_node_class(n.wires)
+                            if ncls:  # --timing-cal: the node's resistance carries its class's (fall) scale factor
+                                node_res = int(node_res * cal_scale(ncls)[1])
+                                timing_class = f"{timing_class}_cal{ncls}"
                         if (is_boundary or len(node_wires) > 1) and timing_class not in seen_node_timings:
                             # only for a node that will exist: a whole-device chipdb stays as it was
                             ch.timing.set_node_class("DEFAULT", timing_class, delay=TimingValue(0), cap=TimingValue(node_cap), res=TimingValue(node_res))
@@ -803,31 +911,54 @@ def main():
     else:
         # Stub timing class
         ch.timing.set_pip_class("DEFAULT", "SITE_NULL", delay=TimingValue(20))
+        if TIMING_CAL is not None and TIMING_CAL.get("site_zero"):
+            ch.timing.set_pip_class("DEFAULT", "SITE_ZERO", delay=TimingValue(0))
+            print(f"--timing-cal site_zero: {sorted(SITE_ZERO_SEEN)}", file=sys.stderr)
+        if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
+            # a stage on pin j costs lut_pin[Aj] beyond its IMUX pip: LUTPIN<j> + the LUT arc (LUT_CAL_BASE) + what nextpnr already
+            # prices in every stage outside the fit's IMUX/wire classes (site exit stub, CLB tile pips): lut_stage_overhead, measured by
+            # comparing nextpnr's SDF with the fit's model on the same routes (runs/2026-11-09-npcal/consist.py); 20 if absent
+            ovh = float(TIMING_CAL.get("lut_stage_overhead", 20))
+            for j in range(1, 7):
+                v = TIMING_CAL["lut_pin"][f"A{j}"]
+                ch.timing.set_pip_class("DEFAULT", f"LUTPIN{j}",
+                    delay=cal_tv(float(v["rise"]) - LUT_CAL_BASE - ovh, float(v["fall"]) - LUT_CAL_BASE - ovh))
+                # a LUT route-through goes from pin j's tile wire straight to O6, skipping the permutation pip and the LUT arc,
+                # and costs the same as a stage on pin j (measured: windows 1 and 2 of 2026-11-05, runs/2026-11-09-npcal/layouts.py)
+                ch.timing.set_pip_class("DEFAULT", f"LUTRT{j}",
+                    delay=cal_tv(float(v["rise"]) - ovh, float(v["fall"]) - ovh))
         # Stub bel timings. On virtex7 the LUT comb delay and the FF D/CK->Q
         # figures are replaced by the VC707 Vivado-oracle calibration
         # (docs/extracted-timing.md): nextpnr's generic guesses of 0.30 ns
         # clk->Q and 0.20 ns FF hold measured as low by 3x and 2x respectively
         # against Vivado's own probed paths.
         lut_delay = TimingValue(45, 124) if is_virtex7 else None
+        if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
+            lut_delay = TimingValue(LUT_CAL_BASE, LUT_CAL_BASE)  # the pin-dependent part is on the permutation pips
         ff_d_setup = TimingValue(34) if is_virtex7 else TimingValue(100, 100)
         ff_d_hold = TimingValue(87) if is_virtex7 else TimingValue(200, 200)
         ff_clk_q = TimingValue(100, 303) if is_virtex7 else TimingValue(300, 350)
+        # --timing-cal "clk_q" [min, max] (ps): the flip-flop's clock to out, measured, in place of the stub
+        if TIMING_CAL is not None and "clk_q" in TIMING_CAL:
+            ff_clk_q = TimingValue(int(TIMING_CAL["clk_q"][0]), int(TIMING_CAL["clk_q"][1]))
         def add_lut_timing(lut):
             for i in range(1, 6+1):
                 lut.add_comb_arc(f"A{i}", "O6", lut_delay or TimingValue(100, 125))
                 if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut_delay or TimingValue(120, 150))
             for i in range(1, 8+1):
-                lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, TimingValue(100, 500), TimingValue(100, 200))
-            lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, TimingValue(100, 600), TimingValue(100, 100))
-            lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, TimingValue(100, 100), TimingValue(100, 100))
+                lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, cal_pair("setup", "WA", TimingValue(100, 500)),
+                    cal_pair("hold", "WA", TimingValue(100, 200)))
+            lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, cal_pair("setup", "WE", TimingValue(100, 600)), cal_pair("hold", "WE", TimingValue(100, 100)))
+            lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
             # DI2 is the data input of the O6 half of a 32-deep LUT-RAM (RAMD32 at
             # O6) and of an SRL16E: without a setup check those writes go untimed.
-            lut.add_setup_hold("CLK", "DI2", ClockEdge.RISING, TimingValue(100, 100), TimingValue(100, 100))
+            lut.add_setup_hold("CLK", "DI2", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
         add_lut_timing(ch.timing.add_cell_variant("DEFAULT", "SLICE_LUTX"))
         ff = ch.timing.add_cell_variant("DEFAULT", "SLICE_FFX")
-        ff.add_setup_hold("CK", "CE", ClockEdge.RISING, TimingValue(100, 100), TimingValue(0, 0))
-        ff.add_setup_hold("CK", "SR", ClockEdge.RISING, TimingValue(100, 100), TimingValue(0, 0))
-        ff.add_setup_hold("CK", "D", ClockEdge.RISING, ff_d_setup, ff_d_hold)
+        # --timing-cal "setup" / "hold" {D, CE, SR} (ps, [min, max]): the flip-flop's, measured, in place of the stubs
+        ff.add_setup_hold("CK", "CE", ClockEdge.RISING, cal_pair("setup", "CE", TimingValue(100, 100)), cal_pair("hold", "CE", TimingValue(0, 0)))
+        ff.add_setup_hold("CK", "SR", ClockEdge.RISING, cal_pair("setup", "SR", TimingValue(100, 100)), cal_pair("hold", "SR", TimingValue(0, 0)))
+        ff.add_setup_hold("CK", "D", ClockEdge.RISING, cal_pair("setup", "D", ff_d_setup), cal_pair("hold", "D", ff_d_hold))
         ff.add_clock_out("CK", "Q", ClockEdge.RISING, ff_clk_q)
 
         # Load SDF for carry and mux
@@ -836,6 +967,46 @@ def main():
         import_sdf_timings(mux, slicem_sdf.cells[("SELMUX2_1", "SLICEM/F7BMUX")])
         carry = ch.timing.add_cell_variant("DEFAULT", "CARRY4")
         import_sdf_timings(carry, slicem_sdf.cells[("CARRY4", "SLICEM")])
+        # The DSP48E1: the arcs through it, from the "dsp48e1" table of --timing-cal (ps, [fast-corner min,
+        # slow-corner max] per pair of buses, read off Vivado's timing arcs). Four variants, chosen by the
+        # cell's USE_MULT and PREG (assign_cell_tags): the multiplier or the adder alone (the A:B, C and
+        # cascade inputs to P, table entries "add:..."), each with the product combinational or in the P
+        # register. With PREG the inputs have a setup time against CLK (the arc plus the register's) and P
+        # and PCOUT come from the clock; the carry cascade out stays combinational, as in the silicon.
+        # Input, M and other registers are not modelled: such a cell keeps the unregistered arcs.
+        # Without the table the cell has no arcs, as before -- and then every path through a multiplier is
+        # one nextpnr does not see: on legend64 it reported 8.3 ns to the product register where Vivado has
+        # 25.5 ns, and that path is the one that failed on the board.
+        if TIMING_CAL is not None and "dsp48e1" in TIMING_CAL:
+            widths = {"A": 30, "B": 18, "C": 48, "D": 25, "PCIN": 48, "CARRYIN": 1, "P": 48, "PCOUT": 48, "CARRYOUT": 4,
+                      "ACOUT": 30, "BCOUT": 18, "CARRYCASCOUT": 1, "CARRYCASCIN": 1, "ACIN": 30, "BCIN": 18}
+            table = TIMING_CAL["dsp48e1"]
+            reg_setup, reg_hold = table.get("preg_setup", [100, 300]), table.get("preg_hold", [0, 200])
+            clk_p = table.get("clk->P", [200, 450])
+            def bits(bus): return [bus + (str(i) if widths[bus] > 1 else "") for i in range(widths[bus])]
+            for name, prefix, preg in (("DSP48E1_DSP48E1", "", False), ("X_DSP_PREG", "", True),
+                                       ("X_DSP_ADD", "add:", False), ("X_DSP_ADD_PREG", "add:", True)):
+                dsp = ch.timing.add_cell_variant("DEFAULT", name)
+                worst_to_p = {}
+                for pair, (lo, hi) in sorted(table.items()):
+                    if "->" not in pair or pair.startswith("clk") or pair.startswith("add:") != bool(prefix):
+                        continue
+                    src, dst = pair[len(prefix):].split("->")
+                    registered = preg and dst in ("P", "PCOUT")
+                    if registered:
+                        worst_to_p[src] = max(worst_to_p.get(src, 0), hi)
+                        continue
+                    for a in bits(src):
+                        for b in bits(dst):
+                            dsp.add_comb_arc(a, b, TimingValue(int(lo), int(hi)))
+                if preg:
+                    for src, hi in sorted(worst_to_p.items()):
+                        for a in bits(src):
+                            dsp.add_setup_hold("CLK", a, ClockEdge.RISING, TimingValue(int(reg_setup[0]), int(hi + reg_setup[1])),
+                                               TimingValue(int(reg_hold[0]), int(reg_hold[1])))
+                    for dst in ("P", "PCOUT"):
+                        for b in bits(dst):
+                            dsp.add_clock_out("CLK", b, ClockEdge.RISING, TimingValue(int(clk_p[0]), int(clk_p[1])))
         # A LUT-RAM or SRL output also changes on the clock, after a write or a
         # shift. Those cells take one of these variants (assign_cell_tags in
         # xilinx.cc): the LUT arcs above plus clock-to-out, the slowest of the four
