@@ -3474,7 +3474,11 @@ struct FasmBackend
         const bool ce_always_off = (ce_to_vcc && ce_inverted) || (ce_to_gnd && !ce_inverted);
         if (ce_always_off)
             log_error("BUFMRCE '%s' has its CE tied inactive\n", ci->name.c_str(ctx));
-        const bool ce_type_async = str_or_default(ci->params, ctx->id("CE_TYPE"), "SYNC") == "ASYNC";
+        const std::string ce_type = str_or_default(ci->params, ctx->id("CE_TYPE"), "SYNC");
+        const bool ce_type_async = ce_type == "ASYNC";
+        if (!ce_type_async && ce_type != "SYNC")
+            log_error("BUFMRCE '%s': CE_TYPE must be \"SYNC\" or \"ASYNC\", not \"%s\"\n", ci->name.c_str(ctx),
+                      ce_type.c_str());
         const bool init_out = int_or_default(ci->params, ctx->id("INIT_OUT"), 0) != 0;
 
         push(uarch->tile_name(ci->bel.tile));

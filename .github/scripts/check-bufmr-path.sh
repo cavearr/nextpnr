@@ -31,9 +31,13 @@ while read -r tile i; do
     case "$i" in 2) y=0 ;; 3) y=1 ;; 0) y=2 ;; 1) y=3 ;; esac
     grep -qx "$tile\.BUFR_Y$y\.IN_USE" "$fasm" || fail "$tile: HCLK_IOI_RCLK_BEFORE_DIV$i used, BUFR_Y$y not in use"
 done < <(sed -n 's/^\(HCLK_IOI[A-Z0-9_]*_X[0-9]*Y[0-9]*\)\.HCLK_IOI_RCLK_BEFORE_DIV\([0-3]\)\..*/\1 \2/p' "$fasm" | sort -u)
-# A tile whose BUFIO outputs are used must have a BUFIO in use.
+# Every BUFIO output used must be a BUFIO in use, in the slot that drives
+# it.  The slots are numbered as the BUFRs' (2, 3, 0, 1 is Y0..Y3): Vivado's
+# own bitstreams (kalj/vivado-jobs job 031) have BUFIO_Y0 on IOCLK2 and
+# BUFIO_Y1 on IOCLK3.
 while read -r tile k; do
-    grep -q "^$tile\.BUFIO_Y[0-3]\.IN_USE$" "$fasm" || fail "$tile: HCLK_IOI_BUFIO_O$k used, no BUFIO in use"
+    case "$k" in 2) y=0 ;; 3) y=1 ;; 0) y=2 ;; 1) y=3 ;; esac
+    grep -qx "$tile\.BUFIO_Y$y\.IN_USE" "$fasm" || fail "$tile: HCLK_IOI_BUFIO_O$k used, BUFIO_Y$y not in use"
 done < <(sed -n 's/^\(HCLK_IOI[A-Z0-9_]*_X[0-9]*Y[0-9]*\)\.HCLK_IOI_IOCLK[0-3]\.HCLK_IOI_BUFIO_O\([0-3]\)$/\1 \2/p' "$fasm" | sort -u)
 [ "$bad" = 0 ] && echo "BUFMR path present ($n BUFMRCE)"
 exit "$bad"
