@@ -229,6 +229,36 @@ TEST_F(XilinxXdcTest, a_braced_value_with_spaces_is_kept_whole)
     EXPECT_EQ(b->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
 }
 
+// A value in quotes is one word too, as Vivado reads it. The line was split at the spaces before the quotes were
+// stripped, and the first half ended in an unbalanced quote.
+TEST_F(XilinxXdcTest, a_quoted_value_with_spaces_is_kept_whole)
+{
+    CellInfo *quoted = ctx->createCell(ctx->id("lut_quoted"), ctx->id("LUT2"));
+    CellInfo *braced = ctx->createCell(ctx->id("lut_braced"), ctx->id("LUT2"));
+    parse("set_property LOCK_PINS \"I0:A6 I1:A5\" [get_cells lut_quoted]\n"
+          "set_property LOCK_PINS {I0:A6 I1:A5} [get_cells lut_braced]\n");
+    EXPECT_EQ(quoted->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+    EXPECT_EQ(braced->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
+TEST_F(XilinxXdcTest, a_quoted_dict_is_read_as_its_braced_form)
+{
+    CellInfo *quoted = ctx->createCell(ctx->id("quoted"), ctx->id("$nextpnr_ibuf"));
+    CellInfo *braced = ctx->createCell(ctx->id("braced"), ctx->id("$nextpnr_ibuf"));
+    CellInfo *lut_quoted = ctx->createCell(ctx->id("lut_quoted"), ctx->id("LUT2"));
+    CellInfo *lut_braced = ctx->createCell(ctx->id("lut_braced"), ctx->id("LUT2"));
+    parse("set_property -dict \"IOSTANDARD LVDS_25 DIFF_TERM TRUE\" [get_ports quoted]\n"
+          "set_property -dict {IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports braced]\n"
+          "set_property -dict \"LOCK_PINS {I0:A6 I1:A5}\" [get_cells lut_quoted]\n"
+          "set_property -dict {LOCK_PINS {I0:A6 I1:A5}} [get_cells lut_braced]\n");
+    for (const CellInfo *cell : {quoted, braced}) {
+        EXPECT_EQ(cell->attrs.at(ctx->id("IOSTANDARD")).as_string(), "LVDS_25") << cell->name.c_str(ctx);
+        EXPECT_EQ(cell->attrs.at(ctx->id("DIFF_TERM")).as_string(), "TRUE") << cell->name.c_str(ctx);
+    }
+    EXPECT_EQ(lut_quoted->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+    EXPECT_EQ(lut_braced->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
 TEST_F(XilinxXdcTest, a_value_with_an_unbalanced_quote_is_an_error)
 {
     CellInfo *p = ctx->createCell(ctx->id("p"), ctx->id("$nextpnr_ibuf"));

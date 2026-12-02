@@ -65,7 +65,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             return str;
         }
     };
-    auto split_to_args = [](const std::string &str, bool group_brackets) {
+    // A word that starts with a quote runs to the next quote, spaces, braces and brackets included, as Tcl reads
+    // it: LOCK_PINS "I0:A6 I1:A5" or -dict "IOSTANDARD LVDS_25 DIFF_TERM TRUE" was split at its spaces. A quote
+    // inside a word, or inside braces or brackets, is an ordinary character, as before.
+    auto split_to_args = [&](const std::string &str, bool group_brackets) {
         std::vector<std::string> split_args;
         std::string buffer;
         auto flush = [&]() {
@@ -74,7 +77,22 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             buffer.clear();
         };
         int brcount = 0;
+        bool quoted = false;
         for (char c : str) {
+            const bool inside_a_quoted_word = quoted;
+            if (inside_a_quoted_word) {
+                const bool closes_the_quote = c == '"';
+                if (closes_the_quote)
+                    quoted = false;
+                buffer += c;
+                continue;
+            }
+            const bool opens_a_quoted_word = group_brackets && c == '"' && brcount == 0 && buffer.empty();
+            if (opens_a_quoted_word) {
+                quoted = true;
+                buffer += c;
+                continue;
+            }
             if ((c == '[' || c == '{') && group_brackets) {
                 ++brcount;
             }
@@ -93,6 +111,9 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             }
             buffer += c;
         }
+        const bool quote_left_open = quoted;
+        if (quote_left_open)
+            log_error("unbalanced quote in '%s' (on line %d)\n", str.c_str(), lineno);
         flush();
         return split_args;
     };
