@@ -393,7 +393,11 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             }
             // A slave bank of a DCI cascade leaves its own VRN and VRP pins unconnected, or uses them as I/O.
             // Were the constraint ignored, each of them would calibrate against those pins, not the master's resistors.
-            const bool sets_dci_cascade = arg_pairs.size() == 1 && arg_pairs.front().first == "DCI_CASCADE";
+            // Vivado reads property names in any case, and a -dict can carry it among other properties.
+            const bool sets_dci_cascade = std::any_of(
+                    arg_pairs.begin(), arg_pairs.end(), [](const std::pair<std::string, std::string> &pair) {
+                        return boost::algorithm::to_upper_copy(pair.first) == "DCI_CASCADE";
+                    });
             if (sets_dci_cascade)
                 log_error("DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN and VRP pins (on "
                           "line %d)\n",

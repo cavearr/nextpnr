@@ -278,3 +278,20 @@ TEST_F(XilinxXdcTest, dci_cascade_is_an_error_that_says_so)
     EXPECT_EQ(errors.str(), "ERROR: DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN and VRP "
                             "pins (on line 1)\n");
 }
+
+// The same constraint in lowercase, or inside a -dict with other properties, stops with the same message, not with
+// the one about get_iobanks targets.
+TEST_F(XilinxXdcTest, dci_cascade_in_lowercase_or_in_a_dict_is_an_error)
+{
+    for (const std::string constraint :
+         {"set_property dci_cascade {32 34} [get_iobanks 33]\n",
+          "set_property -dict {INTERNAL_VREF 0.75 DCI_CASCADE {32 34}} [get_iobanks 33]\n"}) {
+        std::ostringstream errors;
+        log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+        EXPECT_THROW(parse(constraint), log_execution_error_exception);
+        log_streams.pop_back();
+        EXPECT_EQ(errors.str(), "ERROR: DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN "
+                                "and VRP pins (on line 1)\n")
+                << constraint;
+    }
+}
