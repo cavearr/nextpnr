@@ -1132,6 +1132,8 @@ struct FasmBackend
         bool tmds_33 = false;
         bool lvds_25 = false;
         bool only_diff = false;
+        // a pad of the bank writes a DCI split termination
+        bool dci = false;
     };
 
     dict<int, BankIoConfig> ioconfig_by_hclk;
@@ -1251,11 +1253,23 @@ struct FasmBackend
         std::string tile = uarch->tile_name(pad->bel.tile);
         push(tile);
 
-        if (boost::ends_with(iostandard, "_T_DCI")) {
+        // The DCI variants of a standard (UG471, "7 Series FPGA DCI"): _DCI keeps the pad's split termination
+        // always present, _T_DCI only while its output is 3-stated.  The pad is configured as the standard without
+        // the suffix and the termination is written on top of it, further down.  A right-hand HP bank of kintex7
+        // and zynq7 has the rows for that (measured with Vivado on xc7k160t and xc7z035); anywhere else the suffix
+        // is dropped with a warning, as before.
+        const std::string given_iostandard = iostandard;
+        const bool is_t_dci = boost::ends_with(iostandard, "_T_DCI");
+        const bool is_dci = !is_t_dci && boost::ends_with(iostandard, "_DCI");
+        const bool has_dci_suffix = is_t_dci || is_dci;
+        const bool dci_has_rows = boost::starts_with(tile, "RIOB18_") && !device_is_virtex7();
+        if (has_dci_suffix)
+            iostandard.erase(iostandard.size() - (is_t_dci ? 6 : 4));
+        const bool dci_dropped = has_dci_suffix && !dci_has_rows;
+        if (dci_dropped) {
             if (!warned_dci)
                 log_warning("DCI is not supported, will be removed.\n");
             warned_dci = true;
-            iostandard.erase(iostandard.size() - 6, iostandard.size());
         }
 
         bool is_riob18 = boost::starts_with(tile, "RIOB18_");
@@ -1302,6 +1316,34 @@ struct FasmBackend
             write_bit("IBUFDS_BANK_GLUE");
 
         int hclk = uarch->hclk_for_iob(pad->bel);
+
+        // The split termination of a DCI pad, the same three bits per half for SSTL12, SSTL135 and SSTL15 and for
+        // both halves of a DIFF_ pair: two that turn it on, and for _T_DCI a third that keeps it off while the
+        // output drives.  Vivado accepts _T_DCI on a bidirectional port only and the class I _DCI standards on an
+        // input or an output only, and stops on the rest ([Place 30-49]); so does this.  A _DCI output has no
+        // termination, and Vivado writes nothing of DCI for it: not the pad, not the bank, not the device.
+        const bool dci_written = has_dci_suffix && dci_has_rows;
+        if (dci_written) {
+            const bool dci_standard_supported = is_sstl;
+            if (!dci_standard_supported)
+                log_error("'%s': IO standard %s is not supported (DCI is written for SSTL12, SSTL135 and SSTL15 and "
+                          "their DIFF_ forms)\n",
+                          pad->name.c_str(ctx), given_iostandard.c_str());
+            const bool is_bidirectional = is_input && is_output;
+            const bool t_dci_not_bidirectional = is_t_dci && !is_bidirectional;
+            if (t_dci_not_bidirectional)
+                log_error("'%s' is %s but has IO standard %s, which only supports bidirectional ports\n",
+                          pad->name.c_str(ctx), is_input ? "an input" : "an output", given_iostandard.c_str());
+            const bool dci_bidirectional = is_dci && is_bidirectional;
+            if (dci_bidirectional)
+                log_error("'%s' is bidirectional but has IO standard %s, which only supports inputs or outputs\n",
+                          pad->name.c_str(ctx), given_iostandard.c_str());
+            const bool pad_is_terminated = is_t_dci || is_input;
+            if (pad_is_terminated) {
+                write_bit(std::string("SSTL12_SSTL135_SSTL15.") + (is_t_dci ? "T_DCI" : "DCI") + ".SPLIT_TERM");
+                ioconfig_by_hclk[hclk].dci = true;
+            }
+        }
 
         if (only_diff)
             ioconfig_by_hclk[hclk].only_diff = true;
@@ -2184,8 +2226,75 @@ struct FasmBackend
             write_bit("ONLY_DIFF_IN_USE", hclk.second.only_diff);
             write_bit("TMDS_33_IN_USE", hclk.second.tmds_33);
             write_bit("LVDS_25_IN_USE", hclk.second.lvds_25);
+            write_bit("DCI_IN_USE", hclk.second.dci);
             pop();
         }
+        write_dci_references();
+    }
+
+    // A bank with a DCI pad calibrates against the resistors on its own VRN and VRP pins (UG471, "Xilinx DCI"),
+    // the two SING tiles of the bank: VRN is IO_0 at the top, VRP is IO_25 at the bottom.  Vivado configures both
+    // pads for that, sets the bank's DCI_IN_USE (written above) and one enable for the device in CFG_CENTER_MID
+    // (xc7k160t banks 32-34, xc7z035 banks 33-35, the same bits in each).  Neither pin can then hold a user I/O.
+    // DCI_CASCADE, which lets a bank take the reference of another bank of its column, is not supported (xdc.cc):
+    // every bank with DCI uses its own pins.
+    void write_dci_references()
+    {
+        pool<int> dci_hclks;
+        for (auto &hclk : ioconfig_by_hclk) {
+            const bool bank_uses_dci = hclk.second.dci;
+            if (bank_uses_dci)
+                dci_hclks.insert(hclk.first);
+        }
+        const bool no_bank_uses_dci = dci_hclks.empty();
+        if (no_bank_uses_dci)
+            return;
+        dict<int, int> references_by_hclk;
+        for (int tile = 0; tile < int(ctx->chip_info->tile_insts.ssize()); tile++) {
+            const std::string tile_type = IdString(chip_tile_info(ctx->chip_info, tile).type_name).str(ctx);
+            const bool is_hp_sing_tile = boost::starts_with(tile_type, "RIOB18_SING");
+            if (!is_hp_sing_tile)
+                continue;
+            int x, y;
+            tile_xy(ctx->chip_info, tile, x, y);
+            for (auto bel : ctx->getBelsByTile(x, y)) {
+                const bool is_pad_bel = ctx->getBelType(bel) == id_PAD;
+                if (!is_pad_bel)
+                    continue;
+                const int hclk = uarch->hclk_for_iob(bel);
+                const bool bank_uses_dci = dci_hclks.count(hclk) != 0;
+                if (!bank_uses_dci)
+                    continue;
+                // the top SING tile, as is_top_sing in write_io_config
+                const bool is_vrn = bel.tile < hclk;
+                const CellInfo *user = ctx->getBoundBelCell(bel);
+                const bool pin_holds_user_io = user != nullptr;
+                if (pin_holds_user_io)
+                    log_error("'%s' is placed on the %s pin of a bank whose I/O use DCI: that pin takes the bank's "
+                              "reference resistor\n",
+                              ctx->nameOf(user), is_vrn ? "VRN" : "VRP");
+                push(uarch->tile_name(tile));
+                push(is_vrn ? "IOB_Y1" : "IOB_Y0");
+                write_bit(is_vrn ? "VRN" : "VRP");
+                pop(2);
+                blank();
+                references_by_hclk[hclk]++;
+            }
+        }
+        for (int hclk : dci_hclks) {
+            const bool bank_has_both_pins = references_by_hclk.count(hclk) != 0 && references_by_hclk.at(hclk) == 2;
+            if (!bank_has_both_pins)
+                log_error("the bank of %s uses DCI, but its VRN and VRP pins were not found\n",
+                          uarch->tile_name(hclk).c_str());
+        }
+        std::string cfg_center_mid = cfg_center_mid_tile();
+        const bool no_cfg_center_mid = cfg_center_mid.empty();
+        if (no_cfg_center_mid)
+            log_error("DCI: no CFG_CENTER_MID tile for its enable.\n");
+        push(cfg_center_mid);
+        write_bit("DCI_IN_USE");
+        pop();
+        blank();
     }
 
     // An input that goes straight to the fabric has no ILOGIC *cell*: the
