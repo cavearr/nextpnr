@@ -2066,11 +2066,21 @@ void XilinxImpl::assign_cell_tags()
                 if (chipdb_has_mem_timing)
                     ci->timing_index = mem_timing;
             }
+            // A LUT that pack_carries gave to a chain, for an S or DI input, sits in the chain's cluster at the
+            // position of that input and reaches the CARRY4 inside the site: its position's output mux stays free.
+            // A CARRY4 of another cluster, or a CYINIT or CIN, is reached from outside the site, through that
+            // output mux: the O5 half of an instantiated LUT6_2, a cluster of its own, feeding a chain's CYINIT
+            // let the placer put a used 5FF beside it, and the route failed.
             ct.lut.only_drives_carry = false;
-            if (ci->cluster != ClusterId() && ct.lut.output_count > 0 && ct.lut.output_sigs[0] != nullptr &&
-                ct.lut.output_sigs[0]->users.entries() == 1 &&
-                (*ct.lut.output_sigs[0]->users.begin()).cell->type == id_CARRY4)
-                ct.lut.only_drives_carry = true;
+            const bool drives_one_port = ci->cluster != ClusterId() && ct.lut.output_count > 0 &&
+                                         ct.lut.output_sigs[0] != nullptr &&
+                                         ct.lut.output_sigs[0]->users.entries() == 1;
+            if (drives_one_port) {
+                const PortRef &reader = *ct.lut.output_sigs[0]->users.begin();
+                const bool reader_is_own_carry = reader.cell->type == id_CARRY4 && reader.cell->cluster == ci->cluster;
+                const bool reader_is_s_or_di = reader.port != id_CYINIT && reader.port != id_CIN;
+                ct.lut.only_drives_carry = reader_is_own_carry && reader_is_s_or_di;
+            }
 
             const IdString addr_msb_sigs[] = {id_WA7, id_WA8, id_WA9};
             for (int i = 0; i < 3; i++)
