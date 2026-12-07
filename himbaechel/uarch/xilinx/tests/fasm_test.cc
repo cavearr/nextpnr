@@ -577,3 +577,68 @@ TEST_F(XilinxFasmDciTest, a_user_io_on_the_vrn_pin_of_a_dci_bank_is_an_error)
     add_pad("U9", "SSTL15", false, true);
     EXPECT_THROW(write_fasm(), log_execution_error_exception);
 }
+
+// STEPDOWN says that the VCCO of a high-range bank is 1.8 V or less. B13 and A11 are in bank 15.
+class XilinxFasmStepdownTest : public XilinxFasmTest
+{
+  protected:
+    // A pad on a package pin with the given standard, driven and/or read through the buffers of its site
+    CellInfo *add_pad(const std::string &pin, const std::string &iostandard, bool drives, bool reads)
+    {
+        BelId pad_bel = ctx->get_package_pin_bel(ctx->id(pin));
+        NPNR_ASSERT(pad_bel != BelId());
+        auto site = xil->get_bel_site(pad_bel);
+        NetInfo *net = ctx->createNet(ctx->id(pin + "_pad"));
+        if (drives) {
+            CellInfo *obuf = ctx->createCell(ctx->id(pin + "_obuf"), id_IOB33_OUTBUF);
+            obuf->addOutput(id_O);
+            obuf->connectPort(id_O, net);
+            ctx->bindBel(xil->get_site_bel(site, ctx->id("IOB33.OUTBUF")), obuf, STRENGTH_LOCKED);
+        }
+        if (reads) {
+            CellInfo *ibuf = ctx->createCell(ctx->id(pin + "_ibuf"), id_IOB33_INBUF_EN);
+            ibuf->addInput(id_PAD);
+            ibuf->connectPort(id_PAD, net);
+            ctx->bindBel(xil->get_site_bel(site, ctx->id("IOB33.INBUF_EN")), ibuf, STRENGTH_LOCKED);
+        }
+        CellInfo *pad = ctx->createCell(ctx->id(pin), id_PAD);
+        pad->addInout(id_PAD);
+        pad->connectPort(id_PAD, net);
+        pad->attrs[id_IOSTANDARD] = iostandard;
+        ctx->bindBel(pad_bel, pad, STRENGTH_LOCKED);
+        return pad;
+    }
+
+    const std::string bank_15 = "HCLK_IOI3_X1Y78.STEPDOWN\n";
+    const std::string b13 = "LIOB33_X0Y95.IOB_Y0.LVCMOS12_LVCMOS15_LVCMOS18_SSTL135_SSTL15.STEPDOWN\n";
+    const std::string a11 = "LIOB33_X0Y91.IOB_Y1.LVCMOS12_LVCMOS15_LVCMOS18_SSTL135_SSTL15.STEPDOWN\n";
+};
+
+// An SSTL input takes any VCCO. It used to set STEPDOWN, here on a 3.3 V bank.
+TEST_F(XilinxFasmStepdownTest, an_sstl_input_does_not_step_down_a_3v3_bank)
+{
+    add_pad("B13", "SSTL15", false, true);
+    add_pad("A11", "LVCMOS33", true, false);
+    const std::string fasm = write_fasm();
+    EXPECT_EQ(fasm.find("STEPDOWN"), std::string::npos) << fasm;
+}
+
+// A terminated one does not: IN_TERM is a resistor to VCCO.
+TEST_F(XilinxFasmStepdownTest, an_sstl_input_with_in_term_steps_its_bank_down)
+{
+    add_pad("B13", "SSTL15", false, true)->attrs[id_IN_TERM] = std::string("UNTUNED_SPLIT_50");
+    const std::string fasm = write_fasm();
+    EXPECT_NE(fasm.find(bank_15), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find(b13), std::string::npos) << fasm;
+}
+
+// STEPDOWN is for the whole bank: the LVCMOS15 output sets it on the SSTL15 input too.
+TEST_F(XilinxFasmStepdownTest, every_pad_of_a_low_voltage_bank_is_stepped_down)
+{
+    add_pad("B13", "SSTL15", false, true);
+    add_pad("A11", "LVCMOS15", true, false);
+    const std::string fasm = write_fasm();
+    EXPECT_NE(fasm.find(bank_15), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find(b13), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find(a11), std::string::npos) << fasm;
+}

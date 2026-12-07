@@ -1141,6 +1141,29 @@ struct FasmBackend
 
     dict<int, BankIoConfig> ioconfig_by_hclk;
 
+    // Whether a pad says that the VCCO of its high-range bank is 1.8 V or less.  An SSTL, HSTL or HSUL input does not:
+    // it compares the pad with VREF and takes any VCCO (UG471, Table 1-55), unless IN_TERM terminates it to VCCO.
+    bool pad_needs_low_vcco(const CellInfo *pad) const
+    {
+        std::string iostandard = str_or_default(pad->attrs, id_IOSTANDARD, "LVCMOS33");
+        const bool is_pair = boost::starts_with(iostandard, "DIFF_");
+        if (is_pair)
+            iostandard.erase(0, 5);
+        auto is_one_of = [&](const std::vector<std::string> &names) {
+            return std::any_of(names.begin(), names.end(),
+                               [&](const std::string &name) { return boost::starts_with(iostandard, name); });
+        };
+        const bool needs_vcco_to_read = is_one_of({"LVCMOS12", "LVCMOS15", "LVCMOS18", "MOBILE_DDR"});
+        const bool needs_vcco_to_drive = is_one_of({"SSTL", "HSTL", "HSUL"});
+        const bool is_driven = pad->getPort(id_PAD)->driver.cell != nullptr;
+        const bool is_terminated = str_or_default(pad->attrs, id_IN_TERM, "NONE") != "NONE";
+        return needs_vcco_to_read || (needs_vcco_to_drive && (is_driven || is_terminated));
+    }
+
+    // The high-range banks at 1.8 V or less.  Vivado sets STEPDOWN on every pad of such a bank, whatever its standard,
+    // and on none of another bank.
+    pool<int> low_vcco_hclks;
+
     bool warned_dci = false;
 
     // DIFF_TERM or IBUF_LOW_PWR of the pair of a pad: set on the port in the XDC (set_property
@@ -1803,11 +1826,12 @@ struct FasmBackend
         // implicitly by only firing for inputs; widening it to outputs has to
         // exclude SING explicitly.
         bool bank_supports_stepdown = !is_hp_bank || (is_liob18 && !is_diff && !is_sing);
-        bool standard_uses_stepdown = is_low_volt_lvcmos || is_sstl;
-        if (bank_supports_stepdown && standard_uses_stepdown) {
-            if (iostandard == "SSTL12") {
-                log_error("SSTL12 is only available on high performance banks.\n");
-            }
+        const bool sstl12_is_misplaced = bank_supports_stepdown && iostandard == "SSTL12";
+        if (sstl12_is_misplaced)
+            log_error("SSTL12 is only available on high performance banks.\n");
+        const bool bank_is_low_voltage = is_hp_bank ? is_low_volt_lvcmos || is_sstl : low_vcco_hclks.count(hclk) != 0;
+        const bool writes_stepdown = bank_supports_stepdown && bank_is_low_voltage;
+        if (writes_stepdown) {
             write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL135_SSTL15.STEPDOWN");
             ioconfig_by_hclk[hclk].stepdown = true;
             is_stepdown = true;
@@ -2218,6 +2242,13 @@ struct FasmBackend
 
     void write_io()
     {
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            const bool is_hr_pad = ci->type == id_PAD && boost::contains(ctx->nameOfBel(ci->bel), "IOB33");
+            const bool sets_low_vcco = is_hr_pad && pad_needs_low_vcco(ci);
+            if (sets_low_vcco)
+                low_vcco_hclks.insert(uarch->hclk_for_iob(ci->bel));
+        }
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             if (ci->type == id_PAD) {
