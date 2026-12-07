@@ -624,7 +624,9 @@ class XilinxPackTestVx485t : public ::testing::Test
         }
         io->attrs[id_PACKAGE_PIN] = std::string("BA22");
         io->attrs[id_IOSTANDARD] = std::string(iostandard);
-        io->attrs[id_DRIVE] = std::string(drive);
+        const bool has_drive = drive != nullptr;
+        if (has_drive)
+            io->attrs[id_DRIVE] = std::string(drive);
     }
 
     ArchArgs chipArgs;
@@ -680,6 +682,27 @@ TEST_F(XilinxPackTestVx485t, lvcmos15_output_at_another_strength_than_12_is_an_e
 TEST_F(XilinxPackTestVx485t, lvcmos15_output_at_12_is_accepted)
 {
     add_port(true, "12", "LVCMOS15");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
+}
+
+// No LVCMOS12 drive code is known there: an output was built, with or without a DRIVE, with one that is none of them.
+TEST_F(XilinxPackTestVx485t, lvcmos12_output_is_an_error)
+{
+    add_port(true, nullptr, "LVCMOS12");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: port port: LVCMOS12 outputs are not supported on Virtex-7\n");
+}
+
+TEST_F(XilinxPackTestVx485t, lvcmos12_input_is_accepted)
+{
+    add_port(false, "8", "LVCMOS12");
     XC7Packer p(ctx, xil);
     p.pack_constants();
     EXPECT_NO_THROW(p.pack_io());
