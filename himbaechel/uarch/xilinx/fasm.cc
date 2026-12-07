@@ -1413,22 +1413,23 @@ struct FasmBackend
             // SLEW
             bool hp_bank_slow_slew = is_hp_bank && slew == "SLOW";
             if (hp_bank_slow_slew) {
-                if (!is_sing) {
-                    if (iostandard == "SSTL135")
-                        write_bit("SSTL135.SLEW.SLOW");
-                    else if (iostandard == "SSTL15")
-                        write_bit("SSTL15.SLEW.SLOW");
-                    else {
-                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
-                        // A left-hand HP bank sets the wide alias too -- the
-                        // input path above already does, and a golden Vivado
-                        // build of examples/vc707-telegraph sets both on every
-                        // driven LIOB18 half.  segbits_riob18.db defines no
-                        // such key, hence the LIOB18 guard.
-                        if (is_liob18)
-                            write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW."
-                                      "SLOW");
-                    }
+                // SSTL12 and SSTL135 share one slow slew, SSTL15 has its own,
+                // and neither is the all-cleared slow slew of LVCMOS.  A SING
+                // pad takes them too (Vivado on xc7k160t and xc7z035), but the
+                // Virtex-7 database has no such row for its SING tiles.
+                const bool sstl_slow_has_row = is_sstl && !(is_sing && device_is_virtex7());
+                if (sstl_slow_has_row)
+                    write_bit(iostandard == "SSTL15" ? "SSTL15.SLEW.SLOW" : "SSTL12_SSTL135.SLEW.SLOW");
+                const bool takes_lvcmos_slow = !is_sstl && !is_sing;
+                if (takes_lvcmos_slow) {
+                    write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
+                    // A left-hand HP bank sets the wide alias too -- the
+                    // input path above already does, and a golden Vivado
+                    // build of examples/vc707-telegraph sets both on every
+                    // driven LIOB18 half.  segbits_riob18.db defines no
+                    // such key, hence the LIOB18 guard.
+                    if (is_liob18)
+                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW.SLOW");
                 }
             } else if (slew == "SLOW") {
                 if (iostandard != "LVDS_25" && iostandard != "TMDS_33")

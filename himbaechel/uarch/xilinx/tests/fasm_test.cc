@@ -157,6 +157,80 @@ TEST_F(XilinxFasmTest, route_through_in_a_tile_with_no_cells_writes_its_outmux)
     EXPECT_NE(fasm.find(prefix + "BOUTMUX.O6"), std::string::npos) << fasm;
 }
 
+// An output on a right-hand HP bank of a Kintex-7, with the slew the XDC leaves unset: SLOW
+class XilinxFasmHpSlewTest : public XilinxFasmTest
+{
+  protected:
+    void SetUp() override
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7k160tffg676-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    void add_output(const std::string &pin, const std::string &iostandard)
+    {
+        BelId pad_bel = ctx->get_package_pin_bel(ctx->id(pin));
+        ASSERT_NE(pad_bel, BelId()) << pin;
+        NetInfo *net = ctx->createNet(ctx->id(pin + "_pad"));
+        CellInfo *obuf = ctx->createCell(ctx->id(pin + "_obuf"), id_IOB18_OUTBUF_DCIEN);
+        obuf->addOutput(id_OUT);
+        obuf->connectPort(id_OUT, net);
+        ctx->bindBel(xil->get_site_bel(xil->get_bel_site(pad_bel), ctx->id("IOB18.OUTBUF_DCIEN")), obuf,
+                     STRENGTH_LOCKED);
+        CellInfo *pad = ctx->createCell(ctx->id(pin), id_PAD);
+        pad->addInout(id_PAD);
+        pad->connectPort(id_PAD, net);
+        pad->attrs[id_IOSTANDARD] = Property(iostandard);
+        ctx->bindBel(pad_bel, pad, STRENGTH_LOCKED);
+    }
+
+    // The slow slew rows the FASM writes, without their tile
+    std::string slow_rows() const
+    {
+        std::stringstream lines(write_fasm());
+        std::string line, rows;
+        while (std::getline(lines, line)) {
+            const size_t iob = line.find(".IOB_Y");
+            const bool is_slow_row = iob != std::string::npos && line.find("SLEW.SLOW") != std::string::npos;
+            if (is_slow_row)
+                rows += line.substr(iob + 1) + "\n";
+        }
+        return rows;
+    }
+};
+
+// SSTL135 was written as SSTL135.SLEW.SLOW, which no database has, and fasm2frames stopped.
+TEST_F(XilinxFasmHpSlewTest, sstl135_slow)
+{
+    add_output("Y13", "SSTL135");
+    EXPECT_EQ(slow_rows(), "IOB_Y0.SSTL12_SSTL135.SLEW.SLOW\n");
+}
+
+// SSTL12 was written with the slow slew of LVCMOS, which is other bits.
+TEST_F(XilinxFasmHpSlewTest, sstl12_slow)
+{
+    add_output("Y12", "SSTL12");
+    EXPECT_EQ(slow_rows(), "IOB_Y1.SSTL12_SSTL135.SLEW.SLOW\n");
+}
+
+// U9 is IO_0_VRN_33, in a SING tile: it got no slow slew at all.
+TEST_F(XilinxFasmHpSlewTest, sstl_slow_on_a_sing_pad)
+{
+    add_output("U9", "SSTL15");
+    EXPECT_EQ(slow_rows(), "IOB_Y1.SSTL15.SLEW.SLOW\n");
+}
+
+// LVCMOS keeps its own.
+TEST_F(XilinxFasmHpSlewTest, lvcmos18_slow)
+{
+    add_output("Y13", "LVCMOS18");
+    EXPECT_EQ(slow_rows(), "IOB_Y0.LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW\n");
+}
+
 TEST_F(XilinxFasmTest, a_tile_with_nothing_bound_writes_no_outmux)
 {
     // The other side of the fix: an idle tile must not gain OUTMUX features
