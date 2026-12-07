@@ -354,6 +354,23 @@ class XilinxFasmVrefTest : public ::testing::Test
     XilinxImpl *xil = nullptr;
 };
 
+// IBUF_LOW_PWR FALSE was ignored on an HR pair. A15 and A16 are the P and N pins of a pair of bank 15.
+TEST_F(XilinxFasmVrefTest, an_hr_pair_without_ibuf_low_pwr)
+{
+    open_device("xc7a50tcsg324-1");
+    for (const char *pin : {"A15", "A16"})
+        add_pad(pin, "LVDS_25", false, true);
+    auto written = [&](const char *value) {
+        for (const char *pin : {"A15", "A16"})
+            ctx->cells.at(ctx->id(pin))->attrs[ctx->id("IBUF_LOW_PWR")] = std::string(value);
+        std::stringstream fasm;
+        xil->write_fasm(fasm);
+        return fasm.str().find("LIOB33_X0Y83.DIFF.ZIBUF_LOW_PWR\n") != std::string::npos;
+    };
+    EXPECT_TRUE(written("FALSE"));
+    EXPECT_FALSE(written("TRUE"));
+}
+
 // B13 and A11 are in bank 15, C7 in bank 35. Every bank got V_675_MV: 75 mV under the reference of a 1.5 V DDR3.
 TEST_F(XilinxFasmVrefTest, an_hr_bank_gets_the_vref_of_its_standard)
 {
