@@ -167,12 +167,34 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
     bool is_se_iobuf = xil_iob->type.in(id_IOBUF, id_IOBUF_DCIEN, id_IOBUF_INTERMDISABLE);
     bool is_se_obuf = xil_iob->type.in(id_OBUF, id_OBUFT);
 
+    // IBUFDISABLE and DCITERMDISABLE tied low are the site's own default.
+    // Vivado does not route such a pin and leaves its .I feature off.
+    const bool has_dcien = xil_iob->type.in(id_IOBUF_DCIEN, id_IOBUFDS_DCIEN);
+    const bool has_disable_pins = has_dcien || xil_iob->type == id_IBUF_IBUFDISABLE;
+    if (has_disable_pins) {
+        for (IdString port : {id_IBUFDISABLE, id_DCITERMDISABLE}) {
+            const NetInfo *net = xil_iob->getPort(port);
+            const bool tied_low = net != nullptr && net->constant_value == id_GND;
+            if (tied_low)
+                xil_iob->disconnectPort(port);
+        }
+    }
+
     auto pad_site = [&](NetInfo *n) {
         for (auto user : n->users)
             if (user.cell->type == id_PAD)
                 return uarch->get_bel_site(ctx->getBelByNameStr(user.cell->attrs[id_BEL].as_string()));
         NPNR_ASSERT_FALSE(("can't find PAD for net " + n->name.str(ctx)).c_str());
     };
+    const bool needs_hp_bank = has_dcien;
+    if (needs_hp_bank) {
+        NetInfo *pad_net = xil_iob->getPort(id_IO);
+        NPNR_ASSERT(pad_net != nullptr);
+        const bool on_hr_bank = !boost::contains(ctx->get_tile_type(pad_site(pad_net).tile).str(ctx), "IOB18");
+        if (on_hr_bank)
+            log_error("%s '%s' is on a high-range bank, but only high-performance banks have DCITERMDISABLE.\n",
+                      xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob));
+    }
 
     if (is_se_ibuf || is_se_iobuf) {
         log_info("Generating input buffer for '%s'\n", xil_iob->name.c_str(ctx));
@@ -283,7 +305,10 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         // buffer on the N pad is not that receiver. The bel names below are
         // created only on this path: an unconditional id would shift every
         // later id and move place and route of every design.
-        const bool has_complement = is_diff_out_ibuf;
+        // IOBUFDS_DCIEN has the same two receivers, with nothing on OB, and
+        // its IBUFDISABLE goes to both.
+        const bool dcien_disables_input = has_dcien && xil_iob->getPort(id_IBUFDISABLE) != nullptr;
+        const bool has_complement = is_diff_out_ibuf || dcien_disables_input;
         if (has_complement) {
             // IOB18 INBUF_DCIEN has IBUFDISABLE and no INTERMDISABLE port.
             // Dropping the port would build a buffer that ignores it.
@@ -862,6 +887,7 @@ void XC7Packer::pack_io()
     hpiobuf_rules[id_OBUF].port_xform[id_O] = id_OUT;
     hpiobuf_rules[id_OBUF].port_xform[id_T] = id_TRI;
     hpiobuf_rules[id_OBUFT] = XFormRule(hpiobuf_rules[id_OBUF]);
+    hpiobuf_rules[id_OBUFT_DCIEN] = XFormRule(hpiobuf_rules[id_OBUF]);
 
     hpiobuf_rules[id_IBUF].new_type = id_IOB18_INBUF_DCIEN;
     hpiobuf_rules[id_IBUF].port_xform[id_I] = id_PAD;
