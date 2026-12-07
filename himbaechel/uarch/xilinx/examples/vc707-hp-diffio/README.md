@@ -17,8 +17,7 @@ LVDS clock.  This design adds the two shapes it never reaches:
 The bidirectional pad comes out clean.  `RIOB18_X312Y307` carries
 `SSTL15.SLEW.FAST` on both halves from the driver and no
 `LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW` from the receiver -- that pairing is
-the `FasmInconsistentBits` -- alongside `IBUFDS_BANK_GLUE`, both `IN_DIFF`
-groups, `DIFF.ZIBUF_LOW_PWR` and `OUT_DIFF`.
+the `FasmInconsistentBits` -- alongside its `IN_DIFF` group and `OUT_DIFF`.
 
 ## What it found
 

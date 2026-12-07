@@ -237,6 +237,7 @@ struct FasmBackend
     std::set<std::pair<int, int>> bufgctrl_bound_slots;
 
     bool device_is_virtex7() const { return boost::starts_with(ctx->args.device, "xc7v"); }
+    bool device_is_zynq7() const { return boost::starts_with(ctx->args.device, "xc7z"); }
 
     // Is any BUFGCTRL cell bound anywhere in this tile?  This is the question
     // the tile-level phantom guard below actually means to ask.
@@ -1142,10 +1143,10 @@ struct FasmBackend
 
     bool warned_dci = false;
 
-    // DIFF_TERM of the pair of a pad: set on the port in the XDC (set_property DIFF_TERM TRUE),
-    // or a parameter of the differential input buffer, which packing keeps on the input buffer of
-    // the pad.
-    bool pad_diff_term(const CellInfo *pad) const
+    // DIFF_TERM or IBUF_LOW_PWR of the pair of a pad: set on the port in the XDC (set_property
+    // DIFF_TERM TRUE), or a parameter of the differential input buffer, which packing keeps on the
+    // input buffer of the pad.
+    bool pad_inbuf_property(const CellInfo *pad, IdString name, bool default_value) const
     {
         auto is_true = [](const Property &value) {
             const bool is_string = value.is_string;
@@ -1155,25 +1156,25 @@ struct FasmBackend
             }
             return value.as_bool();
         };
-        auto attr = pad->attrs.find(id_DIFF_TERM);
-        const bool has_diff_term_attr = attr != pad->attrs.end();
-        if (has_diff_term_attr)
+        auto attr = pad->attrs.find(name);
+        const bool pad_has_property = attr != pad->attrs.end();
+        if (pad_has_property)
             return is_true(attr->second);
         const NetInfo *pad_net = pad->getPort(id_PAD);
         const bool no_pad_net = pad_net == nullptr;
         if (no_pad_net)
-            return false;
+            return default_value;
         for (auto &usr : pad_net->users) {
             const bool user_is_inbuf = boost::contains(usr.cell->type.str(ctx), "INBUF");
             const bool skip_user = !user_is_inbuf || usr.port != id_PAD;
             if (skip_user)
                 continue;
-            auto param = usr.cell->params.find(id_DIFF_TERM);
-            const bool inbuf_enables_diff_term = param != usr.cell->params.end() && is_true(param->second);
-            if (inbuf_enables_diff_term)
-                return true;
+            auto param = usr.cell->params.find(name);
+            const bool inbuf_has_property = param != usr.cell->params.end();
+            if (inbuf_has_property)
+                return is_true(param->second);
         }
-        return false;
+        return default_value;
     }
 
     // A single-ended SSTL input compares its pad with VREF, half the standard's VCCO (UG471, Table 1-55).  A bank has
@@ -1328,10 +1329,6 @@ struct FasmBackend
         if (has_diff_prefix)
             iostandard.erase(0, 5);
         bool is_sstl = iostandard == "SSTL12" || iostandard == "SSTL135" || iostandard == "SSTL15";
-
-        bool is_right_hp_diff_input_master = is_riob18 && is_input && is_diff && is_master_half;
-        if (is_right_hp_diff_input_master)
-            write_bit("IBUFDS_BANK_GLUE");
 
         int hclk = uarch->hclk_for_iob(pad->bel);
 
@@ -1696,11 +1693,19 @@ struct FasmBackend
                     // on the P half; both halves use the high-performance slew.
                     if (yLoc == 0) {
                         write_bit("LVDS_SSTL12_SSTL135_SSTL15.IN_DIFF");
-                        write_bit("SSTL12_SSTL135_SSTL15.IN_DIFF");
-                        std::string saved = fasm_ctx.back();
-                        fasm_ctx.back() = "DIFF";
-                        write_bit("ZIBUF_LOW_PWR");
-                        fasm_ctx.back() = saved;
+                        // The 100 ohm termination of an LVDS pair, which the
+                        // Kintex-7 and Virtex-7 databases call a glue.
+                        const bool emit_hp_diff_term = is_lvds && pad_inbuf_property(pad, id_DIFF_TERM, false);
+                        if (emit_hp_diff_term)
+                            write_bit(device_is_zynq7() ? "LVDS.DIFF_TERM" : "IBUFDS_BANK_GLUE");
+                        const bool low_power = pad_inbuf_property(pad, ctx->id("IBUF_LOW_PWR"), true);
+                        const bool high_performance_receiver = !low_power;
+                        if (high_performance_receiver) {
+                            std::string saved = fasm_ctx.back();
+                            fasm_ctx.back() = "DIFF";
+                            write_bit("ZIBUF_LOW_PWR");
+                            fasm_ctx.back() = saved;
+                        }
                     }
                     // ...but only on an input-ONLY pad.  HP-bank slew is one
                     // shared bit, so on a bidirectional diff pad (DDR3 DQS,
@@ -1744,7 +1749,8 @@ struct FasmBackend
                     // The 100 ohm termination of an LVDS_25 input pair (DIFF_TERM TRUE, from the
                     // XDC or the IBUFDS), configured on the P half as Vivado does. It needs a
                     // database with the HR IOB33 LVDS_25.DIFF_TERM feature.
-                    const bool emit_diff_term = is_lvds25 && is_master_half && pad_diff_term(pad);
+                    const bool emit_diff_term =
+                            is_lvds25 && is_master_half && pad_inbuf_property(pad, id_DIFF_TERM, false);
                     if (emit_diff_term)
                         write_bit("LVDS_25.DIFF_TERM");
                 }
@@ -1755,14 +1761,9 @@ struct FasmBackend
 
             // IN_ONLY
             if (!is_output) {
-                if (is_riob18) {
-                    bool is_diff_master_half = is_diff && is_master_half;
-                    if (is_diff_master_half) {
-                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY");
-                        write_bit("LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY");
-                    } else
-                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY");
-                } else
+                if (is_riob18)
+                    write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY");
+                else
                     write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVDS_25_LVTTL_SSTL135_SSTL15_TMDS_33.IN_"
                               "ONLY");
             }

@@ -263,6 +263,12 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         if (has_diff_term)
             inbuf->params[id_DIFF_TERM] = diff_term->second;
         if (is_iob18) {
+            // Compared as text: a new id here would shift every later one.
+            for (auto &param : xil_iob->params) {
+                const bool is_ibuf_low_pwr = param.first.str(ctx) == "IBUF_LOW_PWR";
+                if (is_ibuf_low_pwr)
+                    inbuf->params[param.first] = param.second;
+            }
             ctx->bindBel(uarch->get_site_bel(site_p, ctx->id("IOB18M.INBUF_DCIEN")), inbuf, STRENGTH_LOCKED);
             inbuf->attrs[id_X_IOB_SITE_TYPE] = std::string("IOB18M");
         } else {
