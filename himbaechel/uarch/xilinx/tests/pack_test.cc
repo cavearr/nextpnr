@@ -605,8 +605,8 @@ class XilinxPackTestVx485t : public ::testing::Test
 
     virtual void TearDown() { delete ctx; }
 
-    // An LVCMOS18 port on BA22, a pin of a RIOB18, with its buffer as yosys leaves it.
-    void add_port(bool is_output, const char *drive)
+    // A port on BA22, a pin of a RIOB18, with its buffer as yosys leaves it.
+    void add_port(bool is_output, const char *drive, const char *iostandard = "LVCMOS18")
     {
         CellInfo *io = ctx->createCell(ctx->id("port"), ctx->id(is_output ? "$nextpnr_obuf" : "$nextpnr_ibuf"));
         CellInfo *buf = ctx->createCell(ctx->id("buf"), is_output ? id_OBUF : id_IBUF);
@@ -623,7 +623,7 @@ class XilinxPackTestVx485t : public ::testing::Test
             buf->connectPort(id_I, net);
         }
         io->attrs[id_PACKAGE_PIN] = std::string("BA22");
-        io->attrs[id_IOSTANDARD] = std::string("LVCMOS18");
+        io->attrs[id_IOSTANDARD] = std::string(iostandard);
         io->attrs[id_DRIVE] = std::string(drive);
     }
 
@@ -658,6 +658,28 @@ TEST_F(XilinxPackTestVx485t, lvcmos18_output_at_12_is_accepted)
 TEST_F(XilinxPackTestVx485t, lvcmos18_input_with_a_drive_is_accepted)
 {
     add_port(false, "8");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
+}
+
+// The same for LVCMOS15, whose other strengths came out as LVCMOS18 at 12 mA.
+TEST_F(XilinxPackTestVx485t, lvcmos15_output_at_another_strength_than_12_is_an_error)
+{
+    add_port(true, "8", "LVCMOS15");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: unsupported DRIVE strength 8 for port port: LVCMOS15 on Virtex-7 is supported at "
+                            "12 mA only\n");
+}
+
+TEST_F(XilinxPackTestVx485t, lvcmos15_output_at_12_is_accepted)
+{
+    add_port(true, "12", "LVCMOS15");
     XC7Packer p(ctx, xil);
     p.pack_constants();
     EXPECT_NO_THROW(p.pack_io());
