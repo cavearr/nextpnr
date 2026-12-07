@@ -421,6 +421,106 @@ TEST_F(XilinxPackTestK325t, pack_io_pcie_retype_preplace)
     EXPECT_EQ(ctx->getBelType(ci->bel), id_PCIE_2_1_PCIE_2_1);
 }
 
+// An IOBUF_DCIEN or IOBUFDS_DCIEN on the given package pins. Each of its inputs is on a net of the port's name, which a
+// test may create first to drive it.
+static void create_dcien(Context *ctx, IdString type, std::vector<std::pair<IdString, const char *>> pads)
+{
+    CellInfo *buf = ctx->createCell(ctx->id("buf"), type);
+    for (auto &pad : pads) {
+        const IdString name = ctx->id(pad.second);
+        NetInfo *net = ctx->createNet(name);
+        CellInfo *io = ctx->createCell(name, ctx->id("$nextpnr_iobuf"));
+        io->addOutput(id_O);
+        io->connectPort(id_O, net);
+        io->attrs[id_PACKAGE_PIN] = std::string(pad.second);
+        io->attrs[id_IOSTANDARD] = std::string(pads.size() == 2 ? "DIFF_SSTL15" : "SSTL15");
+        buf->addInout(pad.first);
+        buf->connectPort(pad.first, net);
+    }
+    for (IdString port : {id_I, id_T, id_IBUFDISABLE, id_DCITERMDISABLE}) {
+        buf->addInput(port);
+        auto net = ctx->nets.find(port);
+        const bool has_net = net != ctx->nets.end();
+        buf->connectPort(port, has_net ? net->second.get() : ctx->createNet(port));
+    }
+    buf->addOutput(id_O);
+    buf->connectPort(id_O, ctx->createNet(ctx->id("from_pad")));
+}
+
+// Packs the I/O, binds each pad to the bel the packer gave it and each constant to one of its bels, and writes the FASM
+static std::string pack_io_and_write_fasm(Context *ctx, XilinxImpl *xil)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_pad = ci->type == id_PAD;
+        if (is_pad)
+            ctx->bindBel(ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string()), ci, STRENGTH_LOCKED);
+    }
+    for (BelId bel : ctx->getBels()) {
+        for (const char *name : {"$PACKER_GND_DRV", "$PACKER_VCC_DRV"}) {
+            CellInfo *drv = ctx->cells.at(ctx->id(name)).get();
+            const bool bel_takes_driver = drv->bel == BelId() && ctx->getBelType(bel) == drv->type;
+            if (bel_takes_driver)
+                ctx->bindBel(bel, drv, STRENGTH_LOCKED);
+        }
+    }
+    std::stringstream out;
+    xil->write_fasm(out);
+    return out.str();
+}
+
+// IOBUF_DCIEN stopped the packer with an uncaught std::out_of_range. Its disable inputs go to the two buffers of the
+// site, and each sets its own feature.
+TEST_F(XilinxPackTestK325t, iobuf_dcien)
+{
+    create_dcien(ctx, id_IOBUF_DCIEN, {{id_IO, "Y13"}});
+    const std::string fasm = pack_io_and_write_fasm(ctx, xil);
+    const CellInfo *obuf = ctx->nets.at(ctx->id("Y13"))->driver.cell;
+    ASSERT_NE(obuf, nullptr);
+    EXPECT_EQ(obuf->type, id_IOB18_OUTBUF_DCIEN);
+    EXPECT_EQ(obuf->getPort(id_DCITERMDISABLE), ctx->nets.at(id_DCITERMDISABLE).get());
+    const CellInfo *ibuf = ctx->nets.at(ctx->id("from_pad"))->driver.cell;
+    ASSERT_NE(ibuf, nullptr);
+    EXPECT_EQ(ibuf->type, id_IOB18_INBUF_DCIEN);
+    EXPECT_EQ(ibuf->getPort(id_IBUFDISABLE), ctx->nets.at(id_IBUFDISABLE).get());
+    EXPECT_NE(fasm.find(".IOB_Y0.DCITERMDISABLE.I\n"), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find(".IOB_Y0.IBUFDISABLE.I\n"), std::string::npos) << fasm;
+}
+
+// Tied low, both are the site's default: Vivado does not route them and sets no feature.
+TEST_F(XilinxPackTestK325t, iobuf_dcien_tied_low)
+{
+    CellInfo *gnd = ctx->createCell(ctx->id("gnd"), id_GND);
+    gnd->addOutput(id_Y);
+    gnd->connectPort(id_Y, ctx->createNet(id_IBUFDISABLE));
+    CellInfo *gnd2 = ctx->createCell(ctx->id("gnd2"), id_GND);
+    gnd2->addOutput(id_Y);
+    gnd2->connectPort(id_Y, ctx->createNet(id_DCITERMDISABLE));
+    create_dcien(ctx, id_IOBUF_DCIEN, {{id_IO, "Y13"}});
+    const std::string fasm = pack_io_and_write_fasm(ctx, xil);
+    EXPECT_EQ(fasm.find("DISABLE.I\n"), std::string::npos) << fasm;
+}
+
+// The pair sets them on its two halves.
+TEST_F(XilinxPackTestK325t, iobufds_dcien)
+{
+    create_dcien(ctx, id_IOBUFDS_DCIEN, {{id_IO, "Y13"}, {id_IOB, "Y12"}});
+    const std::string fasm = pack_io_and_write_fasm(ctx, xil);
+    for (const char *feature : {".IOB_Y0.DCITERMDISABLE.I\n", ".IOB_Y1.DCITERMDISABLE.I\n", ".IOB_Y0.IBUFDISABLE.I\n",
+                                ".IOB_Y1.IBUFDISABLE.I\n"})
+        EXPECT_NE(fasm.find(feature), std::string::npos) << feature << fasm;
+}
+
+// E3 is on an HR bank, whose sites have no DCITERMDISABLE. Vivado does not place it either.
+TEST_F(XilinxPackTest, iobuf_dcien_on_an_hr_bank_is_an_error)
+{
+    create_dcien(ctx, id_IOBUF_DCIEN, {{id_IO, "E3"}});
+    EXPECT_THROW(pack_io_and_write_fasm(ctx, xil), log_execution_error_exception);
+}
+
 // The kintex7 database does not describe the XADC site yet. preplace_unique bound nothing, and the placer stopped
 // later with a message that did not say why; the packer says it now.
 TEST_F(XilinxPackTestK325t, pack_cfg_xadc_without_a_site_in_the_chipdb_is_an_error)

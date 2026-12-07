@@ -1440,6 +1440,12 @@ struct FasmBackend
             else
                 write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL.SLEW.FAST");
 
+            // DCITERMDISABLE.I, like IBUFDISABLE.I below, is a site feature
+            // that the route to the pin does not set.
+            const bool term_disable_is_used = pad_net->driver.cell->getPort(id_DCITERMDISABLE) != nullptr;
+            if (term_disable_is_used)
+                write_bit("DCITERMDISABLE.I");
+
             // The mirror of IBUF_HP_BANK_GLUE on the input path: a driven half
             // of a left-hand HP bank carries a bank-level glue bit.  The
             // legacy flow's working VC707 bitstreams set it; ours did not, and
