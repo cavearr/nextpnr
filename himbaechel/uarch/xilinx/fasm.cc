@@ -2506,19 +2506,19 @@ struct FasmBackend
             }
             if (ilogics.empty())
                 continue;
-            // Only three tile types define the bit: segbits_lioi.db,
-            // segbits_lioi_tbytesrc.db and segbits_lioi_tbyteterm.db.  The
-            // SING variants and every right-hand RIOI* tile have no ZINV_D at
-            // all, so an input there cannot have its inversion set from FASM
-            // -- a real gap in the database, and emitting the key anyway is
-            // only a FasmLookupError.
+            // Both I/O columns of Virtex-7.  On the other families the bit comes
+            // with the pip through the ILOGIC (xlnx_build_pseudo_pip_config).
             std::string tile_name = uarch->tile_name(tile);
-            bool tile_defines_zinv_d = boost::starts_with(tile_name, "LIOI_") && !boost::contains(tile_name, "_SING");
-            if (!tile_defines_zinv_d)
+            const bool is_io_column = boost::starts_with(tile_name, "LIOI_") || boost::starts_with(tile_name, "RIOI_");
+            const bool bit_comes_with_the_pip = !device_is_virtex7() || !is_io_column;
+            if (bit_comes_with_the_pip)
                 continue;
+            // The one ILOGIC of a SING tile is ILOGIC0 in the wire names and
+            // ILOGIC_Y1 in the database if the tile is the top one of its bank.
+            const bool is_top_sing = boost::contains(tile_name, "_SING_") && tile < uarch->hclk_for_ioi(tile);
             push(tile_name);
             for (int index : ilogics) {
-                const std::string site = stringf("ILOGIC_Y%d", index);
+                const std::string site = stringf("ILOGIC_Y%d", is_top_sing ? 1 : index);
                 const bool site_inverts_d = ilogic_d_inverted.count(tile_name + "/" + site) != 0;
                 if (site_inverts_d)
                     continue;

@@ -364,6 +364,20 @@ class XilinxFasmVirtex7InputTest : public XilinxFasmVirtex7Test
     }
 };
 
+// An input with no register got ZINV_D in the LIOI tiles only, so the fabric read the ones of the right-hand banks
+// inverted. F30 and F31 are the two halves of a right-hand tile, F21 and F24 the IO_0 and IO_25 of its bank; AH35 and
+// AG32 the IO_0 and IO_25 of a left-hand one.
+TEST_F(XilinxFasmVirtex7InputTest, an_input_anywhere_is_not_inverted)
+{
+    for (const char *pin : {"F30", "F31", "F21", "F24", "AH35", "AG32"})
+        add_input(pin);
+    const std::string fasm = write_fasm();
+    for (const char *line : {"RIOI_X311Y210.ILOGIC_Y0.ZINV_D", "RIOI_X311Y210.ILOGIC_Y1.ZINV_D",
+                             "RIOI_SING_X311Y259.ILOGIC_Y1.ZINV_D", "RIOI_SING_X311Y209.ILOGIC_Y0.ZINV_D",
+                             "LIOI_SING_X82Y103.ILOGIC_Y1.ZINV_D", "LIOI_SING_X82Y53.ILOGIC_Y0.ZINV_D"})
+        EXPECT_TRUE(has_line(fasm, line)) << line << "\n" << fasm;
+}
+
 // ZINV_D turns the D inverter of an ILOGIC off. A left-hand IDDR got it whatever its IS_D_INVERTED said, and on IOB_Y0
 // twice: IBUF_HP_BANK_GLUE is the same bit. AH28 and AF29 are the P pins of two LIOB18 tiles, AL30 the N pin of
 // a third.
