@@ -854,6 +854,19 @@ class XilinxFasmDciTest : public ::testing::Test
     XilinxImpl *xil;
 };
 
+// The fast slew of an LVCMOS output depends on its drive strength. One row per standard was written, with the bits that
+// all its strengths have.
+using XilinxFasmHpTest = XilinxFasmDciTest;
+TEST_F(XilinxFasmHpTest, an_lvcmos_output_has_the_fast_slew_of_its_strength)
+{
+    CellInfo *pad = add_pad("Y13", "LVCMOS18", true, false);
+    pad->attrs[id_SLEW] = std::string("FAST");
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y63.IOB_Y0.LVCMOS18_I12.SLEW.FAST\n"), std::string::npos) << write_fasm();
+    pad->attrs[id_DRIVE] = std::string("8");
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y63.IOB_Y0.LVCMOS15_I16_LVCMOS18_I8_I16.SLEW.FAST\n"), std::string::npos)
+            << write_fasm();
+}
+
 // SSTL15_T_DCI on a bidirectional pad was written as SSTL15, with a warning: the termination of a DDR3 DQ was
 // missing and the bitstream built. Vivado sets three bits on the pad, two on the bank's HCLK_IOI, the bank's VRN
 // and VRP pads and six bits of CFG_CENTER_MID.

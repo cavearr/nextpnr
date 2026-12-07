@@ -1130,6 +1130,18 @@ struct FasmBackend
         }
     }
 
+    // The fast slew of an LVCMOS output of a right-hand HP bank, which depends on its drive strength.
+    static std::string hp_lvcmos_fast_slew_row(const std::string &iostandard, int drive)
+    {
+        const std::string name = iostandard + "_I" + std::to_string(drive);
+        const bool is_4_or_6_ma = drive == 4 || (drive == 6 && iostandard != "LVCMOS18");
+        const bool is_strong = name == "LVCMOS15_I16" || name == "LVCMOS18_I8" || name == "LVCMOS18_I16";
+        const std::string row = is_4_or_6_ma ? "LVCMOS12_I4_I6_LVCMOS15_I4_I6_LVCMOS18_I4"
+                                : is_strong  ? "LVCMOS15_I16_LVCMOS18_I8_I16"
+                                             : name;
+        return row + ".SLEW.FAST";
+    }
+
     struct BankIoConfig
     {
         bool stepdown = false;
@@ -1583,7 +1595,9 @@ struct FasmBackend
                 const bool has_slew = iostandard != "LVDS_25" && iostandard != "TMDS_33" && iostandard != "BLVDS_25";
                 if (has_slew)
                     write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW.SLOW");
-            } else if (is_hp_bank)
+            } else if (drive_has_own_row)
+                write_bit(hp_lvcmos_fast_slew_row(iostandard, drive));
+            else if (is_hp_bank)
                 write_bit(iostandard + ".SLEW.FAST");
             else if (has_hr_rows)
                 write_bit(hr_rows->fast_slew);
