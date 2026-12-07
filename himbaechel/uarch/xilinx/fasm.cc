@@ -1360,11 +1360,16 @@ struct FasmBackend
             }
         }
 
-        if (only_diff)
+        // The bank bits of LVDS_25 and TMDS_33 belong to their outputs: Vivado sets none for an input, not even for one
+        // with DIFF_TERM.
+        const bool drives_only_diff = is_output && only_diff;
+        if (drives_only_diff)
             ioconfig_by_hclk[hclk].only_diff = true;
-        if (is_tmds33)
+        const bool drives_tmds33 = is_output && is_tmds33;
+        if (drives_tmds33)
             ioconfig_by_hclk[hclk].tmds_33 = true;
-        if (is_lvds25)
+        const bool drives_lvds25 = is_output && is_lvds25;
+        if (drives_lvds25)
             ioconfig_by_hclk[hclk].lvds_25 = true;
 
         if (is_output) {
