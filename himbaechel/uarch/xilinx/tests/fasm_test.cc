@@ -563,6 +563,22 @@ TEST_F(XilinxFasmDciTest, t_dci_on_a_bidirectional_pad_writes_its_termination_it
     EXPECT_EQ(fasm.find(".DCI.SPLIT_TERM"), std::string::npos) << fasm;
 }
 
+// A bank that drives an LVDS pair has bits of its own, which were written for LVDS_25 and TMDS_33 only. AA8 and AA7 are
+// a pair of bank 33.
+TEST_F(XilinxFasmDciTest, an_lvds_output_sets_the_bits_of_its_bank)
+{
+    for (const char *pin : {"AA8", "AA7"})
+        add_pad(pin, "LVDS", true, false);
+    EXPECT_NE(write_fasm().find("HCLK_IOI_X188Y78.ONLY_DIFF_IN_USE\n"), std::string::npos) << write_fasm();
+}
+
+TEST_F(XilinxFasmDciTest, an_lvds_input_sets_no_bits_of_its_bank)
+{
+    for (const char *pin : {"AA8", "AA7"})
+        add_pad(pin, "LVDS", false, true);
+    EXPECT_EQ(write_fasm().find("ONLY_DIFF_IN_USE"), std::string::npos) << write_fasm();
+}
+
 // Vivado stops on a T_DCI standard on an input or an output ([Place 30-49]): it only exists for a bidirectional port.
 TEST_F(XilinxFasmDciTest, t_dci_on_an_input_is_an_error)
 {

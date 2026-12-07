@@ -1425,6 +1425,12 @@ struct FasmBackend
                         write_bit("LVDS.DRIVE.I_FIXED");
                         write_bit("LVDS.OUT");
                     }
+                    // A bank that drives an LVDS pair has bits of its own, as
+                    // one that drives LVDS_25 or TMDS_33 has (Vivado on
+                    // xc7k160t, xc7z030 and xc7z035).
+                    const bool bank_is_measured = is_riob18 && !device_is_virtex7();
+                    if (bank_is_measured)
+                        ioconfig_by_hclk[hclk].only_diff = true;
                 }
                 else if (is_sstl) {
                     write_bit(iostandard + ".DRIVE.I_FIXED");
