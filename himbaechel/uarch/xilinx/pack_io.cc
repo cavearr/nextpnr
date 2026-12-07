@@ -713,6 +713,23 @@ void XC7Packer::pack_io()
                       partner->attrs.at(id_IOSTANDARD).as_string().c_str(), ctx->nameOf(pad),
                       pad->attrs.at(id_IOSTANDARD).as_string().c_str());
     }
+    // A buffer may give the standard, the drive strength and the slew rate of its port as parameters. The XDC wins
+    // over them, as in Vivado, and "DEFAULT" is the same as no parameter. An LVDS or TMDS output has no slew rate.
+    for (auto &iob : pad_and_buf) {
+        CellInfo *pad = iob.first;
+        const CellInfo *buf = iob.second.cell;
+        for (IdString property : {id_IOSTANDARD, id_DRIVE, id_SLEW}) {
+            auto param = buf->params.find(property);
+            const bool buffer_sets_it = param != buf->params.end() && param->second != Property("DEFAULT");
+            const std::string iostandard = str_or_default(pad->attrs, id_IOSTANDARD);
+            const bool is_lvds_or_tmds = boost::contains(iostandard, "LVDS") || boost::starts_with(iostandard, "TMDS");
+            const bool means_nothing = property == id_SLEW && is_lvds_or_tmds;
+            const bool port_takes_it = buffer_sets_it && !means_nothing && !pad->attrs.count(property);
+            if (port_takes_it)
+                pad->attrs[property] =
+                        param->second.is_string ? Property(boost::to_upper_copy(param->second.str)) : param->second;
+        }
+    }
     // Constrain unconstrained IO
     for (auto &iob : pad_and_buf) {
         CellInfo *pad = iob.first;
