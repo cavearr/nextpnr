@@ -408,6 +408,60 @@ class XilinxPackTestK325t : public ::testing::Test
     XilinxImpl *xil;
 };
 
+// The IOB features of an IBUFGDS on the pair Y13/Y12 of an HP bank, packed and written
+static std::string hp_diff_input_fasm(Context *ctx, XilinxImpl *xil, const std::string &iostandard,
+                                      const dict<IdString, Property> &params = {})
+{
+    auto ports = create_diff_input(ctx);
+    ctx->cells.at(ctx->id("ib"))->params = params;
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("Y13");
+    ports.second->attrs[id_PACKAGE_PIN] = std::string("Y12");
+    for (CellInfo *port : {ports.first, ports.second})
+        port->attrs[id_IOSTANDARD] = iostandard;
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_pad = ci->type == id_PAD;
+        if (is_pad)
+            ctx->bindBel(ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string()), ci, STRENGTH_LOCKED);
+    }
+    for (BelId bel : ctx->getBels()) {
+        for (const char *name : {"$PACKER_GND_DRV", "$PACKER_VCC_DRV"}) {
+            CellInfo *drv = ctx->cells.at(ctx->id(name)).get();
+            const bool bel_takes_driver = drv->bel == BelId() && ctx->getBelType(bel) == drv->type;
+            if (bel_takes_driver)
+                ctx->bindBel(bel, drv, STRENGTH_LOCKED);
+        }
+    }
+    std::stringstream out;
+    xil->write_fasm(out);
+    return out.str();
+}
+
+// A differential input on an HP bank always got the 100 ohm termination (IBUFDS_BANK_GLUE) and the high-performance
+// receiver. Vivado sets them with DIFF_TERM TRUE and IBUF_LOW_PWR FALSE. The names the Zynq-7 database does not have
+// are the same bits as names it has.
+TEST_F(XilinxPackTestK325t, hp_diff_input_with_the_defaults)
+{
+    const std::string fasm = hp_diff_input_fasm(ctx, xil, "DIFF_SSTL15");
+    EXPECT_NE(fasm.find(".IOB_Y0.LVDS_SSTL12_SSTL135_SSTL15.IN_DIFF\n"), std::string::npos) << fasm;
+    for (const char *feature : {"IBUFDS_BANK_GLUE", "ZIBUF_LOW_PWR", ".IOB_Y0.SSTL12_SSTL135_SSTL15.IN_DIFF",
+                                ".IOB_Y0.LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY"})
+        EXPECT_EQ(fasm.find(feature), std::string::npos) << feature << "\n" << fasm;
+}
+
+TEST_F(XilinxPackTestK325t, hp_diff_input_with_diff_term_and_high_performance)
+{
+    dict<IdString, Property> params;
+    params[id_DIFF_TERM] = std::string("TRUE");
+    params[ctx->id("IBUF_LOW_PWR")] = std::string("FALSE");
+    const std::string fasm = hp_diff_input_fasm(ctx, xil, "LVDS", params);
+    EXPECT_NE(fasm.find(".IOB_Y0.IBUFDS_BANK_GLUE\n"), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find(".DIFF.ZIBUF_LOW_PWR\n"), std::string::npos) << fasm;
+}
+
 TEST_F(XilinxPackTestK325t, pack_io_pcie_retype_preplace)
 {
     // PCIE_2_1 must retype to PCIE_2_1_PCIE_2_1 in pack_io and then bind to
