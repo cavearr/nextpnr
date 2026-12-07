@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <map>
 #include <queue>
 #include <unordered_set>
 #include "design_utils.h"
@@ -99,6 +100,13 @@ std::pair<CellInfo *, PortRef> XilinxPacker::insert_pad_and_buf(CellInfo *npnr_i
     // Copy IO attributes to pad
     for (auto &attr : npnr_io->attrs)
         pad_cell->attrs[attr.first] = attr.second;
+    // Vivado takes these in any case
+    for (IdString property : {id_IOSTANDARD, id_SLEW}) {
+        auto attr = pad_cell->attrs.find(property);
+        const bool has_text = attr != pad_cell->attrs.end() && attr->second.is_string;
+        if (has_text)
+            attr->second = boost::to_upper_copy(attr->second.as_string());
+    }
     NetInfo *ionet = nullptr;
     PortRef iobuf;
     iobuf.cell = nullptr;
@@ -959,6 +967,55 @@ void XC7Packer::pack_io()
     }
 }
 
+// The directions (I input, O output, B bidirectional) in which write_io_config() gives a pad of each standard the bits
+// Vivado gives it, on a high-range and on a high-performance bank. It writes only what it has a row for, so a pad of
+// any other standard would come out without its input buffer, its drive or its reference, and nothing would say so.
+struct IoStandardDirections
+{
+    const char *high_range;
+    const char *high_performance;
+};
+// clang-format off
+static const std::map<std::string, IoStandardDirections> io_standard_directions = {
+        {"LVCMOS12", {"IOB", "IOB"}},
+        {"LVCMOS15", {"IOB", "IOB"}},
+        {"LVCMOS18", {"IOB", "IOB"}},
+        {"LVCMOS25", {"IOB", ""}},
+        {"LVCMOS33", {"IOB", ""}},
+        {"LVTTL", {"IOB", ""}},
+        {"LVDS", {"", "IOB"}},
+        {"LVDS_25", {"IOB", ""}},
+        {"TMDS_33", {"IO", ""}},
+        {"BLVDS_25", {"IOB", ""}},
+        {"SSTL12", {"", "IOB"}},
+        {"SSTL135", {"IOB", "IOB"}},
+        {"SSTL135_R", {"IOB", ""}},
+        {"SSTL15", {"IOB", "IOB"}},
+        {"SSTL15_R", {"IOB", ""}},
+        {"SSTL18_I", {"IO", "I"}},
+        {"SSTL18_II", {"IOB", "I"}},
+        {"HSTL_I", {"IO", "I"}},
+        {"HSTL_I_18", {"IO", "I"}},
+        {"HSTL_II", {"IOB", "I"}},
+        {"HSTL_II_18", {"IOB", "I"}},
+        {"HSUL_12", {"IOB", "I"}},
+        {"MOBILE_DDR", {"IOB", ""}},
+        {"HSTL_I_12", {"", "I"}},
+        {"DIFF_SSTL12", {"", "IOB"}},
+        {"DIFF_SSTL135", {"IOB", "IOB"}},
+        {"DIFF_SSTL135_R", {"IOB", ""}},
+        {"DIFF_SSTL15", {"IOB", "IOB"}},
+        {"DIFF_SSTL15_R", {"IOB", ""}},
+        {"DIFF_SSTL18_I", {"IO", "I"}},
+        {"DIFF_SSTL18_II", {"IOB", "I"}},
+        {"DIFF_HSTL_I", {"IO", "I"}},
+        {"DIFF_HSTL_I_18", {"IO", "I"}},
+        {"DIFF_HSTL_II", {"IOB", "I"}},
+        {"DIFF_HSTL_II_18", {"IOB", "I"}},
+        {"DIFF_HSUL_12", {"IOB", "I"}},
+        {"DIFF_MOBILE_DDR", {"IOB", ""}}};
+// clang-format on
+
 void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
 {
     // GT pads (OPAD/IPAD sites) don't need IOSTANDARD constraints
@@ -974,6 +1031,37 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
         log_error("port %s has no IOSTANDARD property\n", ci->name.c_str(ctx));
 
     auto iostandard = iostandard_attr->second.as_string();
+
+    const bool is_hp_bank = boost::contains(belname, "IOB18");
+    const NetInfo *net = ci->getPort(id_PAD);
+    bool is_input = false;
+    for (auto &user : net->users)
+        is_input |= boost::contains(user.cell->type.str(ctx), "INBUF");
+    const bool is_driven = net->driver.cell != nullptr;
+    const char direction = !is_driven ? 'I' : is_input ? 'B' : 'O';
+    // DCI is written, or dropped with a warning, on top of the standard without its suffix
+    std::string standard = iostandard;
+    for (const std::string suffix : {"_T_DCI", "_DCI"}) {
+        const bool has_suffix = boost::ends_with(standard, suffix);
+        if (has_suffix)
+            standard.erase(standard.size() - suffix.size());
+    }
+    auto directions = io_standard_directions.find(standard);
+    const bool known_standard = directions != io_standard_directions.end();
+    const std::string supported = !known_standard ? ""
+                                  : is_hp_bank    ? directions->second.high_performance
+                                                  : directions->second.high_range;
+    // The input-only standards of a high-performance bank have not been measured on Virtex-7
+    const bool not_measured = supported == "I" && is_hp_bank && boost::starts_with(ctx->args.device, "xc7v");
+    const bool unsupported_standard = not_measured || supported.find(direction) == std::string::npos;
+    if (unsupported_standard)
+        log_error("unsupported IO standard %s for port %s, %s on a high %s bank\n", iostandard.c_str(),
+                  ci->name.c_str(ctx),
+                  direction == 'I'   ? "an input"
+                  : direction == 'O' ? "an output"
+                                     : "bidirectional",
+                  is_hp_bank ? "performance" : "range");
+
     if (!boost::starts_with(iostandard, "LVTTL") && !boost::starts_with(iostandard, "LVCMOS"))
         return;
 

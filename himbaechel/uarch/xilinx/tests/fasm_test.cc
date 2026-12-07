@@ -442,6 +442,35 @@ TEST_F(XilinxFasmVrefTest, outputs_and_differential_inputs_need_no_vref)
     EXPECT_EQ(written_vrefs(), std::vector<std::string>{});
 }
 
+// A DDR2 data pin: the drive, slew, receiver and reference of SSTL18_II. B13 is IOB_Y0 of LIOB33_X0Y95.
+TEST_F(XilinxFasmVrefTest, an_sstl18_pad_is_configured)
+{
+    open_device("xc7a50tcsg324-1");
+    add_pad("B13", "SSTL18_II", true, true);
+    ctx->cells.at(ctx->id("B13"))->attrs[id_SLEW] = std::string("FAST");
+    std::stringstream out;
+    xil->write_fasm(out);
+    for (const char *line :
+         {"LIOB33_X0Y95.IOB_Y0.LVCMOS25.DRIVE.I16\n", "LIOB33_X0Y95.IOB_Y0.HSTL_II_18_SSTL18_I_SSTL18_II.SLEW.FAST\n",
+          "LIOB33_X0Y95.IOB_Y0.SSTL135_SSTL15.IN\n", "HCLK_IOI3_X1Y78.VREF.V_900_MV\n", "HCLK_IOI3_X1Y78.STEPDOWN\n"})
+        EXPECT_NE(out.str().find(line), std::string::npos) << line << out.str();
+}
+
+// The inputs of the other memory standards, on an HR bank and on an HP bank.
+TEST_F(XilinxFasmVrefTest, hstl_and_hsul_inputs_get_their_vref)
+{
+    open_device("xc7a50tcsg324-1");
+    add_pad("B13", "HSTL_II", false, true);
+    add_pad("C7", "HSUL_12", false, true);
+    EXPECT_EQ(written_vrefs(),
+              (std::vector<std::string>{"HCLK_IOI3_X113Y78.VREF.V_600_MV", "HCLK_IOI3_X1Y78.VREF.V_750_MV"}));
+    open_device("xc7k160tffg676-2");
+    add_pad("AF14", "SSTL18_I", false, true);
+    add_pad("V8", "HSTL_I_12", false, true);
+    EXPECT_EQ(written_vrefs(),
+              (std::vector<std::string>{"HCLK_IOI_X188Y26.VREF.V_900_MV", "HCLK_IOI_X188Y78.VREF.V_600_MV"}));
+}
+
 // A bank has one VREF: Vivado stops on two inputs that need different ones.
 TEST_F(XilinxFasmVrefTest, two_vrefs_in_one_bank_are_an_error)
 {
