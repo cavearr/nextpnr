@@ -615,6 +615,51 @@ TEST_F(XilinxPackTest, lut6_2_with_a_bel_and_no_output_is_an_error)
     XC7Packer p(ctx, xil);
     EXPECT_THROW(p.split_lut6_2(), log_execution_error_exception);
 }
+
+// An open DI or S of a carry is tied low: each gets a LUT of its own that reads ground, instead of reading the X input
+// or the LUT of its position, which another cell may use.
+TEST_F(XilinxPackTest, open_carry_inputs_are_tied_low)
+{
+    XC7Packer p(ctx, xil);
+    auto connect = [&](CellInfo *ci, const std::string &port, const std::string &net) {
+        IdString name = ctx->id(net);
+        ci->connectPort(ctx->id(port), ctx->nets.count(name) ? ctx->nets.at(name).get() : ctx->createNet(name));
+    };
+    // a CARRY4 with DI and S[0] open
+    CellInfo *c4 = p.create_cell(id_CARRY4, ctx->id("c4"));
+    connect(c4, "CYINIT", "ci");
+    for (int i = 0; i < 4; i++) {
+        connect(c4, stringf("O[%d]", i), stringf("o%d", i));
+        if (i > 0)
+            connect(c4, stringf("S[%d]", i), stringf("s%d", i));
+    }
+    // a MUXCY without a DI port, as yosys writes an instance that leaves DI out
+    CellInfo *muxcy = ctx->createCell(ctx->id("m"), id_MUXCY);
+    muxcy->addInput(id_CI);
+    muxcy->addInput(id_S);
+    muxcy->addOutput(id_O);
+    connect(muxcy, "CI", "mci");
+    connect(muxcy, "S", "ms");
+    connect(muxcy, "O", "mo");
+
+    p.pack_constants();
+    p.pack_carries();
+
+    auto reads_ground = [&](const std::string &cell, const std::string &port) {
+        NetInfo *net = ctx->cells.at(ctx->id(cell))->getPort(ctx->id(port));
+        if (net == nullptr || net->driver.cell == nullptr)
+            return false;
+        NetInfo *lut_in = net->driver.cell->getPort(id_I0);
+        return lut_in != nullptr && lut_in->name == ctx->id("$PACKER_GND_NET");
+    };
+    const std::string packed = "c4$split$muxcy0$PACKED_CARRY4$";
+    for (int i = 0; i < 4; i++)
+        EXPECT_TRUE(reads_ground(packed, stringf("DI%d", i))) << "DI" << i;
+    EXPECT_TRUE(reads_ground(packed, "S0"));
+    EXPECT_FALSE(reads_ground(packed, "S1"));
+    EXPECT_TRUE(reads_ground("m$PACKED_CARRY4$", "DI0"));
+}
+
 // ---------------------------------------------------------------------------
 // Replication of a flip-flop whose sinks the placement spread apart (replicate.cc)
 

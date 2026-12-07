@@ -107,10 +107,44 @@ void XilinxPacker::split_carry4s()
     flush_cells();
 }
 
+// An open carry input does not read a constant: DI reads the slice's X input and S the LUT of its position, whichever
+// cell uses them. yosys ties the open inputs of a CARRY4 low but leaves those of a MUXCY open, so tie them low here,
+// before pack_carries() adds MUXCYs of its own, which have no DI.
+void XC7Packer::tie_open_carry_inputs()
+{
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    int tied = 0;
+    auto tie_if_open = [&](CellInfo *ci, IdString port) {
+        const bool port_has_a_net = ci->getPort(port) != nullptr;
+        if (port_has_a_net)
+            return;
+        const bool port_is_missing = !ci->ports.count(port);
+        if (port_is_missing)
+            ci->addInput(port);
+        ci->connectPort(port, gnd);
+        ++tied;
+    };
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_muxcy = ci->type == id_MUXCY;
+        const bool is_xorcy = ci->type == id_XORCY;
+        if (is_muxcy) {
+            tie_if_open(ci, id_DI);
+            tie_if_open(ci, id_S);
+        } else if (is_xorcy) {
+            tie_if_open(ci, id_LI);
+        }
+    }
+    const bool any_tied = tied > 0;
+    if (any_tied)
+        log_info("   Tied %d open MUXCY and XORCY inputs to ground.\n", tied);
+}
+
 void XC7Packer::pack_carries()
 {
     log_info("Packing carries..\n");
     split_carry4s();
+    tie_open_carry_inputs();
     std::vector<CellInfo *> root_muxcys;
     // Find MUXCYs
     for (auto &cell : ctx->cells) {
