@@ -569,6 +569,19 @@ TEST_F(XilinxFasmVrefTest, an_hp_bank_gets_the_vref_of_its_standard)
                                         "HCLK_IOI_X188Y78.VREF.V_675_MV"}));
 }
 
+// The receiver of a TMDS_33 pair was configured on its P half alone. A15 and A16 are a pair of bank 15.
+TEST_F(XilinxFasmVrefTest, a_tmds33_input_is_configured_on_both_halves)
+{
+    open_device("xc7a50tcsg324-1");
+    for (const char *pin : {"A15", "A16"})
+        add_pad(pin, "TMDS_33", false, true);
+    std::stringstream fasm;
+    xil->write_fasm(fasm);
+    for (const char *half : {"IOB_Y0", "IOB_Y1"})
+        EXPECT_NE(fasm.str().find(std::string("LIOB33_X0Y83.") + half + ".TMDS_33.IN_DIFF\n"), std::string::npos)
+                << fasm.str();
+}
+
 // An output drives its pad and a differential input compares it with the other half: neither reads VREF.
 TEST_F(XilinxFasmVrefTest, outputs_and_differential_inputs_need_no_vref)
 {
