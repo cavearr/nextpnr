@@ -309,6 +309,7 @@ struct XilinxImpl : HimbaechelAPI
     void init_part_resources();
     bool getBelHidden(BelId bel) const override;
     void check_part_limits() const;
+    int luts_needed() const;
 
     std::vector<XilinxCellTags> cell_tags;
     const XilinxCellTags *get_tags(const CellInfo *cell) const

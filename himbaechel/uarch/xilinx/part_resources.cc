@@ -143,7 +143,9 @@ bool XilinxImpl::getBelHidden(BelId bel) const
 // After packing: the LUTs, flip-flops, DSPs and block RAMs a design needs are
 // its cells, as Vivado counts them (its DRC UTLZ-1 refuses 20801 LUT cells on
 // an xc7a35t even when two of them could share a LUT; a RAMB18E1 is half a
-// block RAM).
+// block RAM). The LUT cells that packing puts in one LUT count as one LUT.
+// Vivado leaves the LUTs of a LUT-RAM, and those that only pass a net on to the
+// S of a carry, out of the 20800; they are LUTs in use, and they count here.
 void XilinxImpl::check_part_limits() const
 {
     const bool device_has_limits = part_limits.luts != 0;
@@ -156,7 +158,7 @@ void XilinxImpl::check_part_limits() const
     const int dsps = get_or_default(cells_in_bucket, id_DSP48E1, 0);
     const int ramb36 = get_or_default(cells_in_bucket, id_RAMB36E1, 0);
     const int ramb18 = get_or_default(cells_in_bucket, id_RAMB18E1, 0);
-    const int luts = get_or_default(cells_in_bucket, id_SLICE_LUTX, 0);
+    const int luts = luts_needed();
     const char *device = ctx->args.device.c_str();
     const bool too_many_ffs = ffs > part_limits.ffs;
     if (too_many_ffs)
@@ -172,6 +174,38 @@ void XilinxImpl::check_part_limits() const
     const bool too_many_luts = luts > part_limits.luts;
     if (too_many_luts)
         log_error("The design needs %d LUTs; %s has %d.\n", luts, device, part_limits.luts);
+}
+
+// A LUT is a 6-input bel with a 5-input one in it, and two cells can be in it.
+// The packer puts two there for each LUT of a RAM32M, for the S and DI of a
+// carry bit and for a LUT6_2: their cluster gives both the same place but for
+// the half of the LUT (the low four bits of z). A placed cell is in the LUT of
+// its bel. Any other cell may need a LUT of its own.
+int XilinxImpl::luts_needed() const
+{
+    pool<std::pair<IdString, Loc>> luts;
+    for (auto &cell : ctx->cells) {
+        const CellInfo *ci = cell.second.get();
+        const bool is_lut = getBelBucketForCellType(ci->type) == id_SLICE_LUTX;
+        if (!is_lut)
+            continue;
+        IdString group = ci->name;
+        Loc loc(0, 0, 0);
+        const bool is_placed = ci->bel != BelId();
+        const bool is_in_a_cluster = ci->cluster != ClusterId();
+        if (is_placed) {
+            group = IdString();
+            loc = ctx->getBelLocation(ci->bel);
+        } else if (is_in_a_cluster) {
+            const CellInfo *root = getClusterRootCell(ci->cluster);
+            const int root_z = root->constr_abs_z ? root->constr_z : 0;
+            group = ci->cluster;
+            loc = Loc(ci->constr_x, ci->constr_y, ci->constr_abs_z ? ci->constr_z : root_z + ci->constr_z);
+        }
+        loc.z >>= 4;
+        luts.insert({group, loc});
+    }
+    return int(luts.size());
 }
 
 NEXTPNR_NAMESPACE_END
