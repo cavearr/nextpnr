@@ -1644,6 +1644,12 @@ struct FasmBackend
 
                     if (!is_riob18 && pad->attrs.count(id_IN_TERM))
                         write_bit("IN_TERM." + pad->attrs.at(id_IN_TERM).as_string());
+
+                    // IBUF_LOW_PWR, which pack_io() leaves on the pad
+                    const bool is_low_power = boolstr_or_default(pad->attrs, ctx->id("IBUF_LOW_PWR"), true);
+                    const bool high_performance_receiver = !is_low_power && !device_is_virtex7();
+                    if (high_performance_receiver)
+                        write_bit("ZIBUF_LOW_PWR");
                 }
 
                 // The two halves share this bit, with opposite polarity, so

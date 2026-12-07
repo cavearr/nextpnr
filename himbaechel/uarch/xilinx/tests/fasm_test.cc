@@ -558,6 +558,22 @@ TEST_F(XilinxFasmDciTest, t_dci_on_an_input_is_an_error)
                             "bidirectional ports\n");
 }
 
+// IBUF_LOW_PWR FALSE was ignored on a single-ended input. Y13 is IOB_Y0 of its tile and AA7 the IOB_Y1 of another.
+TEST_F(XilinxFasmDciTest, a_single_ended_input_without_ibuf_low_pwr)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    CellInfo *input = add_pad("Y13", "SSTL15", false, true);
+    CellInfo *bidirectional = add_pad("AA7", "SSTL15", true, true);
+    EXPECT_EQ(write_fasm().find("ZIBUF_LOW_PWR"), std::string::npos) << write_fasm();
+    for (CellInfo *pad : {input, bidirectional})
+        pad->attrs[ibuf_low_pwr] = std::string("TRUE");
+    EXPECT_EQ(write_fasm().find("ZIBUF_LOW_PWR"), std::string::npos) << write_fasm();
+    for (CellInfo *pad : {input, bidirectional})
+        pad->attrs[ibuf_low_pwr] = std::string("FALSE");
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y63.IOB_Y0.ZIBUF_LOW_PWR\n"), std::string::npos) << write_fasm();
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y83.IOB_Y1.ZIBUF_LOW_PWR\n"), std::string::npos) << write_fasm();
+}
+
 // A class I _DCI standard terminates an input only. On an output Vivado writes it as the plain standard and sets
 // nothing of DCI, not even the bank's or the device's bits.
 TEST_F(XilinxFasmDciTest, dci_on_an_output_writes_no_dci)

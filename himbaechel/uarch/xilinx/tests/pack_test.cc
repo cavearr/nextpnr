@@ -239,6 +239,31 @@ TEST_F(XilinxPackTest, cells_ibufgds_alias)
     EXPECT_NE(ci->ports.count(id_O), size_t(0));
 }
 
+// The IBUF_LOW_PWR parameter of a buffer was ignored. The XDC wins over it, as in Vivado.
+TEST_F(XilinxPackTest, a_port_takes_the_ibuf_low_pwr_of_its_buffer)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    for (const char *name : {"E3", "D3"}) {
+        CellInfo *port = ctx->createCell(ctx->id(name), ctx->id("$nextpnr_ibuf"));
+        CellInfo *buf = ctx->createCell(ctx->idf("%s_ibuf", name), id_IBUF);
+        port->addOutput(id_O);
+        buf->addInput(id_I);
+        buf->addOutput(id_O);
+        NetInfo *net = ctx->createNet(ctx->id(name));
+        port->connectPort(id_O, net);
+        buf->connectPort(id_I, net);
+        port->attrs[id_PACKAGE_PIN] = std::string(name);
+        port->attrs[id_IOSTANDARD] = std::string("SSTL15");
+        buf->params[ibuf_low_pwr] = std::string("FALSE");
+    }
+    ctx->cells.at(ctx->id("D3"))->attrs[ibuf_low_pwr] = std::string("TRUE");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("E3"))->attrs, ibuf_low_pwr, ""), "FALSE");
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("D3"))->attrs, ibuf_low_pwr, ""), "TRUE");
+}
+
 // An IBUFGDS on two top-level ports, clk_p and clk_n, as yosys leaves them.
 static std::pair<CellInfo *, CellInfo *> create_diff_input(Context *ctx)
 {

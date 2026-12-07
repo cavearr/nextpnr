@@ -539,6 +539,14 @@ void XC7Packer::pack_io()
     dict<std::string, std::string> io_bel_owner; // bel name -> IO cell name
     for (auto &iob : pad_and_buf) {
         CellInfo *pad = iob.first;
+        // The port takes the IBUF_LOW_PWR parameter of its buffer, unless the XDC sets it on the port, which wins in
+        // Vivado too. Compared as text: a new id here would shift every later one.
+        for (auto &param : iob.second.cell->params) {
+            const bool is_ibuf_low_pwr = param.first.str(ctx) == "IBUF_LOW_PWR";
+            const bool port_takes_it = is_ibuf_low_pwr && !pad->attrs.count(param.first);
+            if (port_takes_it)
+                pad->attrs[param.first] = param.second;
+        }
         // Process location constraints
         if (pad->attrs.count(id_PACKAGE_PIN)) {
             // Copy first: inserting LOC can reallocate the dict that the reference points into.
