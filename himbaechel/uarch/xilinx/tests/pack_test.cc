@@ -305,6 +305,54 @@ TEST_F(XilinxPackTest, diff_pair_with_two_standards_is_an_error)
 }
 
 // Helper: create an SRLC32E with the ports a real (yosys) design carries.
+// An IDDR with IS_D_INVERTED behind an input buffer, whose input may also go to a LUT.
+static void create_inverted_iddr(Context *ctx, bool also_to_fabric)
+{
+    CellInfo *io = ctx->createCell(ctx->id("pad"), ctx->id("$nextpnr_ibuf"));
+    io->addOutput(id_O);
+    io->connectPort(id_O, ctx->createNet(ctx->id("pad")));
+    io->attrs[id_PACKAGE_PIN] = std::string("C17");
+    io->attrs[id_IOSTANDARD] = std::string("LVCMOS33");
+    CellInfo *buf = ctx->createCell(ctx->id("buf"), id_IBUF);
+    buf->addInput(id_I);
+    buf->addOutput(id_O);
+    buf->connectPort(id_I, ctx->nets.at(ctx->id("pad")).get());
+    NetInfo *d = ctx->createNet(ctx->id("d"));
+    buf->connectPort(id_O, d);
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    iddr->addInput(id_D);
+    iddr->connectPort(id_D, d);
+    iddr->params[id_IS_D_INVERTED] = Property(1, 1);
+    if (also_to_fabric) {
+        CellInfo *lut = ctx->createCell(ctx->id("lut"), id_LUT1);
+        lut->addInput(id_I0);
+        lut->connectPort(id_I0, d);
+    }
+}
+
+TEST_F(XilinxPackTest, iddr_with_d_inverted_whose_input_goes_to_the_fabric_is_an_error)
+{
+    create_inverted_iddr(ctx, true);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_THROW(p.pack_iologic(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: IDDR 'iddr' has IS_D_INVERTED, but its input also goes to 'lut': the ILOGIC cannot "
+                            "invert it for one only\n");
+}
+
+TEST_F(XilinxPackTest, iddr_with_d_inverted_alone_is_accepted)
+{
+    create_inverted_iddr(ctx, false);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_NO_THROW(p.pack_iologic());
+}
+
 static CellInfo *create_srlc32e(Context *ctx, const char *name)
 {
     CellInfo *ci = ctx->createCell(ctx->id(name), id_SRLC32E);

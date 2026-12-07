@@ -88,13 +88,14 @@ void xlnx_build_pseudo_pip_config(Context *ctx, dict<PseudoPipKey, std::vector<s
                                                 ctx->id(s + "IOI_ILOGIC" + i + "_DDLY")};
                 if (is_virtex7) {
                     pp_config[ioi_direct]  = {};
-                    pp_config[ioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
                 } else {
                     pp_config[ioi_direct]  = {"IDELAY_Y" + i + ".IDELAY_TYPE_FIXED",
                                               "ILOGIC_Y" + i + ".ZINV_D"};
-                    pp_config[ioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0",
-                                              "ILOGIC_Y" + i + ".ZINV_D"};
                 }
+                // No ZINV_D: the D inverter is not on the delayed route (Vivado
+                // leaves the bit clear), but it may be the one an IDDR with
+                // IS_D_INVERTED in the same site uses.
+                pp_config[ioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
                 pp_config[{ctx->id(s + ioi + s2), ctx->id(s + "IOI_OLOGIC" + i + "_TQ"),
                            ctx->id("IOI_OLOGIC" + i + "_T1")}] = {"OLOGIC_Y" + i + ".ZINV_T1"};
                 // The entry above only fires when the route crosses OLOGIC's
@@ -146,11 +147,10 @@ void xlnx_build_pseudo_pip_config(Context *ctx, dict<PseudoPipKey, std::vector<s
                                               ctx->id("RIOI_ILOGIC" + i + "_DDLY")};
             if (is_virtex7) {
                 pp_config[rioi_direct] = {};
-                pp_config[rioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
             } else {
                 pp_config[rioi_direct] = {"ILOGIC_Y" + i + ".ZINV_D"};
-                pp_config[rioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0", "ILOGIC_Y" + i + ".ZINV_D"};
             }
+            pp_config[rioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
             pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_OLOGIC" + i + "_TQ"),
                        ctx->id("IOI_OLOGIC" + i + "_T1")}] = {"OLOGIC_Y" + i + ".ZINV_T1"};
             pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_OLOGIC" + i + "_OFB"),
@@ -1570,7 +1570,10 @@ struct FasmBackend
                     // the IN_ONLY keys.  Taken from bit2fasm of the same SoC
                     // (LIOB18_X81Y6), not inferred.
                     if (!partner_pad_is_input()) {
-                        write_bit("IBUF_HP_BANK_GLUE");
+                        // The bit of ILOGIC_Y0.ZINV_D under another name.
+                        const bool ilogic_inverts_d = pad_nets_inverted.count(pad_net->name) != 0;
+                        if (!ilogic_inverts_d)
+                            write_bit("IBUF_HP_BANK_GLUE");
                         write_bit("LVCMOS12_LVCMOS15.IN");
                     }
                     write_bit("LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY");
@@ -1888,12 +1891,41 @@ struct FasmBackend
     // ZINV_T1 there (the GND arrives as VCC_WIRE and needs the site inverter active).
     std::set<std::string> ologic_t1_low;
 
+    // ILOGIC sites whose IDDR or ISERDESE2 inverts D, as "TILE/ILOGIC_Yn", and
+    // the nets of their pads.  The inverter is the one that ZINV_D turns off.
+    std::set<std::string> ilogic_d_inverted;
+    pool<IdString> pad_nets_inverted;
+
     // OLOGIC sites whose tristate flip-flop (TFF) holds an ODDR that drives the
     // pad's T input, as "TILE/OLOGIC_Yn".  The pseudo-pip that crosses the site
     // for the fabric data (D1 -> OQ) also sets DATA_RATE_TQ.BUF, the unregistered
     // tristate; Vivado sets DATA_RATE_TQ.DDR for such a site instead, and the two
     // are alternatives of one field.
     std::set<std::string> ologic_t_registered;
+
+    bool ilogic_cell_inverts_d(const CellInfo *ci) const
+    {
+        return ci->type.in(id_ILOGICE3_IFF, id_ISERDESE2_ISERDESE2) && ci->getPort(id_D) != nullptr &&
+               bool_or_default(ci->params, id_IS_D_INVERTED, false);
+    }
+
+    void find_inverted_pad_nets()
+    {
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            const bool inverts_d = ilogic_cell_inverts_d(ci);
+            if (!inverts_d)
+                continue;
+            const CellInfo *drv = ci->getPort(id_D)->driver.cell;
+            const bool comes_delayed = drv != nullptr && drv->type == id_IDELAYE2_IDELAYE2;
+            if (comes_delayed)
+                drv = drv->getPort(id_IDATAIN)->driver.cell;
+            const NetInfo *pad_net = drv != nullptr ? drv->getPort(id_PAD) : nullptr;
+            const bool comes_from_a_pad = pad_net != nullptr;
+            if (comes_from_a_pad)
+                pad_nets_inverted.insert(pad_net->name);
+        }
+    }
 
     void write_iol_config(CellInfo *ci)
     {
@@ -1913,6 +1945,9 @@ struct FasmBackend
             ologic_registered.insert(tile + "/" + site_y);
         if (ci->type.in(id_OLOGICE2_TFF, id_OLOGICE3_TFF))
             ologic_t_registered.insert(tile + "/" + site_y);
+        const bool inverts_d = ilogic_cell_inverts_d(ci);
+        if (inverts_d)
+            ilogic_d_inverted.insert(tile + "/" + site_y);
         const bool is_oserdese2 = ci->type == id_OSERDESE2_OSERDESE2;
         if (is_oserdese2) {
             // pack_constants turns a GND tie on an invertible pin into the VCC net plus
@@ -2218,6 +2253,7 @@ struct FasmBackend
 
     void write_io()
     {
+        find_inverted_pad_nets();
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             if (ci->type == id_PAD) {
@@ -2371,7 +2407,11 @@ struct FasmBackend
                 continue;
             push(tile_name);
             for (int index : ilogics) {
-                push(stringf("ILOGIC_Y%d", index));
+                const std::string site = stringf("ILOGIC_Y%d", index);
+                const bool site_inverts_d = ilogic_d_inverted.count(tile_name + "/" + site) != 0;
+                if (site_inverts_d)
+                    continue;
+                push(site);
                 write_bit("ZINV_D");
                 pop();
             }
