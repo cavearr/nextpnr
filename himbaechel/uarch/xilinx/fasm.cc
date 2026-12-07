@@ -1128,7 +1128,9 @@ struct FasmBackend
     struct BankIoConfig
     {
         bool stepdown = false;
-        bool vref = false;
+        // the reference voltage of the bank's single-ended SSTL inputs in mV (0: none), and a pad that needs it
+        int vref_mv = 0;
+        const CellInfo *vref_pad = nullptr;
         bool tmds_33 = false;
         bool lvds_25 = false;
         bool only_diff = false;
@@ -1172,6 +1174,22 @@ struct FasmBackend
                 return true;
         }
         return false;
+    }
+
+    // A single-ended SSTL input compares its pad with VREF, half the standard's VCCO (UG471, Table 1-55).  A bank has
+    // one VREF, and Vivado stops on a bank whose inputs need two ([DRC BIVR-1]).  As Vivado does, VREF is generated in
+    // the chip at the value of the standard, whatever INTERNAL_VREF the XDC gives the bank.
+    void set_bank_vref(const CellInfo *pad, int hclk, const std::string &iostandard)
+    {
+        const int vref_mv = iostandard == "SSTL12" ? 600 : iostandard == "SSTL135" ? 675 : 750;
+        BankIoConfig &bank = ioconfig_by_hclk[hclk];
+        const bool bank_has_another_vref = bank.vref_mv != 0 && bank.vref_mv != vref_mv;
+        if (bank_has_another_vref)
+            log_error("'%s' and '%s' are inputs of the same bank but need different reference voltages (%d mV and "
+                      "%d mV)\n",
+                      bank.vref_pad->name.c_str(ctx), pad->name.c_str(ctx), bank.vref_mv, vref_mv);
+        bank.vref_mv = vref_mv;
+        bank.vref_pad = pad;
     }
 
     void write_io_config(CellInfo *pad)
@@ -1614,7 +1632,7 @@ struct FasmBackend
                 }
 
                 if (is_sstl) {
-                    ioconfig_by_hclk[hclk].vref = true;
+                    set_bank_vref(pad, hclk, iostandard);
                     if (!is_riob18)
                         write_bit("SSTL135_SSTL15.IN");
 
@@ -2222,7 +2240,9 @@ struct FasmBackend
         for (auto &hclk : ioconfig_by_hclk) {
             push(uarch->tile_name(hclk.first));
             write_bit("STEPDOWN", hclk.second.stepdown);
-            write_bit("VREF.V_675_MV", hclk.second.vref);
+            const bool bank_needs_vref = hclk.second.vref_mv != 0;
+            if (bank_needs_vref)
+                write_bit("VREF.V_" + std::to_string(hclk.second.vref_mv) + "_MV");
             write_bit("ONLY_DIFF_IN_USE", hclk.second.only_diff);
             write_bit("TMDS_33_IN_USE", hclk.second.tmds_33);
             write_bit("LVDS_25_IN_USE", hclk.second.lvds_25);

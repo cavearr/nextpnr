@@ -17,8 +17,11 @@
  *
  */
 
+#include <algorithm>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
 #include "nextpnr.h"
@@ -165,6 +168,119 @@ TEST_F(XilinxFasmTest, a_tile_with_nothing_bound_writes_no_outmux)
     ASSERT_GE(tile, 0);
     const std::string fasm = write_fasm();
     EXPECT_EQ(fasm.find(xil->tile_name(tile) + ".SLICEL_X0."), std::string::npos) << fasm;
+}
+
+// The VREF a bank's single-ended SSTL inputs need, on the two kinds of bank: HR (xc7a50tcsg324, HCLK_IOI3 tiles) and HP
+// (xc7k160tffg676, HCLK_IOI tiles). The pads are bound to the bels pack_io gives them, and the expected values are
+// those of Vivado bitstreams of the same standards.
+class XilinxFasmVrefTest : public ::testing::Test
+{
+  protected:
+    void open_device(const std::string &device)
+    {
+        init_share_dirname();
+        chipArgs.device = device;
+        ctx.reset(new Context(chipArgs));
+        ctx->uarch->init(ctx.get());
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    // A pad on a package pin with the given standard, driven and/or read through the buffers of its site
+    void add_pad(const std::string &pin, const std::string &iostandard, bool drives, bool reads)
+    {
+        BelId pad_bel = ctx->get_package_pin_bel(ctx->id(pin));
+        ASSERT_NE(pad_bel, BelId()) << pin;
+        auto site = xil->get_bel_site(pad_bel);
+        BelId hp_inbuf = xil->get_site_bel(site, ctx->id("IOB18.INBUF_DCIEN"));
+        const bool is_hp = hp_inbuf != BelId();
+        NetInfo *net = ctx->createNet(ctx->id(pin + "_pad"));
+        if (drives) {
+            CellInfo *obuf = ctx->createCell(ctx->id(pin + "_obuf"), is_hp ? id_IOB18_OUTBUF_DCIEN : id_IOB33_OUTBUF);
+            obuf->addOutput(id_O);
+            obuf->connectPort(id_O, net);
+            ctx->bindBel(xil->get_site_bel(site, ctx->id(is_hp ? "IOB18.OUTBUF_DCIEN" : "IOB33.OUTBUF")), obuf,
+                         STRENGTH_LOCKED);
+        }
+        if (reads) {
+            CellInfo *ibuf = ctx->createCell(ctx->id(pin + "_ibuf"), is_hp ? id_IOB18_INBUF_DCIEN : id_IOB33_INBUF_EN);
+            ibuf->addInput(id_PAD);
+            ibuf->connectPort(id_PAD, net);
+            ctx->bindBel(is_hp ? hp_inbuf : xil->get_site_bel(site, ctx->id("IOB33.INBUF_EN")), ibuf, STRENGTH_LOCKED);
+        }
+        CellInfo *pad = ctx->createCell(ctx->id(pin), id_PAD);
+        pad->addInout(id_PAD);
+        pad->connectPort(id_PAD, net);
+        pad->attrs[id_IOSTANDARD] = Property(iostandard);
+        ctx->bindBel(pad_bel, pad, STRENGTH_LOCKED);
+    }
+
+    // The VREF lines of the FASM, in the order it has them
+    std::vector<std::string> written_vrefs() const
+    {
+        std::stringstream fasm;
+        xil->write_fasm(fasm);
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(fasm, line);) {
+            const bool is_vref = line.find(".VREF.") != std::string::npos;
+            if (is_vref)
+                lines.push_back(line);
+        }
+        std::sort(lines.begin(), lines.end());
+        return lines;
+    }
+
+    ArchArgs chipArgs;
+    std::unique_ptr<Context> ctx;
+    XilinxImpl *xil = nullptr;
+};
+
+// B13 and A11 are in bank 15, C7 in bank 35. Every bank got V_675_MV: 75 mV under the reference of a 1.5 V DDR3.
+TEST_F(XilinxFasmVrefTest, an_hr_bank_gets_the_vref_of_its_standard)
+{
+    open_device("xc7a50tcsg324-1");
+    add_pad("B13", "SSTL15", true, true);
+    add_pad("A11", "SSTL15", false, true);
+    add_pad("C7", "SSTL135", false, true);
+    EXPECT_EQ(written_vrefs(),
+              (std::vector<std::string>{"HCLK_IOI3_X113Y78.VREF.V_675_MV", "HCLK_IOI3_X1Y78.VREF.V_750_MV"}));
+}
+
+// AF14, V8 and U2 are in banks 32, 33 and 34.
+TEST_F(XilinxFasmVrefTest, an_hp_bank_gets_the_vref_of_its_standard)
+{
+    open_device("xc7k160tffg676-2");
+    add_pad("AF14", "SSTL15", false, true);
+    add_pad("V8", "SSTL135", false, true);
+    add_pad("U2", "SSTL12", true, true);
+    EXPECT_EQ(written_vrefs(),
+              (std::vector<std::string>{"HCLK_IOI_X188Y130.VREF.V_600_MV", "HCLK_IOI_X188Y26.VREF.V_750_MV",
+                                        "HCLK_IOI_X188Y78.VREF.V_675_MV"}));
+}
+
+// An output drives its pad and a differential input compares it with the other half: neither reads VREF.
+TEST_F(XilinxFasmVrefTest, outputs_and_differential_inputs_need_no_vref)
+{
+    open_device("xc7a50tcsg324-1");
+    add_pad("B13", "SSTL15", true, false);
+    // A15 is IO_L8P_T1_AD10P_15
+    add_pad("A15", "DIFF_SSTL15", false, true);
+    EXPECT_EQ(written_vrefs(), std::vector<std::string>{});
+}
+
+// A bank has one VREF: Vivado stops on two inputs that need different ones.
+TEST_F(XilinxFasmVrefTest, two_vrefs_in_one_bank_are_an_error)
+{
+    open_device("xc7a50tcsg324-1");
+    add_pad("B13", "SSTL15", false, true);
+    add_pad("A11", "SSTL135", false, true);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    EXPECT_THROW(written_vrefs(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_NE(errors.str().find("different reference voltages"), std::string::npos) << errors.str();
+    EXPECT_NE(errors.str().find("'B13'"), std::string::npos) << errors.str();
+    EXPECT_NE(errors.str().find("'A11'"), std::string::npos) << errors.str();
 }
 
 // The XADC's registers INIT_40..5F and its clock inversions, as the writer reads them from the parameters
