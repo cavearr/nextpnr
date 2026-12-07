@@ -1399,14 +1399,12 @@ struct FasmBackend
             else if (is_hp_bank) {
                 if (is_lvcmos15_or_18) {
                     write_bit("LVCMOS15_LVCMOS18.DRIVE.I12_I16_I2_I4_I6_I8");
-                    // Drive strength is encoded by which of several
-                    // overlapping feature bits are set, not by one bit per
-                    // level: the bit above is shared by {2,4,6,8,12,16} mA and
-                    // narrows to 12 or 8 only when this one joins it.  The
-                    // branch that writes it lived in the non-HP chain below,
-                    // so an HP-bank pad silently got some other strength.
-                    bool lvcmos18_drive_12_or_8 = iostandard == "LVCMOS18" && (drive == 12 || drive == 8);
-                    if (lvcmos18_drive_12_or_8 && !is_sing)
+                    // On Virtex-7 that row alone is LVCMOS18 at 12 mA, the
+                    // one strength check_valid_pad lets an output have there.
+                    // The LIOB18 database also names its bits I12_I8; the
+                    // RIOB18 one has no such row.
+                    const bool has_i12_i8_row = is_liob18 && !is_sing && iostandard == "LVCMOS18";
+                    if (has_i12_i8_row)
                         write_bit("LVCMOS18.DRIVE.I12_I8");
                 }
                 else if (iostandard == "LVCMOS12")

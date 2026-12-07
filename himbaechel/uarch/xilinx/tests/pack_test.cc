@@ -436,6 +436,79 @@ TEST_F(XilinxPackTestK325t, pack_cfg_xadc_without_a_site_in_the_chipdb_is_an_err
               "ERROR: XADC 'xadc': the chipdb of xc7k325tffg676-1 has no XADC_XADC site, so it cannot be placed\n");
 }
 
+class XilinxPackTestVx485t : public ::testing::Test
+{
+  protected:
+    virtual void SetUp()
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7vx485tffg1761-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    virtual void TearDown() { delete ctx; }
+
+    // An LVCMOS18 port on BA22, a pin of a RIOB18, with its buffer as yosys leaves it.
+    void add_port(bool is_output, const char *drive)
+    {
+        CellInfo *io = ctx->createCell(ctx->id("port"), ctx->id(is_output ? "$nextpnr_obuf" : "$nextpnr_ibuf"));
+        CellInfo *buf = ctx->createCell(ctx->id("buf"), is_output ? id_OBUF : id_IBUF);
+        NetInfo *net = ctx->createNet(ctx->id("port"));
+        buf->addInput(id_I);
+        buf->addOutput(id_O);
+        if (is_output) {
+            io->addInput(id_I);
+            io->connectPort(id_I, net);
+            buf->connectPort(id_O, net);
+        } else {
+            io->addOutput(id_O);
+            io->connectPort(id_O, net);
+            buf->connectPort(id_I, net);
+        }
+        io->attrs[id_PACKAGE_PIN] = std::string("BA22");
+        io->attrs[id_IOSTANDARD] = std::string("LVCMOS18");
+        io->attrs[id_DRIVE] = std::string(drive);
+    }
+
+    ArchArgs chipArgs;
+    Context *ctx;
+    XilinxImpl *xil;
+};
+
+// The drive code of LVCMOS18 on Virtex-7 is known at 12 mA only. Any other strength was built with that one.
+TEST_F(XilinxPackTestVx485t, lvcmos18_output_at_another_strength_than_12_is_an_error)
+{
+    add_port(true, "8");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: unsupported DRIVE strength 8 for port port: LVCMOS18 on Virtex-7 is supported at "
+                            "12 mA only\n");
+}
+
+TEST_F(XilinxPackTestVx485t, lvcmos18_output_at_12_is_accepted)
+{
+    add_port(true, "12");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
+}
+
+// An input has no drive: its DRIVE is ignored.
+TEST_F(XilinxPackTestVx485t, lvcmos18_input_with_a_drive_is_accepted)
+{
+    add_port(false, "8");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
+}
+
 // Helper: a RAMB36E1 as yosys emits it for a single-port-width memory.
 static CellInfo *create_ramb36e1(Context *ctx, const char *name, int write_width_a, int read_width_b)
 {

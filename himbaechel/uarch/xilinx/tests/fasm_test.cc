@@ -170,6 +170,51 @@ TEST_F(XilinxFasmTest, a_tile_with_nothing_bound_writes_no_outmux)
     EXPECT_EQ(fasm.find(xil->tile_name(tile) + ".SLICEL_X0."), std::string::npos) << fasm;
 }
 
+// An LVCMOS18 output at its default 12 mA on each side of a Virtex-7. The database of the right-hand banks has no
+// I12_I8 row, and fasm2frames refuses a line it does not have.
+class XilinxFasmVirtex7Test : public XilinxFasmTest
+{
+  protected:
+    void SetUp() override
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7vx485tffg1761-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    void add_output(const std::string &pin)
+    {
+        BelId pad_bel = ctx->get_package_pin_bel(ctx->id(pin));
+        ASSERT_NE(pad_bel, BelId()) << pin;
+        NetInfo *net = ctx->createNet(ctx->id(pin + "_pad"));
+        CellInfo *obuf = ctx->createCell(ctx->id(pin + "_obuf"), id_IOB18_OUTBUF_DCIEN);
+        obuf->addOutput(id_O);
+        obuf->connectPort(id_O, net);
+        ctx->bindBel(xil->get_site_bel(xil->get_bel_site(pad_bel), ctx->id("IOB18.OUTBUF_DCIEN")), obuf,
+                     STRENGTH_LOCKED);
+        CellInfo *pad = ctx->createCell(ctx->id(pin), id_PAD);
+        pad->addInout(id_PAD);
+        pad->connectPort(id_PAD, net);
+        pad->attrs[id_IOSTANDARD] = std::string("LVCMOS18");
+        ctx->bindBel(pad_bel, pad, STRENGTH_LOCKED);
+    }
+};
+
+TEST_F(XilinxFasmVirtex7Test, lvcmos18_at_12_ma_writes_only_rows_its_bank_has)
+{
+    add_output("BA22");
+    add_output("AN30");
+    const std::string fasm = write_fasm();
+    for (const char *feature : {"RIOB18_X312Y8.IOB_Y0.LVCMOS15_LVCMOS18.DRIVE.I12_I16_I2_I4_I6_I8",
+                                "LIOB18_X81Y8.IOB_Y0.LVCMOS15_LVCMOS18.DRIVE.I12_I16_I2_I4_I6_I8",
+                                "LIOB18_X81Y8.IOB_Y0.LVCMOS18.DRIVE.I12_I8"})
+        EXPECT_NE(fasm.find(std::string(feature) + "\n"), std::string::npos) << feature << "\n" << fasm;
+    EXPECT_EQ(fasm.find("RIOB18_X312Y8.IOB_Y0.LVCMOS18.DRIVE.I12_I8"), std::string::npos) << fasm;
+}
+
 // The VREF a bank's single-ended SSTL inputs need, on the two kinds of bank: HR (xc7a50tcsg324, HCLK_IOI3 tiles) and HP
 // (xc7k160tffg676, HCLK_IOI tiles). The pads are bound to the bels pack_io gives them, and the expected values are
 // those of Vivado bitstreams of the same standards.

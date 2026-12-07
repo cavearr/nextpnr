@@ -962,6 +962,16 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
         if ((iostandard == "LVCMOS18" || iostandard == "LVTTL") && drive == 24)
             return;
     } else { // IOB18
+        // Of the LVCMOS18 drive codes of Virtex-7 only the 12 mA one has been
+        // seen in a Vivado bitstream, and it is the one write_io_config writes
+        // for every strength: any other would come out as 12 mA.
+        const bool is_virtex7 = boost::starts_with(ctx->args.device, "xc7v");
+        const NetInfo *pad_net = ci->getPort(id_PAD);
+        const bool is_output = pad_net != nullptr && pad_net->driver.cell != nullptr;
+        const bool drive_code_unknown = is_virtex7 && is_output && iostandard == "LVCMOS18" && drive != 12;
+        if (drive_code_unknown)
+            log_error("unsupported DRIVE strength %d for port %s: LVCMOS18 on Virtex-7 is supported at 12 mA only\n",
+                      drive, ci->name.c_str(ctx));
         if (drive == 2 || drive == 4 || drive == 6 || drive == 8)
             return;
         if (iostandard != "LVCMOS12" && (drive == 12 || drive == 16))
