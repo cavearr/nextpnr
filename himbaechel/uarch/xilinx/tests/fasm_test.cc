@@ -236,3 +236,109 @@ TEST_F(XilinxFasmXadcTest, init_given_as_a_string_is_an_error)
     ASSERT_TRUE(xadc->params.at(ctx->id("INIT_40")).is_string);
     EXPECT_THROW(write_fasm(), log_execution_error_exception);
 }
+
+// DCI on a right-hand HP bank of a Kintex-7: pads bound to the bels pack_io gives them, an output buffer driving the
+// pad and an input buffer reading it, as an IOBUF leaves them. The names are the xc7k160tffg676 sites and tiles the
+// bits were measured on with Vivado: Y13 is IOB_X1Y64 (IOB_Y0 of RIOB18_X73Y63, bank 33), whose bank has its VRP on
+// RIOB18_SING_X73Y50 and its VRN on RIOB18_SING_X73Y99.
+class XilinxFasmDciTest : public ::testing::Test
+{
+  protected:
+    virtual void SetUp()
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7k160tffg676-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    virtual void TearDown() { delete ctx; }
+
+    // A pad on a package pin with the given standard, driven and/or read through the buffers of its site
+    CellInfo *add_pad(const std::string &pin, const std::string &iostandard, bool drives, bool reads)
+    {
+        BelId pad_bel = ctx->get_package_pin_bel(ctx->id(pin));
+        EXPECT_NE(pad_bel, BelId()) << pin;
+        NetInfo *net = ctx->createNet(ctx->id(pin + "_pad"));
+        if (drives) {
+            CellInfo *obuf = ctx->createCell(ctx->id(pin + "_obuf"), id_IOB18_OUTBUF_DCIEN);
+            obuf->addOutput(id_O);
+            obuf->connectPort(id_O, net);
+            ctx->bindBel(xil->get_site_bel(xil->get_bel_site(pad_bel), ctx->id("IOB18.OUTBUF_DCIEN")), obuf,
+                         STRENGTH_LOCKED);
+        }
+        if (reads) {
+            CellInfo *ibuf = ctx->createCell(ctx->id(pin + "_ibuf"), id_IOB18_INBUF_DCIEN);
+            ibuf->addInput(id_PAD);
+            ibuf->connectPort(id_PAD, net);
+            ctx->bindBel(xil->get_site_bel(xil->get_bel_site(pad_bel), ctx->id("IOB18.INBUF_DCIEN")), ibuf,
+                         STRENGTH_LOCKED);
+        }
+        CellInfo *pad = ctx->createCell(ctx->id(pin), id_PAD);
+        pad->addInout(id_PAD);
+        pad->connectPort(id_PAD, net);
+        pad->attrs[id_IOSTANDARD] = Property(iostandard);
+        ctx->bindBel(pad_bel, pad, STRENGTH_LOCKED);
+        return pad;
+    }
+
+    std::string write_fasm() const
+    {
+        std::stringstream out;
+        xil->write_fasm(out);
+        return out.str();
+    }
+
+    ArchArgs chipArgs;
+    Context *ctx;
+    XilinxImpl *xil;
+};
+
+// SSTL15_T_DCI on a bidirectional pad was written as SSTL15, with a warning: the termination of a DDR3 DQ was
+// missing and the bitstream built. Vivado sets three bits on the pad, two on the bank's HCLK_IOI, the bank's VRN
+// and VRP pads and six bits of CFG_CENTER_MID.
+TEST_F(XilinxFasmDciTest, t_dci_on_a_bidirectional_pad_writes_its_termination_its_bank_and_the_device_enable)
+{
+    add_pad("Y13", "SSTL15_T_DCI", true, true);
+    const std::string fasm = write_fasm();
+    for (const char *feature :
+         {"RIOB18_X73Y63.IOB_Y0.SSTL15.DRIVE.I_FIXED", "RIOB18_X73Y63.IOB_Y0.SSTL12_SSTL135_SSTL15.T_DCI.SPLIT_TERM",
+          "HCLK_IOI_X188Y78.DCI_IN_USE", "RIOB18_SING_X73Y50.IOB_Y0.VRP", "RIOB18_SING_X73Y99.IOB_Y1.VRN",
+          "CFG_CENTER_MID_X61Y136.DCI_IN_USE"})
+        EXPECT_NE(fasm.find(std::string(feature) + "\n"), std::string::npos) << feature << "\n" << fasm;
+    EXPECT_EQ(fasm.find(".DCI.SPLIT_TERM"), std::string::npos) << fasm;
+}
+
+// Vivado stops on a T_DCI standard on an input or an output ([Place 30-49]): it only exists for a bidirectional port.
+TEST_F(XilinxFasmDciTest, t_dci_on_an_input_is_an_error)
+{
+    add_pad("Y13", "SSTL15_T_DCI", false, true);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    EXPECT_THROW(write_fasm(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: 'Y13' is an input but has IO standard SSTL15_T_DCI, which only supports "
+                            "bidirectional ports\n");
+}
+
+// A class I _DCI standard terminates an input only. On an output Vivado writes it as the plain standard and sets
+// nothing of DCI, not even the bank's or the device's bits.
+TEST_F(XilinxFasmDciTest, dci_on_an_output_writes_no_dci)
+{
+    add_pad("Y13", "SSTL15_DCI", true, false);
+    const std::string fasm = write_fasm();
+    EXPECT_NE(fasm.find("RIOB18_X73Y63.IOB_Y0.SSTL15.DRIVE.I_FIXED\n"), std::string::npos) << fasm;
+    EXPECT_EQ(fasm.find("DCI"), std::string::npos) << fasm;
+    EXPECT_EQ(fasm.find("VRP"), std::string::npos) << fasm;
+}
+
+// The VRN pin of a bank with DCI takes its reference resistor; a user I/O on it is an error, as in Vivado.
+TEST_F(XilinxFasmDciTest, a_user_io_on_the_vrn_pin_of_a_dci_bank_is_an_error)
+{
+    add_pad("Y13", "SSTL15_DCI", false, true);
+    // U9 is IO_0_VRN_33
+    add_pad("U9", "SSTL15", false, true);
+    EXPECT_THROW(write_fasm(), log_execution_error_exception);
+}

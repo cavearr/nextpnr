@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include "command.h"
@@ -264,4 +265,33 @@ TEST_F(XilinxXdcTest, a_value_with_an_unbalanced_quote_is_an_error)
     CellInfo *p = ctx->createCell(ctx->id("p"), ctx->id("$nextpnr_ibuf"));
     EXPECT_THROW(parse("set_property IOSTANDARD \"LVDS_25 [get_ports p]\n"), log_execution_error_exception);
     EXPECT_EQ(p->attrs.count(ctx->id("IOSTANDARD")), 0U);
+}
+
+// A DCI cascade lets a bank use the VRN and VRP resistors of another bank; nextpnr calibrates every bank against its
+// own pins, so it stops instead of building a bitstream whose slave banks reference floating pins.
+TEST_F(XilinxXdcTest, dci_cascade_is_an_error_that_says_so)
+{
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    EXPECT_THROW(parse("set_property DCI_CASCADE {32 34} [get_iobanks 33]\n"), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN and VRP "
+                            "pins (on line 1)\n");
+}
+
+// The same constraint in lowercase, or inside a -dict with other properties, stops with the same message, not with
+// the one about get_iobanks targets.
+TEST_F(XilinxXdcTest, dci_cascade_in_lowercase_or_in_a_dict_is_an_error)
+{
+    for (const std::string constraint :
+         {"set_property dci_cascade {32 34} [get_iobanks 33]\n",
+          "set_property -dict {INTERNAL_VREF 0.75 DCI_CASCADE {32 34}} [get_iobanks 33]\n"}) {
+        std::ostringstream errors;
+        log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+        EXPECT_THROW(parse(constraint), log_execution_error_exception);
+        log_streams.pop_back();
+        EXPECT_EQ(errors.str(), "ERROR: DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN "
+                                "and VRP pins (on line 1)\n")
+                << constraint;
+    }
 }
