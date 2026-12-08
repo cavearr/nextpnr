@@ -402,6 +402,89 @@ TEST_F(XilinxFasmVrefTest, two_vrefs_in_one_bank_are_an_error)
     EXPECT_NE(errors.str().find("'A11'"), std::string::npos) << errors.str();
 }
 
+// The tristate of the pads of a Kintex-7, whose HP banks are on the right and HR banks on the left
+class XilinxFasmTristateTest : public XilinxFasmTest
+{
+  protected:
+    void SetUp() override
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7k160tffg676-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    int tile_named(const std::string &name) const
+    {
+        const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+        for (int tile = 0; tile < ntiles; tile++) {
+            const bool is_the_tile = xil->tile_name(tile) == name;
+            if (is_the_tile)
+                return tile;
+        }
+        return -1;
+    }
+
+    // A net on the pip from the OLOGIC to the T of the pad, the only one of a tristate that comes from the fabric
+    void route_tristate(int tile, int half)
+    {
+        ASSERT_GE(tile, 0);
+        const char side = xil->tile_name(tile).front();
+        WireId tq = xil->lookup_wire(tile, ctx->idf("%cIOI_OLOGIC%d_TQ", side, half));
+        WireId t = xil->lookup_wire(tile, ctx->idf("%cIOI_T%d", side, half));
+        NetInfo *net = ctx->createNet(ctx->idf("tristate_%d_%d", tile, half));
+        ctx->bindWire(tq, net, STRENGTH_STRONG);
+        for (PipId pip : ctx->getPipsDownhill(tq)) {
+            const bool goes_to_the_pad = ctx->getPipDstWire(pip) == t;
+            if (goes_to_the_pad)
+                ctx->bindPip(pip, net, STRENGTH_STRONG);
+        }
+        ASSERT_EQ(ctx->getBoundWireNet(t), net);
+    }
+};
+
+// ZINV_T1 was written on the HR banks only, and without it the pad drives when it should not and the other way round.
+TEST_F(XilinxFasmTristateTest, a_tristate_from_the_fabric_is_not_inverted)
+{
+    route_tristate(tile_named("RIOI_X73Y61"), 0);
+    route_tristate(tile_named("RIOI_X73Y61"), 1);
+    route_tristate(tile_named("RIOI_TBYTESRC_X73Y81"), 0);
+    route_tristate(tile_named("RIOI_TBYTETERM_X73Y63"), 1);
+    // IO_25 and IO_0 of the bank. The only half of the top tile is its Y1.
+    route_tristate(tile_named("RIOI_SING_X73Y50"), 0);
+    route_tristate(tile_named("RIOI_SING_X73Y99"), 0);
+    const std::string fasm = write_fasm();
+    for (const char *site :
+         {"RIOI_X73Y61.OLOGIC_Y0", "RIOI_X73Y61.OLOGIC_Y1", "RIOI_TBYTESRC_X73Y81.OLOGIC_Y0",
+          "RIOI_TBYTETERM_X73Y63.OLOGIC_Y1", "RIOI_SING_X73Y50.OLOGIC_Y0", "RIOI_SING_X73Y99.OLOGIC_Y1"})
+        EXPECT_NE(fasm.find(std::string(site) + ".ZINV_T1\n"), std::string::npos) << site << "\n" << fasm;
+}
+
+// IS_T1_INVERTED of an OSERDESE2 is ZINV_T1 left out. The HR banks had it all the same.
+TEST_F(XilinxFasmTristateTest, an_oserdes_can_invert_its_t1)
+{
+    const std::vector<int> tiles{tile_named("RIOI_X73Y61"), tile_named("LIOI3_X0Y61")};
+    int found = 0;
+    for (BelId bel : ctx->getBels()) {
+        const bool is_oserdes = ctx->getBelType(bel) == id_OSERDESE2_OSERDESE2;
+        const bool is_in_a_tile = bel.tile == tiles.at(0) || bel.tile == tiles.at(1);
+        const bool skip_bel = !is_oserdes || !is_in_a_tile;
+        if (skip_bel)
+            continue;
+        CellInfo *cell = ctx->createCell(ctx->idf("oserdes%d", found), id_OSERDESE2_OSERDESE2);
+        cell->params[ctx->id("IS_T1_INVERTED")] = Property(1, 1);
+        ctx->bindBel(bel, cell, STRENGTH_LOCKED);
+        found++;
+    }
+    ASSERT_EQ(found, 4);
+    for (int tile : tiles)
+        for (int half : {0, 1})
+            route_tristate(tile, half);
+    EXPECT_EQ(write_fasm().find("ZINV_T1"), std::string::npos) << write_fasm();
+}
+
 // The XADC's registers INIT_40..5F and its clock inversions, as the writer reads them from the parameters
 class XilinxFasmXadcTest : public XilinxFasmTest
 {

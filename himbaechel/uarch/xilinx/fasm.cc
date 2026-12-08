@@ -153,6 +153,9 @@ void xlnx_build_pseudo_pip_config(Context *ctx, dict<PseudoPipKey, std::vector<s
             }
             pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_OLOGIC" + i + "_TQ"),
                        ctx->id("IOI_OLOGIC" + i + "_T1")}] = {"OLOGIC_Y" + i + ".ZINV_T1"};
+            // A tristate from the fabric has no T1 -> TQ pip, only this one, as in the IOI3 tiles above.
+            pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_T" + i), ctx->id("RIOI_OLOGIC" + i + "_TQ")}] = {
+                    "OLOGIC_Y" + i + ".ZINV_T1"};
             pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_OLOGIC" + i + "_OFB"),
                        ctx->id("RIOI_ODELAY" + i + "_ODATAIN")}] = {"OLOGIC_Y" + i + ".ZINV_ODATAIN"};
             if (i == "0") {
@@ -1884,7 +1887,7 @@ struct FasmBackend
     // reason for putting a register at the pad at all.  Vivado sets OQUSED and
     // the DDR rate and leaves OMUX alone.
     std::set<std::string> ologic_registered;
-    // OLOGIC sites whose OSERDESE2 has T1 tied to GND: the pad-tristate pseudo-pip must not set
+    // OLOGIC sites whose OSERDESE2 has T1 tied to GND or inverted: the pad-tristate pseudo-pip must not set
     // ZINV_T1 there (the GND arrives as VCC_WIRE and needs the site inverter active).
     std::set<std::string> ologic_t1_low;
 
@@ -1920,10 +1923,8 @@ struct FasmBackend
             NetInfo *t1 = ci->getPort(ctx->id("T1"));
             const bool inverted = bool_or_default(ci->params, ctx->id("IS_T1_INVERTED"), false);
             const bool tied_to_gnd = t1 != nullptr && t1->name == ctx->id("$PACKER_GND_NET");
-            const bool tied_to_inverted_vcc =
-                    t1 != nullptr && t1->name == ctx->id("$PACKER_VCC_NET") && inverted;
-            const bool t1_tied_low = tied_to_gnd || tied_to_inverted_vcc;
-            if (t1_tied_low)
+            const bool t1_needs_the_inverter = tied_to_gnd || inverted;
+            if (t1_needs_the_inverter)
                 ologic_t1_low.insert(tile + "/" + site_y);
         }
 
