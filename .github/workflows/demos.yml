@@ -52,6 +52,14 @@
 # entries of this gate.  litex-ddr-qmtech-kintex7 loses OMUX.D1 on its 44
 # OSERDES halves (2 frames), a bit Vivado does not set there either.
 #
+# ef8a11c0 moves on from 54fea88c for the HP banks too.  fasm2frames no longer
+# turns on DIFF_TERM, the 100 ohm termination, on every differential input
+# (openXC7/prjxray#134): nine entries lose its seven bits on each pair that
+# does not ask for it, as in Vivado -- vc707-hp-diffio,
+# litex-ddr-qmtech-kintex7 and the seven VC707 stretch SoCs.  And xc7frames2bit
+# makes the startup wait for DCI to match in a design that uses DCI
+# (openXC7/prjxray#135), which no entry does.
+#
 # WHAT IS CHECKED
 #
 # Per-register equivalence, with lvs_equiv: the bitstream is read back into a
@@ -153,12 +161,13 @@ env:
   # Pinned to make the gate reproducible: the chipdb is generated from
   # prjxray-db and the frames from prjxray's fasm2frames, so a moving
   # database or tool revision would change what is measured.
-  # 6ce4c9ce (master, 2026-11-30) carries CFG_CENTER_MID.ICAP.IN_USE for every
-  # family (008fd15e, a6063936), without which fasm2frames cannot assemble a
-  # design that uses an ICAPE2.
-  PRJXRAY_DB_REV: 6ce4c9ce5126517ca7c688994629e4d2496575c7
-  # virtex7-capable fasm2frames, used for every family; see header
-  PRJXRAY_REV: 54fea88cc61b58b76a83d0be7b1194a5ec1d7d2d
+  # c3834762 (master, 2026-12-07) has the DCI rows of kintex7 and zynq7
+  # (prjxray-db#54), the HP DIFF_TERM of zynq7 (#55) and, for virtex7, the drive
+  # rows of the IO_25 pads (#56) and LVCMOS15 at 12 mA (#57).
+  PRJXRAY_DB_REV: c38347627777af86cf0c12480b972e58924af323
+  # virtex7-capable fasm2frames, used for every family; what ef8a11c0 (master,
+  # 2026-12-07) changes is in the header
+  PRJXRAY_REV: ef8a11c0083e8fbfab020b6d4e7f0114659f6d9d
   # demo-projects commit carrying the five pre-synthesized .json netlists
   # (yosys 0.67 synthesis outputs; the gate reuses them, no yosys needed
   # for those entries)
@@ -819,7 +828,6 @@ jobs:
           # (mirrors openXC7/toolchain-nix nix/prjxray.nix)
           sed -i 's/VERSION 3.5.0/VERSION 3.14.0/g' CMakeLists.txt
           sed -i 's/VERSION 3.0.2/VERSION 3.14.0/g' third_party/gflags/CMakeLists.txt
-          sed -i 's/VERSION 2.8.12/VERSION 3.14.0/g' third_party/cctz/CMakeLists.txt
           CFLAGS="-include stdint.h -Wno-free-nonheap-object" \
           CXXFLAGS="-include stdint.h -Wno-free-nonheap-object" \
             cmake -S . -B build-prjxray -DCMAKE_BUILD_TYPE=Release
