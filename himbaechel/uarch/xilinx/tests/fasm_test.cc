@@ -486,6 +486,8 @@ TEST_F(XilinxFasmVrefTest, diff_term_is_written_for_an_lvds25_input_and_not_for_
         xil->write_fasm(fasm);
         const bool is_written = fasm.str().find("LIOB33_X0Y83.IOB_Y0.LVDS_25.DIFF_TERM\n") != std::string::npos;
         EXPECT_EQ(is_written, !drives) << fasm.str();
+        // The N half never has it.
+        EXPECT_EQ(fasm.str().find("LIOB33_X0Y83.IOB_Y1.LVDS_25.DIFF_TERM"), std::string::npos) << fasm.str();
     }
 }
 
