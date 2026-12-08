@@ -259,6 +259,78 @@ static std::pair<CellInfo *, CellInfo *> create_diff_input(Context *ctx)
     return std::make_pair(p_port, n_port);
 }
 
+// An OBUF on the top-level port q, as yosys leaves it. Returns the port and the buffer.
+static std::pair<CellInfo *, CellInfo *> create_output(Context *ctx)
+{
+    CellInfo *port = ctx->createCell(ctx->id("q"), ctx->id("$nextpnr_obuf"));
+    CellInfo *buf = ctx->createCell(ctx->id("ob"), id_OBUF);
+    port->addInput(id_I);
+    buf->addInput(id_I);
+    buf->addOutput(id_O);
+    NetInfo *net = ctx->createNet(ctx->id("q"));
+    buf->connectPort(id_O, net);
+    port->connectPort(id_I, net);
+    port->attrs[id_PACKAGE_PIN] = std::string("H5");
+    return std::make_pair(port, buf);
+}
+
+// The parameters of a buffer used to be ignored: this one came out at 12 mA and slow. They are read in any case.
+TEST_F(XilinxPackTest, a_port_takes_the_parameters_of_its_buffer)
+{
+    auto output = create_output(ctx);
+    output.second->params[id_IOSTANDARD] = std::string("LVTTL");
+    output.second->params[id_DRIVE] = Property(8, 32);
+    output.second->params[id_SLEW] = std::string("fast");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    const CellInfo *pad = ctx->cells.at(ctx->id("q")).get();
+    EXPECT_EQ(str_or_default(pad->attrs, id_IOSTANDARD, ""), "LVTTL");
+    EXPECT_EQ(int_or_default(pad->attrs, id_DRIVE, 0), 8);
+    EXPECT_EQ(str_or_default(pad->attrs, id_SLEW, ""), "FAST");
+}
+
+TEST_F(XilinxPackTest, the_xdc_wins_over_the_parameters_of_a_buffer)
+{
+    auto output = create_output(ctx);
+    output.first->attrs[id_IOSTANDARD] = std::string("LVCMOS33");
+    output.first->attrs[id_DRIVE] = std::string("16");
+    output.first->attrs[id_SLEW] = std::string("SLOW");
+    output.second->params[id_IOSTANDARD] = std::string("LVTTL");
+    output.second->params[id_DRIVE] = Property(8, 32);
+    output.second->params[id_SLEW] = std::string("FAST");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    const CellInfo *pad = ctx->cells.at(ctx->id("q")).get();
+    EXPECT_EQ(str_or_default(pad->attrs, id_IOSTANDARD, ""), "LVCMOS33");
+    EXPECT_EQ(int_or_default(pad->attrs, id_DRIVE, 0), 16);
+    EXPECT_EQ(str_or_default(pad->attrs, id_SLEW, ""), "SLOW");
+}
+
+// "DEFAULT" is the library's value for a buffer that has no standard of its own.
+TEST_F(XilinxPackTest, a_buffer_with_the_default_standard_gives_its_port_none)
+{
+    auto output = create_output(ctx);
+    output.second->params[id_IOSTANDARD] = std::string("DEFAULT");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+}
+
+// Both ports of a pair take the standard of their buffer.
+TEST_F(XilinxPackTest, both_ports_of_a_pair_take_the_standard_of_their_buffer)
+{
+    auto ports = create_diff_input(ctx);
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("E3");
+    ctx->cells.at(ctx->id("ib"))->params[id_IOSTANDARD] = std::string("LVDS_25");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_p"))->attrs, id_IOSTANDARD, ""), "LVDS_25");
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_n"))->attrs, id_IOSTANDARD, ""), "LVDS_25");
+}
+
 // The two ports of a differential pair share one standard, and the XDC may give
 // it to either of them, as Vivado takes it. Here only the N port has it: with
 // the P port alone on a package pin, the N port goes on the other pin of the
