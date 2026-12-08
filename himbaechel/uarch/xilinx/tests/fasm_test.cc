@@ -420,6 +420,23 @@ TEST_F(XilinxFasmVrefTest, an_hr_bank_gets_the_vref_of_its_standard)
               (std::vector<std::string>{"HCLK_IOI3_X113Y78.VREF.V_675_MV", "HCLK_IOI3_X1Y78.VREF.V_750_MV"}));
 }
 
+// The bits a bank has for LVDS_25 and TMDS_33 outputs were written for inputs too. A15 is in bank 15, A4 in bank 35.
+TEST_F(XilinxFasmVrefTest, only_an_lvds25_or_tmds33_output_sets_the_bits_of_its_bank)
+{
+    const std::vector<std::string> features{"HCLK_IOI3_X1Y78.LVDS_25_IN_USE\n", "HCLK_IOI3_X1Y78.ONLY_DIFF_IN_USE\n",
+                                            "HCLK_IOI3_X113Y78.TMDS_33_IN_USE\n",
+                                            "HCLK_IOI3_X113Y78.ONLY_DIFF_IN_USE\n"};
+    for (const bool is_output : {false, true}) {
+        open_device("xc7a50tcsg324-1");
+        add_pad("A15", "LVDS_25", is_output, !is_output);
+        add_pad("A4", "TMDS_33", is_output, !is_output);
+        std::stringstream fasm;
+        xil->write_fasm(fasm);
+        for (const std::string &feature : features)
+            EXPECT_EQ(fasm.str().find(feature) != std::string::npos, is_output) << feature << fasm.str();
+    }
+}
+
 // AF14, V8 and U2 are in banks 32, 33 and 34.
 TEST_F(XilinxFasmVrefTest, an_hp_bank_gets_the_vref_of_its_standard)
 {
@@ -682,6 +699,22 @@ TEST_F(XilinxFasmDciTest, t_dci_on_a_bidirectional_pad_writes_its_termination_it
           "CFG_CENTER_MID_X61Y136.DCI_IN_USE"})
         EXPECT_NE(fasm.find(std::string(feature) + "\n"), std::string::npos) << feature << "\n" << fasm;
     EXPECT_EQ(fasm.find(".DCI.SPLIT_TERM"), std::string::npos) << fasm;
+}
+
+// A bank that drives an LVDS pair has bits of its own, which were written for LVDS_25 and TMDS_33 only. AA8 and AA7 are
+// a pair of bank 33.
+TEST_F(XilinxFasmDciTest, an_lvds_output_sets_the_bits_of_its_bank)
+{
+    for (const char *pin : {"AA8", "AA7"})
+        add_pad(pin, "LVDS", true, false);
+    EXPECT_NE(write_fasm().find("HCLK_IOI_X188Y78.ONLY_DIFF_IN_USE\n"), std::string::npos) << write_fasm();
+}
+
+TEST_F(XilinxFasmDciTest, an_lvds_input_sets_no_bits_of_its_bank)
+{
+    for (const char *pin : {"AA8", "AA7"})
+        add_pad(pin, "LVDS", false, true);
+    EXPECT_EQ(write_fasm().find("ONLY_DIFF_IN_USE"), std::string::npos) << write_fasm();
 }
 
 // Vivado stops on a T_DCI standard on an input or an output ([Place 30-49]): it only exists for a bidirectional port.
