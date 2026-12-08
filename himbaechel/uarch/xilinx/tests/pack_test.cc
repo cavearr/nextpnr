@@ -329,6 +329,35 @@ TEST_F(XilinxPackTest, diff_pair_with_two_standards_is_an_error)
     EXPECT_THROW(p.pack_io(), log_execution_error_exception);
 }
 
+// IBUF_LOW_PWR too: on the N port alone, it wins over the parameter of the buffer.
+TEST_F(XilinxPackTest, diff_pair_takes_the_ibuf_low_pwr_of_the_n_port)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    auto ports = create_diff_input(ctx);
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("E3");
+    ports.first->attrs[id_IOSTANDARD] = std::string("DIFF_SSTL15");
+    ports.second->attrs[ibuf_low_pwr] = std::string("TRUE");
+    ctx->cells.at(ctx->id("ib"))->params[ibuf_low_pwr] = std::string("FALSE");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_p"))->attrs, ibuf_low_pwr, ""), "TRUE");
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_n"))->attrs, ibuf_low_pwr, ""), "TRUE");
+}
+
+TEST_F(XilinxPackTest, diff_pair_with_two_values_of_ibuf_low_pwr_is_an_error)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    auto ports = create_diff_input(ctx);
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("E3");
+    ports.first->attrs[id_IOSTANDARD] = std::string("DIFF_SSTL15");
+    ports.first->attrs[ibuf_low_pwr] = std::string("TRUE");
+    ports.second->attrs[ibuf_low_pwr] = std::string("FALSE");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+}
+
 // Helper: create an SRLC32E with the ports a real (yosys) design carries.
 static CellInfo *create_srlc32e(Context *ctx, const char *name)
 {
