@@ -977,15 +977,26 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
     if (!boost::starts_with(iostandard, "LVTTL") && !boost::starts_with(iostandard, "LVCMOS"))
         return;
 
+    // The cell type is "PAD" here, so the bank type comes from the site the pad
+    // sits on.  Testing the type never matched and sent every pad down the
+    // high-performance branch below.
+    bool is_iob33 = boost::contains(belname, "IOB33");
+    const bool is_virtex7 = boost::starts_with(ctx->args.device, "xc7v");
+    const NetInfo *pad_net = ci->getPort(id_PAD);
+    const bool is_output = pad_net != nullptr && pad_net->driver.cell != nullptr;
+
+    // None of the LVCMOS12 drive codes of Virtex-7 has been seen in a Vivado
+    // bitstream, and the one row write_io_config has for them is not the code
+    // of any strength on the parts where they could be measured.
+    const bool lvcmos12_code_unknown = is_virtex7 && !is_iob33 && is_output && iostandard == "LVCMOS12";
+    if (lvcmos12_code_unknown)
+        log_error("port %s: LVCMOS12 outputs are not supported on Virtex-7\n", ci->name.c_str(ctx));
+
     // no drive strength attribute: use default
     if (!ci->attrs.count(id_DRIVE))
         return;
     auto drive = int_or_default(ci->attrs, id_DRIVE, 0);
 
-    // The cell type is "PAD" here, so the bank type comes from the site the pad
-    // sits on.  Testing the type never matched and sent every pad down the
-    // high-performance branch below.
-    bool is_iob33 = boost::contains(belname, "IOB33");
     if (is_iob33) {
         if (drive == 4 || drive == 8 || drive == 12)
             return;
@@ -994,16 +1005,14 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
         if ((iostandard == "LVCMOS18" || iostandard == "LVTTL") && drive == 24)
             return;
     } else { // IOB18
-        // Of the LVCMOS18 drive codes of Virtex-7 only the 12 mA one has been
-        // seen in a Vivado bitstream, and it is the one write_io_config writes
-        // for every strength: any other would come out as 12 mA.
-        const bool is_virtex7 = boost::starts_with(ctx->args.device, "xc7v");
-        const NetInfo *pad_net = ci->getPort(id_PAD);
-        const bool is_output = pad_net != nullptr && pad_net->driver.cell != nullptr;
-        const bool drive_code_unknown = is_virtex7 && is_output && iostandard == "LVCMOS18" && drive != 12;
+        // Of the LVCMOS15 and LVCMOS18 drive codes of Virtex-7 only the 12 mA
+        // ones have been seen in a Vivado bitstream, and write_io_config has no
+        // other to write: any other strength would come out as LVCMOS18's 12 mA.
+        const bool is_lvcmos15_or_18 = iostandard == "LVCMOS15" || iostandard == "LVCMOS18";
+        const bool drive_code_unknown = is_virtex7 && is_output && is_lvcmos15_or_18 && drive != 12;
         if (drive_code_unknown)
-            log_error("unsupported DRIVE strength %d for port %s: LVCMOS18 on Virtex-7 is supported at 12 mA only\n",
-                      drive, ci->name.c_str(ctx));
+            log_error("unsupported DRIVE strength %d for port %s: %s on Virtex-7 is supported at 12 mA only\n", drive,
+                      ci->name.c_str(ctx), iostandard.c_str());
         if (drive == 2 || drive == 4 || drive == 6 || drive == 8)
             return;
         if (iostandard != "LVCMOS12" && (drive == 12 || drive == 16))

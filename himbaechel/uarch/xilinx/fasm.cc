@@ -1392,10 +1392,17 @@ struct FasmBackend
             // keeps the old rows: the 485T is outside the Vivado licence these
             // were measured with.
             const bool drive_has_own_row = is_riob18 && !is_sing && is_low_volt_lvcmos && !device_is_virtex7();
+            // Except for LVCMOS15 at 12 mA (a DDR3 reset), the one LVCMOS15 code
+            // seen in a Vivado bitstream of the 485T.  Its database has the row
+            // on both sides, SING tiles too.
+            const bool is_virtex7_lvcmos15_12ma =
+                    device_is_virtex7() && is_hp_bank && iostandard == "LVCMOS15" && drive == 12;
             if (iostandard == "SSTL135")
                 write_bit("SSTL135.DRIVE.I_FIXED");
             else if (drive_has_own_row)
                 write_bit(iostandard + ".DRIVE.I" + std::to_string(drive));
+            else if (is_virtex7_lvcmos15_12ma)
+                write_bit("LVCMOS15.DRIVE.I12");
             else if (is_hp_bank) {
                 if (is_lvcmos15_or_18) {
                     write_bit("LVCMOS15_LVCMOS18.DRIVE.I12_I16_I2_I4_I6_I8");
