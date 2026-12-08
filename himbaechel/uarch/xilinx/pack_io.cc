@@ -1600,6 +1600,12 @@ void XC7Packer::pack_iologic()
                 else
                     log_error("%s '%s' has DDLY input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), drv->type.c_str(ctx));
+                // The delayed input does not pass the inverter, but D does when it
+                // is connected too.
+                NetInfo *undelayed = ci->getPort(id_D);
+                const bool d_is_connected_too = undelayed != nullptr && undelayed == drv->getPort(id_IDATAIN);
+                if (d_is_connected_too)
+                    check_inverted_d(ci, undelayed);
             } else if (iobdelay == "NONE") {
                 NetInfo *d = ci->getPort(id_D);
                 if (!d || !d->driver.cell)

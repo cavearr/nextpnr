@@ -305,8 +305,8 @@ TEST_F(XilinxPackTest, diff_pair_with_two_standards_is_an_error)
 }
 
 // Helper: create an SRLC32E with the ports a real (yosys) design carries.
-// An IDDR with IS_D_INVERTED behind an input buffer, whose input may also go to a LUT.
-static void create_inverted_iddr(Context *ctx, bool also_to_fabric)
+// An input buffer, whose output may go to a LUT.
+static NetInfo *create_input(Context *ctx, bool to_fabric)
 {
     CellInfo *io = ctx->createCell(ctx->id("pad"), ctx->id("$nextpnr_ibuf"));
     io->addOutput(id_O);
@@ -319,15 +319,44 @@ static void create_inverted_iddr(Context *ctx, bool also_to_fabric)
     buf->connectPort(id_I, ctx->nets.at(ctx->id("pad")).get());
     NetInfo *d = ctx->createNet(ctx->id("d"));
     buf->connectPort(id_O, d);
-    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
-    iddr->addInput(id_D);
-    iddr->connectPort(id_D, d);
-    iddr->params[id_IS_D_INVERTED] = Property(1, 1);
-    if (also_to_fabric) {
+    if (to_fabric) {
         CellInfo *lut = ctx->createCell(ctx->id("lut"), id_LUT1);
         lut->addInput(id_I0);
         lut->connectPort(id_I0, d);
     }
+    return d;
+}
+
+// An IDDR with IS_D_INVERTED behind an input buffer, whose input may also go to a LUT.
+static void create_inverted_iddr(Context *ctx, bool also_to_fabric)
+{
+    NetInfo *d = create_input(ctx, also_to_fabric);
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    iddr->addInput(id_D);
+    iddr->connectPort(id_D, d);
+    iddr->params[id_IS_D_INVERTED] = Property(1, 1);
+}
+
+// An ISERDESE2 with IS_D_INVERTED that takes the delayed input of a pad, whose input also goes to a LUT. Its D may be
+// connected too.
+static void create_inverted_iserdes(Context *ctx, bool with_d)
+{
+    NetInfo *d = create_input(ctx, true);
+    NetInfo *delayed = ctx->createNet(ctx->id("delayed"));
+    CellInfo *idelay = ctx->createCell(ctx->id("idelay"), id_IDELAYE2);
+    idelay->addInput(id_IDATAIN);
+    idelay->connectPort(id_IDATAIN, d);
+    idelay->addOutput(id_DATAOUT);
+    idelay->connectPort(id_DATAOUT, delayed);
+    CellInfo *iserdes = ctx->createCell(ctx->id("iserdes"), id_ISERDESE2);
+    iserdes->addInput(id_DDLY);
+    iserdes->connectPort(id_DDLY, delayed);
+    if (with_d) {
+        iserdes->addInput(id_D);
+        iserdes->connectPort(id_D, d);
+    }
+    iserdes->params[id_IOBDELAY] = std::string("IFD");
+    iserdes->params[id_IS_D_INVERTED] = Property(1, 1);
 }
 
 TEST_F(XilinxPackTest, iddr_with_d_inverted_whose_input_goes_to_the_fabric_is_an_error)
@@ -347,6 +376,30 @@ TEST_F(XilinxPackTest, iddr_with_d_inverted_whose_input_goes_to_the_fabric_is_an
 TEST_F(XilinxPackTest, iddr_with_d_inverted_alone_is_accepted)
 {
     create_inverted_iddr(ctx, false);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_NO_THROW(p.pack_iologic());
+}
+
+TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_connected_whose_input_goes_to_the_fabric_is_an_error)
+{
+    create_inverted_iserdes(ctx, true);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_THROW(p.pack_iologic(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: ISERDESE2 'iserdes' has IS_D_INVERTED, but its input also goes to 'lut': the "
+                            "ILOGIC cannot invert it for one only\n");
+}
+
+// The delayed input does not pass the inverter.
+TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_not_connected_is_accepted)
+{
+    create_inverted_iserdes(ctx, false);
     XC7Packer p(ctx, xil);
     p.pack_constants();
     p.pack_io();
