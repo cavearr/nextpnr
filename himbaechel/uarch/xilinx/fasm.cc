@@ -24,6 +24,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <system_error>
 
@@ -1132,7 +1133,7 @@ struct FasmBackend
     struct BankIoConfig
     {
         bool stepdown = false;
-        // the reference voltage of the bank's single-ended SSTL inputs in mV (0: none), and a pad that needs it
+        // the reference voltage of the bank's single-ended inputs in mV (0: none), and a pad that needs it
         int vref_mv = 0;
         const CellInfo *vref_pad = nullptr;
         bool tmds_33 = false;
@@ -1203,12 +1204,16 @@ struct FasmBackend
         return default_value;
     }
 
-    // A single-ended SSTL input compares its pad with VREF, half the standard's VCCO (UG471, Table 1-55).  A bank has
-    // one VREF, and Vivado stops on a bank whose inputs need two ([DRC BIVR-1]).  As Vivado does, VREF is generated in
-    // the chip at the value of the standard, whatever INTERNAL_VREF the XDC gives the bank.
+    // A single-ended SSTL, HSTL or HSUL input compares its pad with VREF, half the standard's VCCO (UG471, Table 1-55),
+    // which the name of the standard tells: 1.5 V if it names none (HSTL_I, HSTL_II).  A bank has one VREF, and Vivado
+    // stops on a bank whose inputs need two ([DRC BIVR-1]).  As Vivado does, VREF is generated in the chip at the value
+    // of the standard, whatever INTERNAL_VREF the XDC gives the bank.
     void set_bank_vref(const CellInfo *pad, int hclk, const std::string &iostandard)
     {
-        const int vref_mv = iostandard == "SSTL12" ? 600 : iostandard == "SSTL135" ? 675 : 750;
+        const bool is_1v2 = boost::contains(iostandard, "12");
+        const bool is_1v35 = boost::contains(iostandard, "135");
+        const bool is_1v8 = boost::contains(iostandard, "18");
+        const int vref_mv = is_1v2 ? 600 : is_1v35 ? 675 : is_1v8 ? 900 : 750;
         BankIoConfig &bank = ioconfig_by_hclk[hclk];
         const bool bank_has_another_vref = bank.vref_mv != 0 && bank.vref_mv != vref_mv;
         if (bank_has_another_vref)
@@ -1217,6 +1222,34 @@ struct FasmBackend
                       bank.vref_pad->name.c_str(ctx), pad->name.c_str(ctx), bank.vref_mv, vref_mv);
         bank.vref_mv = vref_mv;
         bank.vref_pad = pad;
+    }
+
+    // The drive row and the fast slew row of a high-range output whose standard has one strength.  Most of them drive
+    // as an LVCMOS output of some strength does, bit by bit in Vivado's bitstreams, so they take its row.
+    struct HrOutputRows
+    {
+        std::string drive;
+        std::string fast_slew;
+    };
+    static const HrOutputRows *hr_output_rows(const std::string &iostandard)
+    {
+        static const std::map<std::string, HrOutputRows> rows = {
+                {"BLVDS_25", {"LVCMOS25.DRIVE.I16", "LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL.SLEW.FAST"}},
+                {"HSTL_I", {"LVCMOS15.DRIVE.I8", "HSTL_I_HSTL_II_HSTL_I_18.SLEW.FAST"}},
+                {"HSTL_I_18", {"LVCMOS18.DRIVE.I16", "HSTL_I_HSTL_II_HSTL_I_18.SLEW.FAST"}},
+                {"HSTL_II", {"HSTL_II.DRIVE.I_FIXED", "HSTL_I_HSTL_II_HSTL_I_18.SLEW.FAST"}},
+                {"HSTL_II_18", {"HSTL_II_18.DRIVE.I_FIXED", "HSTL_II_18_SSTL18_I_SSTL18_II.SLEW.FAST"}},
+                {"HSUL_12", {"LVCMOS12.DRIVE.I12", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"MOBILE_DDR",
+                 {"LVCMOS18.DRIVE.I12_I8", "LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL.SLEW.FAST"}},
+                {"SSTL135", {"SSTL135.DRIVE.I_FIXED", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL135_R", {"LVCMOS12_LVCMOS25.DRIVE.I8", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL15", {"LVCMOS15_SSTL15.DRIVE.I16_I_FIXED", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL15_R", {"LVCMOS15.DRIVE.I8", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL18_I", {"LVCMOS18.DRIVE.I12_I8", "HSTL_II_18_SSTL18_I_SSTL18_II.SLEW.FAST"}},
+                {"SSTL18_II", {"LVCMOS25.DRIVE.I16", "HSTL_II_18_SSTL18_I_SSTL18_II.SLEW.FAST"}}};
+        auto found = rows.find(iostandard);
+        return found == rows.end() ? nullptr : &found->second;
     }
 
     void write_io_config(CellInfo *pad)
@@ -1349,12 +1382,16 @@ struct FasmBackend
         bool has_diff_prefix = boost::starts_with(iostandard, "DIFF_");
         bool is_tmds33 = iostandard == "TMDS_33";
         bool is_lvds25 = iostandard == "LVDS_25";
-        bool is_lvds = boost::starts_with(iostandard, "LVDS");
+        bool is_lvds = boost::starts_with(iostandard, "LVDS") || iostandard == "BLVDS_25";
         bool only_diff = is_tmds33 || is_lvds25;
         bool is_diff = is_tmds33 || is_lvds || has_diff_prefix;
         if (has_diff_prefix)
             iostandard.erase(0, 5);
-        bool is_sstl = iostandard == "SSTL12" || iostandard == "SSTL135" || iostandard == "SSTL15";
+        // HSTL and HSUL inputs have the receiver of SSTL, which compares the pad with VREF, and MOBILE_DDR the one of
+        // LVCMOS18.  check_valid_pad leaves only SSTL12, SSTL135 and SSTL15 for the outputs of an HP bank.
+        bool is_sstl = boost::starts_with(iostandard, "SSTL") || boost::starts_with(iostandard, "HSTL") ||
+                       boost::starts_with(iostandard, "HSUL");
+        is_low_volt_lvcmos |= iostandard == "MOBILE_DDR";
 
         int hclk = uarch->hclk_for_iob(pad->bel);
 
@@ -1365,7 +1402,8 @@ struct FasmBackend
         // termination, and Vivado writes nothing of DCI for it: not the pad, not the bank, not the device.
         const bool dci_written = has_dci_suffix && dci_has_rows;
         if (dci_written) {
-            const bool dci_standard_supported = is_sstl;
+            const bool dci_standard_supported =
+                    iostandard == "SSTL12" || iostandard == "SSTL135" || iostandard == "SSTL15";
             if (!dci_standard_supported)
                 log_error("'%s': IO standard %s is not supported (DCI is written for SSTL12, SSTL135 and SSTL15 and "
                           "their DIFF_ forms)\n",
@@ -1425,7 +1463,11 @@ struct FasmBackend
             // on both sides, SING tiles too.
             const bool is_virtex7_lvcmos15_12ma =
                     device_is_virtex7() && is_hp_bank && iostandard == "LVCMOS15" && drive == 12;
-            if (iostandard == "SSTL135")
+            const HrOutputRows *hr_rows = is_hp_bank ? nullptr : hr_output_rows(iostandard);
+            const bool has_hr_rows = hr_rows != nullptr;
+            if (has_hr_rows)
+                write_bit(hr_rows->drive);
+            else if (iostandard == "SSTL135")
                 write_bit("SSTL135.DRIVE.I_FIXED");
             else if (drive_has_own_row)
                 write_bit(iostandard + ".DRIVE.I" + std::to_string(drive));
@@ -1475,7 +1517,7 @@ struct FasmBackend
                 } else if (iostandard == "LVDS_25" && yLoc == 0) {
                     write_bit("LVDS_25.DRIVE.I_FIXED");
                     write_bit("LVDS_25.OUT");
-                } else if ((iostandard == "LVCMOS15" && drive == 16) || iostandard == "SSTL15")
+                } else if (iostandard == "LVCMOS15" && drive == 16)
                     write_bit("LVCMOS15_SSTL15.DRIVE.I16_I_FIXED");
                 else if (iostandard == "LVCMOS18" && (drive == 12 || drive == 8))
                     write_bit("LVCMOS18.DRIVE.I12_I8");
@@ -1531,12 +1573,13 @@ struct FasmBackend
                         write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW.SLOW");
                 }
             } else if (slew == "SLOW") {
-                if (iostandard != "LVDS_25" && iostandard != "TMDS_33")
+                const bool has_slew = iostandard != "LVDS_25" && iostandard != "TMDS_33" && iostandard != "BLVDS_25";
+                if (has_slew)
                     write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW.SLOW");
             } else if (is_hp_bank)
                 write_bit(iostandard + ".SLEW.FAST");
-            else if (iostandard == "SSTL135" || iostandard == "SSTL15")
-                write_bit("SSTL135_SSTL15.SLEW.FAST");
+            else if (has_hr_rows)
+                write_bit(hr_rows->fast_slew);
             else
                 write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL.SLEW.FAST");
 

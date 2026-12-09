@@ -1121,3 +1121,84 @@ TEST_F(XilinxReplicateTest, spread_flip_flop_is_split_towards_its_far_sinks)
     EXPECT_EQ(near_on_orig, 4);
     EXPECT_TRUE(ctx->isBelLocationValid(copy->bel));
 }
+
+// A port q of the standard and direction (I input, O output, B bidirectional) on a package pin, with its buffer as
+// yosys leaves it.
+static void create_port(Context *ctx, const char *pin, const char *iostandard, char direction)
+{
+    const char *port_type = direction == 'I' ? "$nextpnr_ibuf" : direction == 'O' ? "$nextpnr_obuf" : "$nextpnr_iobuf";
+    const IdString buf_type = direction == 'I' ? id_IBUF : direction == 'O' ? id_OBUF : id_IOBUF;
+    const IdString pad_port = direction == 'I' ? id_I : direction == 'O' ? id_O : id_IO;
+    CellInfo *port = ctx->createCell(ctx->id("q"), ctx->id(port_type));
+    CellInfo *buf = ctx->createCell(ctx->id("buf"), buf_type);
+    NetInfo *net = ctx->createNet(ctx->id("q"));
+    if (direction != 'O') {
+        port->addOutput(id_O);
+        port->connectPort(id_O, net);
+    }
+    if (direction != 'I')
+        port->addInput(id_I);
+    if (direction == 'O')
+        port->connectPort(id_I, net);
+    buf->addInput(id_I);
+    buf->addInput(id_T);
+    buf->addOutput(id_O);
+    if (direction == 'B')
+        buf->addInout(id_IO);
+    buf->connectPort(pad_port, net);
+    port->attrs[id_PACKAGE_PIN] = std::string(pin);
+    port->attrs[id_IOSTANDARD] = std::string(iostandard);
+}
+
+// What packing that port says: nothing, or the error.
+static std::string pack_port(const char *device, const char *pin, const char *iostandard, char direction)
+{
+    init_share_dirname();
+    ArchArgs args;
+    args.device = device;
+    Context ctx(args);
+    ctx.uarch->init(&ctx);
+    ctx.late_init();
+    create_port(&ctx, pin, iostandard, direction);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(&ctx, reinterpret_cast<XilinxImpl *>(ctx.uarch.get()));
+    p.pack_constants();
+    try {
+        p.pack_io();
+    } catch (log_execution_error_exception &) {
+    }
+    log_streams.pop_back();
+    return errors.str();
+}
+
+// B13 is on a high-range bank. These were built without a drive or an input buffer, and nothing said so.
+TEST(XilinxIoStandardTest, a_standard_a_high_range_bank_cannot_write_is_an_error)
+{
+    const char *hr = "xc7a50tcsg324-1";
+    EXPECT_EQ(pack_port(hr, "B13", "PCI33_3", 'O'),
+              "ERROR: unsupported IO standard PCI33_3 for port q, an output on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "HSTL_I_12", 'I'),
+              "ERROR: unsupported IO standard HSTL_I_12 for port q, an input on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "SSTL18_I", 'B'),
+              "ERROR: unsupported IO standard SSTL18_I for port q, bidirectional on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "LVCMOS17", 'I'),
+              "ERROR: unsupported IO standard LVCMOS17 for port q, an input on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "SSTL18_I", 'O'), "");
+    EXPECT_EQ(pack_port(hr, "B13", "SSTL18_II", 'B'), "");
+    EXPECT_EQ(pack_port(hr, "B13", "lvcmos33", 'B'), "");
+}
+
+// U2 is on a high-performance bank.
+TEST(XilinxIoStandardTest, a_standard_a_high_performance_bank_cannot_write_is_an_error)
+{
+    const char *hp = "xc7k160tffg676-2";
+    EXPECT_EQ(pack_port(hp, "U2", "HSTL_I", 'O'),
+              "ERROR: unsupported IO standard HSTL_I for port q, an output on a high performance bank\n");
+    EXPECT_EQ(pack_port(hp, "U2", "SSTL18_II", 'B'),
+              "ERROR: unsupported IO standard SSTL18_II for port q, bidirectional on a high performance bank\n");
+    EXPECT_EQ(pack_port(hp, "U2", "LVDCI_18", 'O'),
+              "ERROR: unsupported IO standard LVDCI_18 for port q, an output on a high performance bank\n");
+    EXPECT_EQ(pack_port(hp, "U2", "HSTL_I", 'I'), "");
+    EXPECT_EQ(pack_port(hp, "U2", "SSTL15_T_DCI", 'B'), "");
+}
