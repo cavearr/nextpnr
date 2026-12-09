@@ -34,6 +34,7 @@ set(TEST_SOURCES
     tests/json_frontend_test.cc
     tests/pack_test.cc
     tests/part_resources_test.cc
+    tests/pip_delay_test.cc
     tests/xdc_test.cc
 )
 
