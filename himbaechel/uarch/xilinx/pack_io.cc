@@ -1455,6 +1455,25 @@ void XC7Packer::pack_iologic()
         }
     }
 
+    // An ILOGIC has one inverter for the pad's undelayed input, on its way to the
+    // IDDR or ISERDESE2 and to the fabric alike.  Vivado stops on the two at once
+    // too (DRC PDRC-158, "DINV uses more than one arc").
+    auto check_inverted_d = [&](CellInfo *ci, NetInfo *d) {
+        const bool inverts_d = bool_or_default(ci->params, id_IS_D_INVERTED, false);
+        if (!inverts_d)
+            return;
+        CellInfo *drv = d->driver.cell;
+        const bool comes_delayed = drv->type == id_IDELAYE2;
+        NetInfo *input = comes_delayed ? drv->getPort(id_IDATAIN) : d;
+        for (auto &usr : input->users) {
+            const bool needs_it_as_it_is = usr.cell != ci && usr.cell->type != id_IDELAYE2;
+            if (needs_it_as_it_is)
+                log_error("%s '%s' has IS_D_INVERTED, but its input also goes to '%s': the ILOGIC cannot invert it for "
+                          "one only\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), ctx->nameOf(usr.cell));
+        }
+    };
+
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
         if (ci->type == id_ODDR) {
@@ -1601,6 +1620,7 @@ void XC7Packer::pack_iologic()
             else
                 log_error("%s '%s' has D input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                           ctx->nameOf(ci), drv->type.c_str(ctx));
+            check_inverted_d(ci, d);
 
             SiteIndex il_site = get_ilogic_site(io_bel, ci);
 
@@ -1694,6 +1714,12 @@ void XC7Packer::pack_iologic()
                 else
                     log_error("%s '%s' has DDLY input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), drv->type.c_str(ctx));
+                // The delayed input does not pass the inverter, but D does when it
+                // is connected too.
+                NetInfo *undelayed = ci->getPort(id_D);
+                const bool d_is_connected_too = undelayed != nullptr && undelayed == drv->getPort(id_IDATAIN);
+                if (d_is_connected_too)
+                    check_inverted_d(ci, undelayed);
             } else if (iobdelay == "NONE") {
                 NetInfo *d = ci->getPort(id_D);
                 if (!d || !d->driver.cell)
@@ -1705,6 +1731,7 @@ void XC7Packer::pack_iologic()
                 else
                     log_error("%s '%s' has D input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), drv->type.c_str(ctx));
+                check_inverted_d(ci, d);
             } else {
                 log_error("%s '%s' has unsupported IOBDELAY value '%s'\n", ci->type.c_str(ctx), ctx->nameOf(ci),
                           iobdelay.c_str());

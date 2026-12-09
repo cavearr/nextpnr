@@ -244,6 +244,19 @@ TEST_F(XilinxFasmTest, a_tile_with_nothing_bound_writes_no_outmux)
     EXPECT_EQ(fasm.find(xil->tile_name(tile) + ".SLICEL_X0."), std::string::npos) << fasm;
 }
 
+// A delayed input on its way to the fabric doesn't pass the D inverter of its ILOGIC, and an IDDR in the same site may
+// have asked for it: the route must not write ZINV_D, which turns it off.
+TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alone)
+{
+    dict<PseudoPipKey, std::vector<std::string>> pp_config;
+    xlnx_build_pseudo_pip_config(ctx, pp_config);
+    for (std::string tile : {"LIOI3", "RIOI3", "RIOI"}) {
+        PseudoPipKey key{ctx->id(tile), ctx->id("IOI_ILOGIC0_O"), ctx->id(tile.substr(0, 4) + "_ILOGIC0_DDLY")};
+        ASSERT_EQ(pp_config.count(key), 1) << tile;
+        EXPECT_EQ(pp_config.at(key), std::vector<std::string>{"ILOGIC_Y0.IDELMUXE3.P0"}) << tile;
+    }
+}
+
 // An LVCMOS18 output at its default 12 mA on each side of a Virtex-7. The database of the right-hand banks has no
 // I12_I8 row, and fasm2frames refuses a line it does not have.
 class XilinxFasmVirtex7Test : public XilinxFasmTest
@@ -276,6 +289,96 @@ class XilinxFasmVirtex7Test : public XilinxFasmTest
         ctx->bindBel(pad_bel, pad, STRENGTH_LOCKED);
     }
 };
+
+// An LVCMOS18 input routed up to the D wire of its ILOGIC, and an IDDR there if asked.
+class XilinxFasmVirtex7InputTest : public XilinxFasmVirtex7Test
+{
+  protected:
+    void add_input(const std::string &pin, bool with_iddr = false, bool d_inverted = false)
+    {
+        BelId pad_bel = ctx->get_package_pin_bel(ctx->id(pin));
+        ASSERT_NE(pad_bel, BelId()) << pin;
+        NetInfo *pad_net = ctx->createNet(ctx->id(pin + "_pad"));
+        NetInfo *net = ctx->createNet(ctx->id(pin + "_in"));
+        CellInfo *ibuf = ctx->createCell(ctx->id(pin + "_ibuf"), id_IOB18_INBUF_DCIEN);
+        ibuf->addInput(id_PAD);
+        ibuf->connectPort(id_PAD, pad_net);
+        ibuf->addOutput(id_OUT);
+        ibuf->connectPort(id_OUT, net);
+        BelId ibuf_bel = xil->get_site_bel(xil->get_bel_site(pad_bel), ctx->id("IOB18.INBUF_DCIEN"));
+        ctx->bindBel(ibuf_bel, ibuf, STRENGTH_LOCKED);
+        CellInfo *pad = ctx->createCell(ctx->id(pin), id_PAD);
+        pad->addInout(id_PAD);
+        pad->connectPort(id_PAD, pad_net);
+        pad->attrs[id_IOSTANDARD] = std::string("LVCMOS18");
+        ctx->bindBel(pad_bel, pad, STRENGTH_LOCKED);
+
+        // Breadth first from the buffer to the ILOGIC's D wire, then on to its IFF
+        WireId source = ctx->getBelPinWire(ibuf_bel, id_OUT), d_wire;
+        BelId iff_bel;
+        dict<WireId, PipId> reached_by;
+        std::vector<WireId> queue{source};
+        for (size_t i = 0; i < queue.size() && i < 2000 && iff_bel == BelId(); i++) {
+            WireId wire = queue.at(i);
+            for (PipId pip : ctx->getPipsDownhill(wire)) {
+                WireId dst = ctx->getPipDstWire(pip);
+                const bool seen = dst == source || reached_by.count(dst) != 0;
+                if (seen)
+                    continue;
+                reached_by[dst] = pip;
+                queue.push_back(dst);
+                const std::string name = IdString(chip_wire_info(ctx->chip_info, dst).name).str(ctx);
+                const bool is_d_wire = d_wire == WireId() && name.find("IOI_ILOGIC") != std::string::npos &&
+                                       name.rfind("_D") == name.size() - 2;
+                if (is_d_wire)
+                    d_wire = dst;
+                for (BelPin bp : ctx->getWireBelPins(dst)) {
+                    const bool is_iff_d =
+                            bp.pin == id_D && ctx->getBelType(bp.bel).str(ctx).find("_IFF") != std::string::npos;
+                    if (is_iff_d)
+                        iff_bel = bp.bel;
+                }
+            }
+        }
+        ASSERT_NE(d_wire, WireId()) << pin;
+        ctx->bindWire(source, net, STRENGTH_LOCKED);
+        std::vector<PipId> route;
+        for (WireId wire = d_wire; wire != source; wire = ctx->getPipSrcWire(route.back()))
+            route.push_back(reached_by.at(wire));
+        for (auto it = route.rbegin(); it != route.rend(); ++it)
+            ctx->bindPip(*it, net, STRENGTH_LOCKED);
+
+        if (with_iddr) {
+            ASSERT_NE(iff_bel, BelId()) << pin;
+            CellInfo *iddr = ctx->createCell(ctx->id(pin + "_iddr"), id_ILOGICE3_IFF);
+            iddr->addInput(id_D);
+            iddr->connectPort(id_D, net);
+            iddr->params[id_IS_D_INVERTED] = Property(d_inverted ? 1 : 0, 1);
+            ctx->bindBel(iff_bel, iddr, STRENGTH_LOCKED);
+        }
+    }
+
+    bool has_line(const std::string &fasm, const std::string &line) const
+    {
+        return ("\n" + fasm).find("\n" + line + "\n") != std::string::npos;
+    }
+};
+
+// ZINV_D turns the D inverter of an ILOGIC off. A left-hand IDDR got it whatever its IS_D_INVERTED said, and on IOB_Y0
+// twice: IBUF_HP_BANK_GLUE is the same bit. AH28 and AF29 are the P pins of two LIOB18 tiles, AL30 the N pin of
+// a third.
+TEST_F(XilinxFasmVirtex7InputTest, an_iddr_gets_the_d_inversion_it_asks_for)
+{
+    add_input("AH28", true, true);
+    add_input("AF29", true, false);
+    add_input("AL30", true, true);
+    const std::string fasm = write_fasm();
+    for (const char *line : {"LIOI_X82Y54.ILOGIC_Y0.ZINV_D", "LIOB18_X81Y54.IOB_Y0.IBUF_HP_BANK_GLUE",
+                             "LIOI_TBYTETERM_X82Y66.ILOGIC_Y1.ZINV_D"})
+        EXPECT_FALSE(has_line(fasm, line)) << line << "\n" << fasm;
+    for (const char *line : {"LIOI_TBYTESRC_X82Y60.ILOGIC_Y0.ZINV_D", "LIOB18_X81Y60.IOB_Y0.IBUF_HP_BANK_GLUE"})
+        EXPECT_TRUE(has_line(fasm, line)) << line << "\n" << fasm;
+}
 
 TEST_F(XilinxFasmVirtex7Test, lvcmos18_at_12_ma_writes_only_rows_its_bank_has)
 {
