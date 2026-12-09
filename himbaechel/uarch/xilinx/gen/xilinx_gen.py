@@ -108,6 +108,26 @@ def timing_pip_classs(pip: xilinx_device.PIP):
 seen_pip_timings = set()
 seen_node_timings = set()
 
+# Without --timing or --timing-cal, the pip into or out of a site carries the delay X-Ray gives its site pin (the
+# tile type's site_pins), in place of the SITE_NULL stub: a LUT input costs from a few ps (A6) to hundreds (A1), and
+# Vivado counts that in the net's delay, not in the LUT's. A LUT route-through enters on an input pin, crosses the
+# 6-LUT (its stub arc) and leaves by the output pin.
+seen_site_pin_timings = set()
+def site_pin_timing(ch, pins, lut_arc=None):
+    lo = sum(int(pin.min_delay() * 1000) for pin in pins) # ps
+    hi = sum(int(pin.max_delay() * 1000) for pin in pins)
+    if lut_arc is not None:
+        lo, hi = lo + lut_arc.slow_min, hi + lut_arc.slow_max
+    name = f"SITE_PIN_d{lo}_{hi}"
+    if name not in seen_site_pin_timings:
+        ch.timing.set_pip_class("DEFAULT", name, delay=TimingValue(lo, hi))
+        seen_site_pin_timings.add(name)
+    return name
+
+def lut_stub_arc(ch):
+    """The stub arc of a LUT input to O6 (add_lut_timing)"""
+    return TimingValue(45, 124) if "xc7v" in ch.name else TimingValue(100, 125)
+
 # --- measured timing calibration (--timing-cal) ------------------------------
 # A JSON written by a fit of nextpnr's own pip delays to silicon (synthgui runs/2026-11-09-npcal/calfit.py):
 #   classes: {class: {rise: f, fall: f}}  scale factor on nextpnr's delay for pips into that wire class
@@ -329,6 +349,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
         site_key = (s.index << 8)
         if pin.tile_wire() is None:
             return None
+        # X-Ray's site pin delays, unless --timing or --timing-cal times the site
+        site_pins_timed = site_timing is None and TIMING_CAL is None
         # TODO: timing class
         if pin.dir() in ("OUTPUT", "BIDIR"):
             if s.primary.site_type() == "IPAD" and pn == "O":
@@ -339,7 +361,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             #     #    pip_type=NextpnrPipType.CONST_DRIVER)
             #     pass
             add_pip(lookup_site_wire(pin.site_wire()), pin.tile_wire().name(),
-                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else
+                    (site_pin_timing(ch, [pin]) if site_pins_timed else "SITE_NULL"))
         else:
             if s.site_type() in ("SLICEL", "SLICEM"):
                 # Add permuation pseudo-pips for LUT inputs
@@ -358,7 +381,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                             pip_config=pip_config,
                             site_key=(s.index << 8),
                             timing=site_timing.entrance(f"{swn[0]}{j}") if site_timing else
-                                (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
+                                (site_pin_timing(ch, [s.pin(f"{swn[0]}{j}")]) if site_pins_timed else
+                                (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
                     # Add LUT route-through pseudo-pip
                     rt_config = ("ABCDEFGH".index(swn[0]) << 8)
@@ -371,13 +395,15 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                             site_key=(s.index << 8),
                             # with --timing-cal a route-through on physical pin i costs a stage on that pin (LUTRT<i>)
                             timing=site_timing.route_through(swn[0], i) if site_timing else
-                                (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
+                                (site_pin_timing(ch, [pin, s.pin(f"{swn[0]}")], lut_stub_arc(ch)) if site_pins_timed else
+                                (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
 
                     return
 
             add_pip(pin.tile_wire().name(), lookup_site_wire(pin.site_wire()),
-                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else
+                    (site_pin_timing(ch, [pin]) if site_pins_timed else "SITE_NULL"))
 
     # TODO: ground/vcc
     tile_wire_count = len(tt.wires)
