@@ -854,6 +854,19 @@ class XilinxFasmDciTest : public ::testing::Test
     XilinxImpl *xil;
 };
 
+// The fast slew of an LVCMOS output depends on its drive strength. One row per standard was written, with the bits that
+// all its strengths have.
+using XilinxFasmHpTest = XilinxFasmDciTest;
+TEST_F(XilinxFasmHpTest, an_lvcmos_output_has_the_fast_slew_of_its_strength)
+{
+    CellInfo *pad = add_pad("Y13", "LVCMOS18", true, false);
+    pad->attrs[id_SLEW] = std::string("FAST");
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y63.IOB_Y0.LVCMOS18_I12.SLEW.FAST\n"), std::string::npos) << write_fasm();
+    pad->attrs[id_DRIVE] = std::string("8");
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y63.IOB_Y0.LVCMOS15_I16_LVCMOS18_I8_I16.SLEW.FAST\n"), std::string::npos)
+            << write_fasm();
+}
+
 // SSTL15_T_DCI on a bidirectional pad was written as SSTL15, with a warning: the termination of a DDR3 DQ was
 // missing and the bitstream built. Vivado sets three bits on the pad, two on the bank's HCLK_IOI, the bank's VRN
 // and VRP pads and six bits of CFG_CENTER_MID.
@@ -922,6 +935,28 @@ TEST_F(XilinxFasmDciTest, dci_on_an_output_writes_no_dci)
     EXPECT_NE(fasm.find("RIOB18_X73Y63.IOB_Y0.SSTL15.DRIVE.I_FIXED\n"), std::string::npos) << fasm;
     EXPECT_EQ(fasm.find("DCI"), std::string::npos) << fasm;
     EXPECT_EQ(fasm.find("VRP"), std::string::npos) << fasm;
+}
+
+// An LVCMOS output on IO_0 (U9) or IO_25 (V12) came out as LVCMOS18 at 12 mA, whatever its standard and its strength.
+TEST_F(XilinxFasmDciTest, an_lvcmos_output_on_a_sing_pad_has_its_own_drive_strength)
+{
+    add_pad("U9", "LVCMOS15", true, false)->attrs[id_DRIVE] = std::string("8");
+    add_pad("V12", "LVCMOS12", true, false)->attrs[id_DRIVE] = std::string("2");
+    const std::string fasm = write_fasm();
+    EXPECT_NE(fasm.find("RIOB18_SING_X73Y99.IOB_Y1.LVCMOS15.DRIVE.I8\n"), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find("RIOB18_SING_X73Y50.IOB_Y0.LVCMOS12.DRIVE.I2\n"), std::string::npos) << fasm;
+    EXPECT_EQ(fasm.find("I12_I16_I2_I4_I6_I8"), std::string::npos) << fasm;
+}
+
+// An HP bank has no LVCMOS12 at 12 mA, and no LVCMOS15 or LVCMOS18 over 16.
+TEST_F(XilinxFasmDciTest, an_lvcmos_output_with_a_drive_strength_its_standard_does_not_have_is_an_error)
+{
+    CellInfo *pad = add_pad("U9", "LVCMOS12", true, false);
+    pad->attrs[id_DRIVE] = std::string("12");
+    EXPECT_THROW(write_fasm(), log_execution_error_exception);
+    pad->attrs[id_IOSTANDARD] = std::string("LVCMOS18");
+    pad->attrs[id_DRIVE] = std::string("24");
+    EXPECT_THROW(write_fasm(), log_execution_error_exception);
 }
 
 // The VRN pin of a bank with DCI takes its reference resistor; a user I/O on it is an error, as in Vivado.

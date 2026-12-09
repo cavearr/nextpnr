@@ -1130,6 +1130,18 @@ struct FasmBackend
         }
     }
 
+    // The fast slew of an LVCMOS output of a right-hand HP bank, which depends on its drive strength.
+    static std::string hp_lvcmos_fast_slew_row(const std::string &iostandard, int drive)
+    {
+        const std::string name = iostandard + "_I" + std::to_string(drive);
+        const bool is_4_or_6_ma = drive == 4 || (drive == 6 && iostandard != "LVCMOS18");
+        const bool is_strong = name == "LVCMOS15_I16" || name == "LVCMOS18_I8" || name == "LVCMOS18_I16";
+        const std::string row = is_4_or_6_ma ? "LVCMOS12_I4_I6_LVCMOS15_I4_I6_LVCMOS18_I4"
+                                : is_strong  ? "LVCMOS15_I16_LVCMOS18_I8_I16"
+                                             : name;
+        return row + ".SLEW.FAST";
+    }
+
     struct BankIoConfig
     {
         bool stepdown = false;
@@ -1454,10 +1466,11 @@ struct FasmBackend
             // LVCMOS18 at 12 mA exactly, so every other LVCMOS18 strength and
             // every LVCMOS15 one came out as that one; the LVCMOS12 one is
             // none of its four.  Measured on Vivado bitstreams of every
-            // strength, with the same codes on z030, z100 and k160.  Virtex-7
-            // keeps the old rows: the 485T is outside the Vivado licence these
-            // were measured with.
-            const bool drive_has_own_row = is_riob18 && !is_sing && is_low_volt_lvcmos && !device_is_virtex7();
+            // strength, with the same codes on z030, z100 and k160, and on the
+            // SING pads (IO_0, IO_25) as on the others.  Virtex-7 keeps the old
+            // rows: the 485T is outside the Vivado licence these were measured
+            // with.
+            const bool drive_has_own_row = is_riob18 && is_low_volt_lvcmos && !device_is_virtex7();
             // Except for LVCMOS15 at 12 mA (a DDR3 reset), the one LVCMOS15 code
             // seen in a Vivado bitstream of the 485T.  Its database has the row
             // on both sides, SING tiles too.
@@ -1469,9 +1482,15 @@ struct FasmBackend
                 write_bit(hr_rows->drive);
             else if (iostandard == "SSTL135")
                 write_bit("SSTL135.DRIVE.I_FIXED");
-            else if (drive_has_own_row)
+            else if (drive_has_own_row) {
+                const bool is_2_to_8_ma = drive == 2 || drive == 4 || drive == 6 || drive == 8;
+                const bool is_12_or_16_ma = iostandard != "LVCMOS12" && (drive == 12 || drive == 16);
+                const bool drive_exists = is_2_to_8_ma || is_12_or_16_ma;
+                if (!drive_exists)
+                    log_error("'%s': %s has no drive strength of %d mA on a high performance bank\n",
+                              pad->name.c_str(ctx), iostandard.c_str(), drive);
                 write_bit(iostandard + ".DRIVE.I" + std::to_string(drive));
-            else if (is_virtex7_lvcmos15_12ma)
+            } else if (is_virtex7_lvcmos15_12ma)
                 write_bit("LVCMOS15.DRIVE.I12");
             else if (is_hp_bank) {
                 if (is_lvcmos15_or_18) {
@@ -1576,7 +1595,9 @@ struct FasmBackend
                 const bool has_slew = iostandard != "LVDS_25" && iostandard != "TMDS_33" && iostandard != "BLVDS_25";
                 if (has_slew)
                     write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW.SLOW");
-            } else if (is_hp_bank)
+            } else if (drive_has_own_row)
+                write_bit(hp_lvcmos_fast_slew_row(iostandard, drive));
+            else if (is_hp_bank)
                 write_bit(iostandard + ".SLEW.FAST");
             else if (has_hr_rows)
                 write_bit(hr_rows->fast_slew);
