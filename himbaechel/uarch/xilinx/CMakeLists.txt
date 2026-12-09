@@ -35,6 +35,7 @@ set(TEST_SOURCES
     tests/pack_test.cc
     tests/part_resources_test.cc
     tests/pip_delay_test.cc
+    tests/site_pin_delay_test.cc
     tests/xdc_test.cc
 )
 
