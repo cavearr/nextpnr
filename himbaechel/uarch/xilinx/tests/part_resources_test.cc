@@ -24,7 +24,9 @@
 #include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
+#include "log.h"
 #include "nextpnr.h"
+#include "uarch/xilinx/pack.h"
 #include "uarch/xilinx/xilinx.h"
 #define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
 #include "himbaechel_constids.h"
@@ -93,6 +95,121 @@ TEST_F(XilinxPartResourcesTest, csg324_counts_its_bonded_io)
         // every IDELAY counts, bonded or not, as in Vivado
         EXPECT_EQ(n[id_IDELAYE2], 250) << device;
     }
+}
+
+// The LUT limit of a part counts LUTs, and the packer puts two cells in one LUT.
+// Each test is a design of exactly the 20800 LUTs of an xc7a35t, in more cells.
+class XilinxLutLimitTest : public ::testing::Test
+{
+  protected:
+    virtual void SetUp()
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7a35tcsg324-1";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = static_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    virtual void TearDown() { delete ctx; }
+
+    CellInfo *add_lut() { return ctx->createCell(ctx->idf("lut%d", lut_count++), id_SLICE_LUTX); }
+
+    NetInfo *add_net() { return ctx->createNet(ctx->idf("net%d", net_count++)); }
+
+    void expect_the_part_is_full()
+    {
+        EXPECT_NO_THROW(xil->check_part_limits());
+        add_lut();
+        EXPECT_THROW(xil->check_part_limits(), log_execution_error_exception);
+    }
+
+    ArchArgs chipArgs;
+    Context *ctx;
+    XilinxImpl *xil;
+    int lut_count = 0, net_count = 0;
+};
+
+TEST_F(XilinxLutLimitTest, a_lut_on_its_own_is_one_lut)
+{
+    for (int i = 0; i < 20800; i++)
+        add_lut();
+    expect_the_part_is_full();
+}
+
+// A RAM32M is eight cells in the four LUTs of a slice.
+TEST_F(XilinxLutLimitTest, a_ram32m_is_four_luts)
+{
+    for (int i = 0; i < 5200; i++)
+        ctx->createCell(ctx->idf("ram%d", i), id_RAM32M);
+    XC7Packer p(ctx, xil);
+    p.pack_dram();
+    ASSERT_EQ(ctx->cells.size(), 41600u);
+    expect_the_part_is_full();
+}
+
+// A carry bit is the LUT of its S and the LUT of its DI, in one LUT.
+TEST_F(XilinxLutLimitTest, a_carry_bit_is_one_lut)
+{
+    for (int i = 0; i < 5200; i++) {
+        CellInfo *carry = ctx->createCell(ctx->idf("carry%d", i), id_CARRY4);
+        for (auto port : {id_CI, id_CYINIT})
+            carry->addInput(port);
+        for (int z = 0; z < 4; z++) {
+            for (IdString port : {ctx->idf("S[%d]", z), ctx->idf("DI[%d]", z)}) {
+                carry->addInput(port);
+                carry->connectPort(port, add_net());
+            }
+            carry->addOutput(ctx->idf("O[%d]", z));
+            carry->connectPort(ctx->idf("O[%d]", z), add_net());
+            carry->addOutput(ctx->idf("CO[%d]", z));
+        }
+    }
+    XC7Packer p(ctx, xil);
+    p.pack_carries();
+    p.pack_luts();
+    ASSERT_EQ(ctx->cells.size(), 5200u + 41600u);
+    expect_the_part_is_full();
+}
+
+// A LUT6_2 is the LUT of its O6 and the LUT of its O5, in one LUT.
+TEST_F(XilinxLutLimitTest, a_lut6_2_is_one_lut)
+{
+    for (int i = 0; i < 20800; i++) {
+        CellInfo *lut = ctx->createCell(ctx->idf("pair%d", i), id_LUT6_2);
+        for (auto port : {id_O5, id_O6}) {
+            lut->addOutput(port);
+            lut->connectPort(port, add_net());
+        }
+    }
+    XC7Packer p(ctx, xil);
+    auto pairs = p.split_lut6_2();
+    p.pack_luts();
+    p.constrain_lut6_2_pairs(pairs);
+    ASSERT_EQ(ctx->cells.size(), 41600u);
+    expect_the_part_is_full();
+}
+
+// Once placed, two cells in one LUT are one LUT, whoever put them there.
+TEST_F(XilinxLutLimitTest, two_cells_placed_in_a_lut_are_one_lut)
+{
+    for (int i = 0; i < 20799; i++)
+        add_lut();
+    BelId lut6, lut5;
+    for (BelId bel : ctx->getBels()) {
+        const bool first_lut6 = lut6 == BelId() && xil->is_logic_tile(bel) && ctx->getBelType(bel) == id_SLICE_LUTX;
+        if (first_lut6)
+            lut6 = bel;
+    }
+    ASSERT_NE(lut6, BelId());
+    Loc loc = ctx->getBelLocation(lut6);
+    lut6 = ctx->getBelByLocation(Loc(loc.x, loc.y, (loc.z & ~0xF) | BEL_6LUT));
+    lut5 = ctx->getBelByLocation(Loc(loc.x, loc.y, (loc.z & ~0xF) | BEL_5LUT));
+    ASSERT_NE(lut5, BelId());
+    ctx->bindBel(lut6, add_lut(), STRENGTH_LOCKED);
+    ctx->bindBel(lut5, add_lut(), STRENGTH_LOCKED);
+    expect_the_part_is_full();
 }
 
 // The JSON report is what apio reads. Cells on a type whose bels are all
