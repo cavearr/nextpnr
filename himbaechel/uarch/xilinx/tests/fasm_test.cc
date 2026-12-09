@@ -512,6 +512,23 @@ class XilinxFasmVrefTest : public ::testing::Test
     XilinxImpl *xil = nullptr;
 };
 
+// IBUF_LOW_PWR FALSE was ignored on an HR pair. A15 and A16 are the P and N pins of a pair of bank 15.
+TEST_F(XilinxFasmVrefTest, an_hr_pair_without_ibuf_low_pwr)
+{
+    open_device("xc7a50tcsg324-1");
+    for (const char *pin : {"A15", "A16"})
+        add_pad(pin, "LVDS_25", false, true);
+    auto written = [&](const char *value) {
+        for (const char *pin : {"A15", "A16"})
+            ctx->cells.at(ctx->id(pin))->attrs[ctx->id("IBUF_LOW_PWR")] = std::string(value);
+        std::stringstream fasm;
+        xil->write_fasm(fasm);
+        return fasm.str().find("LIOB33_X0Y83.DIFF.ZIBUF_LOW_PWR\n") != std::string::npos;
+    };
+    EXPECT_TRUE(written("FALSE"));
+    EXPECT_FALSE(written("TRUE"));
+}
+
 // B13 and A11 are in bank 15, C7 in bank 35. Every bank got V_675_MV: 75 mV under the reference of a 1.5 V DDR3.
 TEST_F(XilinxFasmVrefTest, an_hr_bank_gets_the_vref_of_its_standard)
 {
@@ -859,6 +876,22 @@ TEST_F(XilinxFasmDciTest, t_dci_on_an_input_is_an_error)
     log_streams.pop_back();
     EXPECT_EQ(errors.str(), "ERROR: 'Y13' is an input but has IO standard SSTL15_T_DCI, which only supports "
                             "bidirectional ports\n");
+}
+
+// IBUF_LOW_PWR FALSE was ignored on a single-ended input. Y13 is IOB_Y0 of its tile and AA7 the IOB_Y1 of another.
+TEST_F(XilinxFasmDciTest, a_single_ended_input_without_ibuf_low_pwr)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    CellInfo *input = add_pad("Y13", "SSTL15", false, true);
+    CellInfo *bidirectional = add_pad("AA7", "SSTL15", true, true);
+    EXPECT_EQ(write_fasm().find("ZIBUF_LOW_PWR"), std::string::npos) << write_fasm();
+    for (CellInfo *pad : {input, bidirectional})
+        pad->attrs[ibuf_low_pwr] = std::string("TRUE");
+    EXPECT_EQ(write_fasm().find("ZIBUF_LOW_PWR"), std::string::npos) << write_fasm();
+    for (CellInfo *pad : {input, bidirectional})
+        pad->attrs[ibuf_low_pwr] = std::string("FALSE");
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y63.IOB_Y0.ZIBUF_LOW_PWR\n"), std::string::npos) << write_fasm();
+    EXPECT_NE(write_fasm().find("RIOB18_X73Y83.IOB_Y1.ZIBUF_LOW_PWR\n"), std::string::npos) << write_fasm();
 }
 
 // A class I _DCI standard terminates an input only. On an output Vivado writes it as the plain standard and sets

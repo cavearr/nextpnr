@@ -545,8 +545,30 @@ void XC7Packer::pack_io()
     flush_cells();
     pool<BelId> used_io_bels;
     dict<std::string, std::string> io_bel_owner; // bel name -> IO cell name
+    // The XDC may set IBUF_LOW_PWR on either port of a pair, as it may IOSTANDARD (below), and wins over the parameter
+    // of the buffer, in Vivado too. Compared as text: a new id here would shift every later one.
+    pool<IdString> low_pwr_from_xdc; // names of the buffers
+    for (auto &iob : pad_and_buf) {
+        CellInfo *pad = iob.first, *buf = iob.second.cell;
+        for (auto &attr : pad->attrs) {
+            const bool is_ibuf_low_pwr = attr.first.str(ctx) == "IBUF_LOW_PWR";
+            if (!is_ibuf_low_pwr)
+                continue;
+            const bool ports_differ = low_pwr_from_xdc.count(buf->name) && buf->params.at(attr.first) != attr.second;
+            if (ports_differ)
+                log_error("%s '%s': its two ports have different values of IBUF_LOW_PWR\n", buf->type.c_str(ctx),
+                          ctx->nameOf(buf));
+            buf->params[attr.first] = attr.second;
+            low_pwr_from_xdc.insert(buf->name);
+        }
+    }
     for (auto &iob : pad_and_buf) {
         CellInfo *pad = iob.first;
+        for (auto &param : iob.second.cell->params) {
+            const bool is_ibuf_low_pwr = param.first.str(ctx) == "IBUF_LOW_PWR";
+            if (is_ibuf_low_pwr)
+                pad->attrs[param.first] = param.second;
+        }
         // Process location constraints
         if (pad->attrs.count(id_PACKAGE_PIN)) {
             // Copy first: inserting LOC can reallocate the dict that the reference points into.

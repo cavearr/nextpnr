@@ -1734,6 +1734,12 @@ struct FasmBackend
 
                     if (!is_riob18 && pad->attrs.count(id_IN_TERM))
                         write_bit("IN_TERM." + pad->attrs.at(id_IN_TERM).as_string());
+
+                    // IBUF_LOW_PWR, which pack_io() leaves on the pad
+                    const bool is_low_power = boolstr_or_default(pad->attrs, ctx->id("IBUF_LOW_PWR"), true);
+                    const bool high_performance_receiver = !is_low_power && !device_is_virtex7();
+                    if (high_performance_receiver)
+                        write_bit("ZIBUF_LOW_PWR");
                 }
 
                 // The two halves share this bit, with opposite polarity, so
@@ -1854,6 +1860,17 @@ struct FasmBackend
 
                 if (pad->attrs.count(id_IN_TERM))
                     write_bit("IN_TERM." + pad->attrs.at(id_IN_TERM).as_string());
+
+                // IBUF_LOW_PWR FALSE, which pack_io() leaves on the pad: one feature for the two halves of an HR pair
+                const bool is_hr_master_half = !is_hp_bank && is_master_half;
+                const bool is_low_power = boolstr_or_default(pad->attrs, ctx->id("IBUF_LOW_PWR"), true);
+                const bool high_performance_hr_pair = is_hr_master_half && !is_low_power;
+                if (high_performance_hr_pair) {
+                    std::string saved = fasm_ctx.back();
+                    fasm_ctx.back() = "DIFF";
+                    write_bit("ZIBUF_LOW_PWR");
+                    fasm_ctx.back() = saved;
+                }
             }
 
             // IN_ONLY
