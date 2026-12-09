@@ -60,6 +60,12 @@
 # makes the startup wait for DCI to match in a design that uses DCI
 # (openXC7/prjxray#135), which no entry does.
 #
+# 9999f883 moves on from ef8a11c0 for them again: fasm2frames no longer adds
+# bits of its own to an HP pad (openXC7/prjxray#137).  Nine entries lose some:
+# litex-ddr-qmtech-kintex7, vc707-bram, vc707-dsp, vc707-hp-diffio,
+# vc707-idelay, vc707-mmcm, vc707-multibufg, vc707-litex-linux-1gb and
+# vc707-litex-linux-smp.
+#
 # WHAT IS CHECKED
 #
 # Per-register equivalence, with lvs_equiv: the bitstream is read back into a
@@ -161,13 +167,12 @@ env:
   # Pinned to make the gate reproducible: the chipdb is generated from
   # prjxray-db and the frames from prjxray's fasm2frames, so a moving
   # database or tool revision would change what is measured.
-  # c3834762 (master, 2026-12-07) has the DCI rows of kintex7 and zynq7
-  # (prjxray-db#54), the HP DIFF_TERM of zynq7 (#55) and, for virtex7, the drive
-  # rows of the IO_25 pads (#56) and LVCMOS15 at 12 mA (#57).
-  PRJXRAY_DB_REV: c38347627777af86cf0c12480b972e58924af323
-  # virtex7-capable fasm2frames, used for every family; what ef8a11c0 (master,
-  # 2026-12-07) changes is in the header
-  PRJXRAY_REV: ef8a11c0083e8fbfab020b6d4e7f0114659f6d9d
+  # 837a9631 has ILOGIC ZINV_D in the right-hand tiles of virtex7, the fast slew
+  # of HP LVCMOS outputs in kintex7 and zynq7, and the N half of a TMDS_33 input.
+  PRJXRAY_DB_REV: 837a9631e18f0ee28bd90036653787da19308bfb
+  # virtex7-capable fasm2frames, used for every family; what 9999f883 changes
+  # is in the header
+  PRJXRAY_REV: 9999f883874b620a5d33aa3791bfe102a618b632
   # demo-projects commit carrying the five pre-synthesized .json netlists
   # (yosys 0.67 synthesis outputs; the gate reuses them, no yosys needed
   # for those entries)
