@@ -776,6 +776,25 @@ TEST_F(XilinxFasmXadcTest, init_given_as_a_string_is_an_error)
     EXPECT_THROW(write_fasm(), log_execution_error_exception);
 }
 
+// DIFF_TERM of a bidirectional LVDS_25 pair, which fasm2frames stopped on: Vivado writes the pair as it does without
+// DIFF_TERM. A15 and A16 are the P and N pins of a pair of bank 15.
+TEST_F(XilinxFasmVrefTest, diff_term_is_written_for_an_lvds25_input_and_not_for_a_bidirectional_pair)
+{
+    for (const bool drives : {false, true}) {
+        open_device("xc7a50tcsg324-1");
+        for (const char *pin : {"A15", "A16"}) {
+            add_pad(pin, "LVDS_25", drives, true);
+            ctx->cells.at(ctx->id(pin))->attrs[id_DIFF_TERM] = std::string("TRUE");
+        }
+        std::stringstream fasm;
+        xil->write_fasm(fasm);
+        const bool is_written = fasm.str().find("LIOB33_X0Y83.IOB_Y0.LVDS_25.DIFF_TERM\n") != std::string::npos;
+        EXPECT_EQ(is_written, !drives) << fasm.str();
+        // The N half never has it.
+        EXPECT_EQ(fasm.str().find("LIOB33_X0Y83.IOB_Y1.LVDS_25.DIFF_TERM"), std::string::npos) << fasm.str();
+    }
+}
+
 // DCI on a right-hand HP bank of a Kintex-7: pads bound to the bels pack_io gives them, an output buffer driving the
 // pad and an input buffer reading it, as an IOBUF leaves them. The names are the xc7k160tffg676 sites and tiles the
 // bits were measured on with Vivado: Y13 is IOB_X1Y64 (IOB_Y0 of RIOB18_X73Y63, bank 33), whose bank has its VRP on

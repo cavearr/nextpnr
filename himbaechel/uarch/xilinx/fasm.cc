@@ -1855,7 +1855,8 @@ struct FasmBackend
                     const bool emit_diff_term =
                             is_lvds25 && is_master_half && pad_inbuf_property(pad, id_DIFF_TERM, false);
                     if (emit_diff_term)
-                        write_bit("LVDS_25.DIFF_TERM");
+                        // The driver of a bidirectional pair sets these bits, and the row clears another of its bits.
+                        write_bit("LVDS_25.DIFF_TERM", !is_output);
                 }
 
                 if (pad->attrs.count(id_IN_TERM))
