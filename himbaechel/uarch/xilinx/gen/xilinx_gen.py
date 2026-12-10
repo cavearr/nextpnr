@@ -535,15 +535,18 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             forward = pip_timing_class(dst)
             backward = pip_timing_class(src) if pip.is_bidi() else forward
         rt = PIP_CFG_ROUTETHRU if pip.is_route_thru() else 0
-        # Route-thru pips are not tile config bits at all (they borrow a site
-        # bel), so the segbits/ppips test does not apply to them.
-        fwd_nb = 0 if rt else (
-            0 if pip_has_bits(tile_type, dst, src) else PIP_CFG_NO_BITS)
+        # A route-thru pip borrows a site bel, and the FASM writer configures
+        # it from its own table (fasm.cc, xlnx_build_pseudo_pip_config).  One
+        # that is in neither that table nor the database comes out as a plain
+        # pip feature that fasm2frames refuses (the IDELAY's IDATAIN to
+        # DATAOUT, the OLOGIC's D1 and OQ to OFB), so a route-thru takes the
+        # segbits/ppips test like any other pip: is_pip_unavail keeps the
+        # flagged ones the table knows and rejects the rest.
+        fwd_nb = 0 if pip_has_bits(tile_type, dst, src) else PIP_CFG_NO_BITS
         add_pip(src, dst, pip_class=PipClass.TILE_ROUTING, timing=forward,
             pip_config=rt | fwd_nb)
         if pip.is_bidi():
-            rev_nb = 0 if rt else (
-                0 if pip_has_bits(tile_type, src, dst) else PIP_CFG_NO_BITS)
+            rev_nb = 0 if pip_has_bits(tile_type, src, dst) else PIP_CFG_NO_BITS
             add_pip(dst, src, pip_class=PipClass.TILE_ROUTING, timing=backward,
                 pip_config=rt | rev_nb)
 
