@@ -125,8 +125,15 @@ def site_pin_timing(ch, pins, lut_arc=None):
     return name
 
 def lut_stub_arc(ch):
-    """The stub arc of a LUT input to O6 (add_lut_timing)"""
-    return TimingValue(45, 124) if "xc7v" in ch.name else TimingValue(100, 125)
+    """The arc of a LUT input to O6 (add_lut_timing)"""
+    if "xc7v" in ch.name: return TimingValue(45, 124)
+    return KINTEX7_LUT_ARC if "xc7k" in ch.name else TimingValue(100, 125)
+
+# X-Ray has no timings/ for kintex7, and the 100/125 ps stub of the other families is the artix7 -1 figure (124 ps in
+# its slicel.sdf). Vivado's write_sdf gives every input of a LUT6 on an xc7k70t-2, the grade of X-Ray's kintex7
+# interconnect delays, 36 to 43 ps in the slow corner (53 ps on a -1), and up to 55 ps for a LUT5.
+KINTEX7_LUT_ARC = TimingValue(36, 43)
+KINTEX7_LUT5_ARC = TimingValue(36, 55)
 
 # --- measured timing calibration (--timing-cal) ------------------------------
 # A JSON written by a fit of nextpnr's own pip delays to silicon (synthgui runs/2026-11-09-npcal/calfit.py):
@@ -961,9 +968,11 @@ def main():
         # (docs/extracted-timing.md): nextpnr's generic guesses of 0.30 ns
         # clk->Q and 0.20 ns FF hold measured as low by 3x and 2x respectively
         # against Vivado's own probed paths.
-        lut_delay = TimingValue(45, 124) if is_virtex7 else None
+        is_kintex7 = "xc7k" in args.device
+        lut_delay = TimingValue(45, 124) if is_virtex7 else (KINTEX7_LUT_ARC if is_kintex7 else None)
+        lut5_delay = KINTEX7_LUT5_ARC if is_kintex7 else lut_delay
         if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
-            lut_delay = TimingValue(LUT_CAL_BASE, LUT_CAL_BASE)  # the pin-dependent part is on the permutation pips
+            lut_delay = lut5_delay = TimingValue(LUT_CAL_BASE, LUT_CAL_BASE)  # the pin-dependent part is on the permutation pips
         ff_d_setup = TimingValue(34) if is_virtex7 else TimingValue(100, 100)
         ff_d_hold = TimingValue(87) if is_virtex7 else TimingValue(200, 200)
         ff_clk_q = TimingValue(100, 303) if is_virtex7 else TimingValue(300, 350)
@@ -973,7 +982,7 @@ def main():
         def add_lut_timing(lut):
             for i in range(1, 6+1):
                 lut.add_comb_arc(f"A{i}", "O6", lut_delay or TimingValue(100, 125))
-                if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut_delay or TimingValue(120, 150))
+                if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut5_delay or TimingValue(120, 150))
             for i in range(1, 8+1):
                 lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, cal_pair("setup", "WA", TimingValue(100, 500)),
                     cal_pair("hold", "WA", TimingValue(100, 200)))

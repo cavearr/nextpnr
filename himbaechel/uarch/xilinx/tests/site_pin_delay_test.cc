@@ -91,3 +91,39 @@ TEST_F(XilinxSitePinDelayTest, lut_input_pips_carry_the_physical_pin_delay)
     EXPECT_GT(into_a1.at(1), into_a1.at(5));
     EXPECT_GT(into_a1.at(5), into_a6.at(6));
 }
+
+// A kintex7 LUT is three times faster than the artix7 one the 100/125 ps stub comes from: Vivado gives every input of a
+// LUT6 on an xc7k70t-2 43 ps in the slow corner.
+class XilinxKintex7LutArcTest : public XilinxSitePinDelayTest
+{
+  protected:
+    void SetUp() override
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7k160tffg676-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+    }
+};
+
+TEST_F(XilinxKintex7LutArcTest, a_lut_arc_is_the_kintex7_one)
+{
+    ASSERT_NE(ctx->speed_grade, nullptr);
+    int arcs_to_o6 = 0;
+    for (const auto &cell_type : ctx->speed_grade->cell_types) {
+        const bool is_lut = IdString(cell_type.type_variant) == id_SLICE_LUTX;
+        if (!is_lut)
+            continue;
+        for (const auto &pin : cell_type.pins) {
+            const bool is_o6 = IdString(pin.pin) == id_O6;
+            if (!is_o6)
+                continue;
+            for (const auto &arc : pin.comb_arcs) {
+                EXPECT_EQ(arc.delay.slow_max, 43);
+                arcs_to_o6++;
+            }
+        }
+    }
+    EXPECT_EQ(arcs_to_o6, 6);
+}
