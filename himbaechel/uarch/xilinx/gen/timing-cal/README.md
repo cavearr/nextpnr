@@ -27,6 +27,8 @@ This is the VC707 (xc7vx485t-2). It is the 2026-11-09 fit of nextpnr's pip delay
 
 In the `dsp48e1` table only A->P and B->P are read off Vivado; the other entries are estimates from the -2 data sheet's ratios. These are typical delays of one part, for steering place and route, not for timing sign-off.
 
+**Not fitted again (2026-12-10).** Like the first fit of the xc7a50t-1 file below, this one was made against the STA of the time: no load term in the reported delays, and a node's resistance and capacitance read in each other's place. With both fixed, its `classes`, `per_use` and `lut_pin` over-correct, as the xc7a50t-1 entries did before they were fitted again: a chipdb built with this file reports longer delays and a lower Fmax than it did. Fitting it again takes Vivado's interconnect delay per connection on a route of an xc7vx485t-2 (step 1 of the method below), on a Vivado licensed for that part.
+
 ## xc7a50t-1.slow.cal.json
 
 This is the Artix-7 xc7a50t-1 (Sonata board). The aim is consistency: on the same routed design, nextpnr's post-route STA should report what Vivado's slow corner reports for the json2dcp conversion of that route, endpoint by endpoint and above all on the worst path. Where the two cannot agree exactly, nextpnr comes out slightly high, never low. Setup, hold and clock-to-out stay at Vivado's library or measured values; only the routing parameters are fitted, so this is not margin added on top.
