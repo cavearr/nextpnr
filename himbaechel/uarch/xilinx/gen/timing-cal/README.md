@@ -59,3 +59,14 @@ On every route, the worst endpoint is the same in both tools.
 - The fast-corner (rise, min) figures of the wire classes, LUT pins and FAN/BYP are estimated from the VC707 ratio. They are not measured.
 
 As with the VC707 file, these are typical delays of one part, for steering place and route, not for timing sign-off.
+
+**Routing entries fitted again (2026-12-10).** The method and the table above are those of the first fit, made against the STA of the time: no load term in the reported delays, and a node's resistance and capacitance read in each other's place. With both fixed, those `classes`, `per_use` and `lut_pin` over-correct. They were fitted again by step 1 alone (least squares with no negative coefficient on the per-connection decomposition), against Vivado 2026.1's interconnect delay per connection on Vivado's own route of a two-core picorv32 on xc7a50tfgg484-1 (20,394 connections). Step 2 needs json2dcp conversions of nextpnr's routes and was not repeated; the other entries are untouched.
+
+Per connection, nextpnr against Vivado's interconnect delay (the LUT's own arc, which `lut_pin` carries on the pip into the LUT, taken off):
+
+| route | earlier entries | fitted again |
+|---|---|---|
+| xc7a50tfgg484-1 (fitted) | 340 ps RMS, +265 ps, 24% | 35 ps RMS, +6 ps, 3.7% |
+| xc7a50tcsg324 timed as a -1 (held out) | 347 ps RMS, +278 ps, 25% | 36 ps RMS, +8 ps, 3.9% |
+
+The wire classes come back to about 1: `sgl` 1.31 to 1.00, `dbl` 1.33 to 1.00, `quad` 1.45 to 1.02, `hex` 1.32 to 1.01.
