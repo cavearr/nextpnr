@@ -499,7 +499,10 @@ jobs:
           # RAMB36 with contents (a 60-bit core memory and a 1 MB disk), the
           # most in the gate.  Its flags are the ones the board build used;
           # congestion spreading and timing-driven rip-up measured better on
-          # it than the gate default.  About 80 minutes of P&R on a desktop.
+          # it than the gate default.  Its XDC sets clk_sys a target of
+          # 43 MHz, what nextpnr reports for its route: --tmg-ripup does not
+          # end while an arc misses its target.  About 80 minutes of P&R on
+          # a desktop.
           - name: vc707-cdc6000
             tier: stretch
             source: netlist
