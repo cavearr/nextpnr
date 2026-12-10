@@ -1164,6 +1164,9 @@ void XilinxImpl::close_routed_tiles()
 
 void XilinxImpl::prePlace()
 {
+    // set_clock_groups, set_false_path: here, not in pack(), because a cell has its timing class (which ports are a
+    // register's, and their clock) only once assignArchInfo() has run after packing
+    apply_clock_exceptions();
     // After apply_holdbufs(): its buffers are LUT cells too.
     apply_holdbufs();
     check_part_limits();
