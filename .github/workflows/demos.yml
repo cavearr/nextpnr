@@ -616,8 +616,8 @@ jobs:
             die: xc7vx485t
             timeout: 300
             pnr_flags: --placer-heap-timingweight 100 --placer-heap-congestion-spread -o delay-matrix=$EX/delay-matrix-xc7vx485t.txt
-            fom_max_worst: 5730
-            fom_max_p95: 5030
+            fom_max_worst: 7240
+            fom_max_p95: 6400
 
           # The lowRISC Sonata's Linux SoC: dual-core VexRiscv-SMP with a
           # shared FPU, 64 KiB I-caches and HyperRAM, on an xc7a50t.  It is
@@ -1040,9 +1040,14 @@ jobs:
       # Placement quality, for an entry whose failure on the board was its
       # block RAM placement rather than anything nextpnr reports.  The score
       # (bram_fom.py) is each block RAM's worst estimated read path to the
-      # registers it feeds.  The worst score is the test: every placement that
-      # read its ROM on the board scored 5625 ps or less, the two that did not
-      # 5881 and 6591 (60 ps block RAM clock pin), and the limit sits between; the p95 limit is a backstop.  It also insists that the
+      # registers it feeds.  The worst score is the test: with the delay
+      # matrix of the time, every placement that read its ROM on the board
+      # scored 5625 ps or less, the two that did not 5881 and 6591 (60 ps
+      # block RAM clock pin), and the limit sat between, at 5730, with 5030 on
+      # the p95 as a backstop.  The entry's limits are those two carried over
+      # to the matrix measured again, which prices long routes higher (the
+      # example's README has the figures); the board placements were not
+      # scored with it.  It also insists that the
       # clock-tree model and the block RAM pass ran, since a run without them
       # is the configuration that failed.
       - name: Block RAM placement figure of merit
