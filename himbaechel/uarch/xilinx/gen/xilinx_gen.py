@@ -712,6 +712,41 @@ def import_bram_timings(timing, sdf, device):
                 if entry.to_pin == "DOBDOU": import_bus_clkq(bram36, "DOBDO", 32, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
                 if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram36, "DOPBDOP", 4, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
 
+def add_speed_grades(ch, family, die):
+    """X-Ray's delays are those of one speed grade per family, the grade of the part its fuzzers ran on. On another
+    grade Vivado times the same route by a nearly constant factor (speed-grades.json: per family, X-Ray's grade and
+    the factor of every other grade measured). Each grade in that file gets its own tables in the chipdb, DEFAULT's
+    with every delay and resistance scaled; the part's suffix picks them (XilinxImpl::init), and a grade without a
+    row keeps DEFAULT, as before. A die of another fabric than the one the family's delays were measured on has
+    its own factors ("dies": the xc7z030 and up are kintex7 fabric, and zynq7's delays are an xc7z010's)."""
+    import json
+    with open(path.join(path.dirname(__file__), "speed-grades.json")) as f:
+        of_family = json.load(f).get(family, {})
+    grades = of_family.get("dies", {}).get(die, of_family).get("grades", {})
+    default = ch.timing.get_speed_grade("DEFAULT")
+    def scaled(v, k):
+        tv = TimingValue()
+        tv.fast_min, tv.fast_max = int(round(v.fast_min * k)), int(round(v.fast_max * k))
+        tv.slow_min, tv.slow_max = int(round(v.slow_min * k)), int(round(v.slow_max * k))
+        return tv
+    for grade, k in sorted(grades.items()):
+        sg = SpeedGrade(name=ch.strs.id(grade))
+        # delay = own delay + R*C: scaling the resistances scales every RC term with the grade
+        sg.pip_classes = [PipTiming(int_delay=scaled(p.int_delay, k), in_cap=p.in_cap, out_res=scaled(p.out_res, k), flags=p.flags)
+                          for p in default.pip_classes]
+        sg.node_classes = [NodeTiming(res=scaled(n.res, k), cap=n.cap, delay=scaled(n.delay, k)) for n in default.node_classes]
+        for ct in default.cell_types:
+            cell = CellTiming.__new__(CellTiming)
+            cell.strs, cell.type_variant, cell.pin_data = ct.strs, ct.type_variant, {}
+            for name, pin in ct.pin_data.items():
+                cell.pin_data[name] = CellPinTiming(pin=pin.pin, flags=pin.flags,
+                    comb_arcs=[CellPinCombArc(from_pin=a.from_pin, delay=scaled(a.delay, k)) for a in pin.comb_arcs],
+                    reg_arcs=[CellPinRegArc(clock=a.clock, edge=a.edge, setup=scaled(a.setup, k), hold=scaled(a.hold, k),
+                                            clk_q=scaled(a.clk_q, k)) for a in pin.reg_arcs])
+            sg.cell_types.append(cell)
+        ch.timing.speed_grade_idx[grade] = len(ch.timing.speed_grades)
+        ch.timing.speed_grades.append(sg)
+
 def main():
     xlbase = path.join(path.dirname(path.realpath(__file__)), "..")
 
@@ -1095,6 +1130,9 @@ def main():
         print("    no bits: %-28s %6d pips" % (t, c), file=sys.stderr)
     if timing_file:
         timing_file.report(sys.stderr)
+    # X-Ray's delays alone (no --timing, which brings its own grades, and no --timing-cal, fitted on one grade)
+    if not timing_file and TIMING_CAL is None:
+        add_speed_grades(ch, path.basename(path.normpath(xraydb_root)), args.device)
     ch.write_bba(args.bba)
 
 if __name__ == '__main__':

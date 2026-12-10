@@ -127,3 +127,45 @@ TEST_F(XilinxKintex7LutArcTest, a_lut_arc_is_the_kintex7_one)
     }
     EXPECT_EQ(arcs_to_o6, 6);
 }
+
+// A grade the generator has a measured factor for (gen/speed-grades.json) has its own tables in the chipdb and the part's
+// suffix picks them: an xc7a50t-2 is faster than the -1 that X-Ray's artix7 delays are. A grade without a factor keeps
+// DEFAULT, X-Ray's delays.
+class XilinxSpeedGradeTest : public XilinxSitePinDelayTest
+{
+  protected:
+    // The grade the part's suffix picks, and on it the delay of the A1 site pin of the first CLBLL_L's first LUT.
+    std::pair<std::string, delay_t> grade_and_a1_delay(const std::string &device)
+    {
+        delete ctx;
+        chipArgs.device = device;
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        int clb = -1;
+        const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+        for (int tile = 0; tile < ntiles && clb < 0; tile++) {
+            const bool is_clbll = IdString(chip_tile_info(ctx->chip_info, tile).type_name).str(ctx) == "CLBLL_L";
+            if (is_clbll)
+                clb = tile;
+        }
+        BelId lut6 = ctx->getBelByLocation(Loc(clb % ctx->chip_info->width, clb / ctx->chip_info->width, BEL_6LUT));
+        return {IdString(ctx->speed_grade->name).str(ctx), delay_by_physical_pin(ctx->getBelPinWire(lut6, id_A1)).at(1)};
+    }
+};
+
+TEST_F(XilinxSpeedGradeTest, the_part_suffix_picks_the_tables_of_its_grade)
+{
+    const auto grade_1 = grade_and_a1_delay("xc7a50tcsg324-1");
+    const auto grade_2 = grade_and_a1_delay("xc7a50tcsg324-2");
+    const auto grade_2l = grade_and_a1_delay("xc7a50tcsg324-2L");
+    const auto no_grade = grade_and_a1_delay("xc7a50tcsg324");
+    EXPECT_EQ(grade_1.first, "DEFAULT");
+    EXPECT_EQ(grade_2.first, "2");
+    EXPECT_EQ(grade_2l.first, "DEFAULT");
+    EXPECT_EQ(no_grade.first, "DEFAULT");
+    EXPECT_GT(grade_2.second, 0);
+    EXPECT_LT(grade_2.second, grade_1.second);
+    EXPECT_EQ(grade_2l.second, grade_1.second);
+    EXPECT_EQ(no_grade.second, grade_1.second);
+}
