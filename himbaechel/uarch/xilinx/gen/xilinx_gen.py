@@ -735,6 +735,7 @@ def add_speed_grades(ch, family, die):
         sg.pip_classes = [PipTiming(int_delay=scaled(p.int_delay, k), in_cap=p.in_cap, out_res=scaled(p.out_res, k), flags=p.flags)
                           for p in default.pip_classes]
         sg.node_classes = [NodeTiming(res=scaled(n.res, k), cap=n.cap, delay=scaled(n.delay, k)) for n in default.node_classes]
+        # the cell arcs as well: Vivado's own change with the grade by about the same factor (speed-grades.json, note)
         for ct in default.cell_types:
             cell = CellTiming.__new__(CellTiming)
             cell.strs, cell.type_variant, cell.pin_data = ct.strs, ct.type_variant, {}
