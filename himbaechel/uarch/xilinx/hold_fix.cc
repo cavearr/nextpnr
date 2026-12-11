@@ -737,29 +737,34 @@ void XilinxImpl::fixup_hold()
                 for (const PortRef &pr : pending[k].moved) {
                     CellInfo *ci = pr.cell;
                     const bool port_is_in_a_logic_tile = ci != nullptr && ci->bel != BelId() && is_logic_tile(ci->bel);
-                    if (port_is_in_a_logic_tile && !isBelLocationValid(ci->bel))
+                    const bool port_slice_is_illegal = port_is_in_a_logic_tile && !isBelLocationValid(ci->bel);
+                    if (port_slice_is_illegal)
                         sink_slice_is_illegal[k] = true;
                 }
             }
             std::vector<Pending> kept;
             for (size_t k = 0; k < pending.size(); k++) {
-                if (!sink_slice_is_illegal[k]) {
+                const bool sink_slice_is_legal = !sink_slice_is_illegal[k];
+                if (sink_slice_is_legal) {
                     kept.push_back(pending[k]);
                     continue;
                 }
-                if (getenv("HOLDFIX_VERBOSE") != nullptr)
+                const bool holdfix_verbose = getenv("HOLDFIX_VERBOSE") != nullptr;
+                if (holdfix_verbose)
                     log_info("Hold-fix: %s left: its slice has no bypass free for a buffer's net\n",
                              pending[k].sink_cell.c_str(ctx));
                 undo_splice(pending[k]);
                 sink_blocked++;
             }
             pending.swap(kept);
-            if (sink_blocked != 0) {
+            const bool some_sinks_were_left = sink_blocked != 0;
+            if (some_sinks_were_left) {
                 ctx->assignArchInfo();
                 assign_cell_tags();
                 for (auto &c : ctx->cells) {
                     CellInfo *ci = c.second.get();
-                    if (ci->bel != BelId() && is_logic_tile(ci->bel))
+                    const bool cell_is_in_a_logic_tile = ci->bel != BelId() && is_logic_tile(ci->bel);
+                    if (cell_is_in_a_logic_tile)
                         update_logic_bel(ci->bel, ci);
                 }
                 log_warning("Hold-fix pass %d: %d arc(s) left unbuffered, their sink's slice has no bypass free.\n",
@@ -770,7 +775,8 @@ void XilinxImpl::fixup_hold()
             // splice so the netlist stays consistent.
             for (auto &p : pending) {
                 BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin);
-                if (bel != BelId()) {
+                const bool buffer_found_a_bel = bel != BelId();
+                if (buffer_found_a_bel) {
                     placed++;
                     continue;
                 }
