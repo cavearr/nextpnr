@@ -334,6 +334,45 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
     return BelId();
 }
 
+// The hold violations left once hold-fix has changed the design.  The timing
+// report after routing made each hold violation it printed an error; hold-fix
+// clears that error to judge the result again, and that analysis prints no
+// paths, so nothing else fails the run for the violations still there.  They
+// fail it here, in one line (their paths were printed after routing), or only
+// warn with --timing-allow-fail, as the report after routing does.
+void XilinxImpl::report_hold_left()
+{
+    const auto &left = ctx->timing_result.min_delay_violations;
+    const bool no_violation_is_left = left.empty();
+    if (no_violation_is_left)
+        return;
+    // A min-delay path's segment delays sum to its hold slack; its last
+    // segment ends at the flop input it reaches.
+    delay_t worst_slack = std::numeric_limits<delay_t>::max();
+    IdString worst_cell, worst_port;
+    for (const auto &path : left) {
+        delay_t slack = 0;
+        for (const auto &seg : path.segments)
+            slack += seg.delay;
+        const bool path_is_the_worst_so_far = !path.segments.empty() && slack < worst_slack;
+        if (path_is_the_worst_so_far) {
+            worst_slack = slack;
+            worst_cell = path.segments.back().to.first;
+            worst_port = path.segments.back().to.second;
+        }
+    }
+    std::string worst;
+    const bool a_path_has_an_end = worst_cell != IdString();
+    if (a_path_has_an_end)
+        worst = stringf("; the worst, %.3f ns, at %s.%s", ctx->getDelayNS(worst_slack), worst_cell.c_str(ctx),
+                        worst_port.c_str(ctx));
+    const bool timing_may_fail = bool_or_default(ctx->settings, ctx->id("timing/allowFail"), false);
+    if (timing_may_fail)
+        log_warning("Hold-fix: %zu hold violation(s) remain%s.\n", left.size(), worst.c_str());
+    else
+        log_nonfatal_error("Hold-fix: %zu hold violation(s) remain%s.\n", left.size(), worst.c_str());
+}
+
 void XilinxImpl::fixup_hold()
 {
     const ArchArgs &args = ctx->args;
@@ -920,14 +959,17 @@ void XilinxImpl::fixup_hold()
         // hold violations we have now fixed as a nonfatal error -- a sticky flag
         // that fails the run regardless of the fix.  Re-judge the finished design
         // so the exit status reflects the POST-fix state: a clean fix passes,
-        // while any residual hold violation, or a genuine setup failure, still
-        // fails.  This is what lets hold-fix run without --timing-allow-fail and
-        // still surface real timing failures.  The fmax is computed too:
-        // update_results replaces ctx->timing_result, which --report reads, and
-        // without it the report of a fixed design has an empty fmax.
+        // while a genuine setup failure (this analysis) or any residual hold
+        // violation (report_hold_left: this analysis prints no paths, and only
+        // the printed ones are errors) still fails.  This is what lets hold-fix
+        // run without --timing-allow-fail and still surface real timing
+        // failures.  The fmax is computed too: update_results replaces
+        // ctx->timing_result, which --report reads, and without it the report
+        // of a fixed design has an empty fmax.
         had_nonfatal_error = false;
         timing_analysis(ctx, false /*histogram*/, true /*fmax*/, false /*path*/, true /*warn_on_failure*/,
                         true /*update_results*/);
+        report_hold_left();
     }
 }
 
