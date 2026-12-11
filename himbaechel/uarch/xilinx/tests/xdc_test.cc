@@ -587,6 +587,38 @@ TEST_F(XilinxClockExceptionTimingTest, one_group_that_finds_no_clock_excludes_no
     EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
 }
 
+// A BUFGMUX output carries both its clocks, and Vivado times each pair of clocks on its own: with clk and clk2 in two
+// groups, the paths between clk and the mux's clock stay timed (clk to clk), while clk to clk2 is left out
+TEST_F(XilinxClockExceptionTimingTest, a_net_with_two_clocks_stays_timed_against_one_of_them)
+{
+    build();
+    NetInfo *mclk = ctx->createNet(ctx->id("mclk"));
+    CellInfo *mux = ctx->createCell(ctx->id("mux"), id_BUFGCTRL);
+    for (auto p : {id_I0, id_I1})
+        mux->addInput(p);
+    mux->addOutput(id_O);
+    mux->connectPort(id_I0, clk);
+    mux->connectPort(id_I1, clk2);
+    mux->connectPort(id_O, mclk);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_a_free_bufgctrl = ctx->getBelType(bel) == id_BUFGCTRL && mux->bel == BelId();
+        if (is_a_free_bufgctrl)
+            ctx->bindBel(bel, mux, STRENGTH_WEAK);
+    }
+    ASSERT_NE(mux->bel, BelId());
+    CellInfo *e = ff("e", "SLICE_X1Y0.AFF", mclk, a->getPort(id_Q)); // clk -> mclk
+    CellInfo *f = ff("f", "SLICE_X1Y0.BFF", clk, e->getPort(id_Q));  // mclk -> clk
+    parse("set_clock_groups -asynchronous -group [get_clocks clk] -group [get_clocks clk2]\n");
+    apply_and_time();
+    EXPECT_EQ(mclk->attrs.count(ctx->id("NEXTPNR_FALSE_PATH_FROM")), size_t(0));
+    EXPECT_EQ(clk->attrs.at(ctx->id("NEXTPNR_FALSE_PATH_FROM")).as_string(), "clk2");
+    EXPECT_EQ(clk2->attrs.at(ctx->id("NEXTPNR_FALSE_PATH_FROM")).as_string(), "clk");
+    EXPECT_FLOAT_EQ(crit(b), 0.0f); // clk -> clk2
+    EXPECT_FLOAT_EQ(crit(c), 0.0f); // clk2 -> clk
+    EXPECT_FLOAT_EQ(crit(e), 1.0f); // clk -> mclk
+    EXPECT_FLOAT_EQ(crit(f), 1.0f); // mclk -> clk
+}
+
 // An exception whose clocks clock no register excludes nothing, and leaves no attribute
 TEST_F(XilinxClockExceptionTimingTest, an_exception_on_no_register_clock_excludes_nothing)
 {

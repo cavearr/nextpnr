@@ -1142,8 +1142,7 @@ void XilinxImpl::apply_clock_exceptions()
         }
         return roots;
     };
-    auto members = [&](const XdcClockSet &set, int line) {
-        const pool<IdString> roots = set_sources(set, line);
+    auto members = [&](const XdcClockSet &set, const pool<IdString> &roots) {
         std::vector<IdString> in_set;
         for (IdString clk : clocks) {
             bool shares_a_source = false;
@@ -1156,12 +1155,46 @@ void XilinxImpl::apply_clock_exceptions()
         return in_set;
     };
 
+    // Vivado times each pair of clocks on its own; a net here is timed or not as a whole. A net that carries two clocks
+    // (a BUFGMUX) is left out against another only if each pair of their clocks is excluded: the pairs of sources the
+    // exceptions exclude.
+    pool<IdString> all_sources;
+    for (IdString clk : clocks)
+        for (IdString src : sources(clk, 0))
+            all_sources.insert(src);
+    std::vector<std::pair<pool<IdString>, pool<IdString>>> roots_of;
+    pool<std::pair<IdString, IdString>> excluded_sources;
+    for (const auto &fp : xdc_false_clock_paths) {
+        roots_of.push_back(std::make_pair(set_sources(fp.from, fp.line), set_sources(fp.to, fp.line)));
+        const auto &roots = roots_of.back();
+        for (IdString launch : all_sources)
+            for (IdString capture : all_sources) {
+                const bool from_takes_it = (roots.first.count(launch) != 0) != fp.from.complement;
+                const bool to_takes_it = (roots.second.count(capture) != 0) != fp.to.complement;
+                const bool is_one_clock = launch == capture;
+                const bool excludes = from_takes_it && to_takes_it && !(fp.between_groups && is_one_clock);
+                if (excludes)
+                    excluded_sources.insert(std::make_pair(launch, capture));
+            }
+    }
+    auto each_pair_of_clocks_excluded = [&](IdString launch, IdString capture) {
+        for (IdString a : sources(launch, 0))
+            for (IdString b : sources(capture, 0)) {
+                const bool is_timed = excluded_sources.count(std::make_pair(a, b)) == 0;
+                if (is_timed)
+                    return false;
+            }
+        return true;
+    };
+
     dict<IdString, std::vector<IdString>> launches_of;
     std::vector<std::pair<std::pair<IdString, IdString>, std::vector<int>>> excluded;
     dict<std::pair<IdString, IdString>, int> excluded_index;
-    for (const auto &fp : xdc_false_clock_paths) {
-        const std::vector<IdString> launches = members(fp.from, fp.line);
-        const std::vector<IdString> captures = members(fp.to, fp.line);
+    pool<std::pair<IdString, IdString>> stays_timed;
+    for (size_t k = 0; k < xdc_false_clock_paths.size(); k++) {
+        const auto &fp = xdc_false_clock_paths.at(k);
+        const std::vector<IdString> launches = members(fp.from, roots_of.at(k).first);
+        const std::vector<IdString> captures = members(fp.to, roots_of.at(k).second);
         const bool matches_nothing = launches.empty() || captures.empty();
         if (matches_nothing)
             log_warning("XDC clock exceptions: the exception on line %d matches no %s clock of the design\n", fp.line,
@@ -1173,6 +1206,15 @@ void XilinxImpl::apply_clock_exceptions()
                 if (skip)
                     continue;
                 auto key = std::make_pair(launch, capture);
+                const bool partly_timed = !each_pair_of_clocks_excluded(launch, capture);
+                if (partly_timed) {
+                    const bool first_time = stays_timed.insert(key).second;
+                    if (first_time)
+                        log_info("XDC clock exceptions: %s -> %s stays timed: one of the clocks they carry is timed "
+                                 "against the other (on line %d)\n",
+                                 launch.c_str(ctx), capture.c_str(ctx), fp.line);
+                    continue;
+                }
                 auto seen = excluded_index.find(key);
                 const bool is_new_pair = seen == excluded_index.end();
                 if (is_new_pair) {
