@@ -700,8 +700,10 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
                 // every bel pin the walk touches returns the whole die: a wire
                 // brushing some bel's data input says nothing about the clock
                 // reaching its CLK, and the resulting rectangle was the whole
-                // die -- no constraint at all.
-                const bool pin_is_a_clock = bp.pin == id_CLK;
+                // die -- no constraint at all.  A slice flop's clock pin is
+                // CK, not CLK: counting only CLK left out every slice column
+                // past the region's last DSP, BRAM or I/O column.
+                const bool pin_is_a_clock = bp.pin == id_CLK || bp.pin == id_CK;
                 if (!pin_is_a_clock)
                     continue;
                 Loc l = ctx->getBelLocation(bp.bel);
@@ -722,6 +724,33 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
         for (WireId w : frontier)
             for (auto pip : ctx->getPipsDownhill(w)) {
                 WireId dst = ctx->getPipDstWire(pip);
+                // Only the clock network: through the fabric a clock reaches
+                // the CLK pin of any slice (an INT tile's CLK_L0 has a single
+                // among its inputs), so the walk ran on, until its effort cap,
+                // into the rows of the next region and gave them to the
+                // rectangle.  A flop placed there gets its clock over general
+                // routing, with a skew that hold fixing cannot repair.
+                IdString intent = ctx->getWireType(dst);
+                const bool wire_is_not_clock_routing = intent.in(
+                        id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD, id_NODE_SINGLE,
+                        id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG, id_HQUAD, id_OPTDELAY,
+                        id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+                if (wire_is_not_clock_routing)
+                    continue;
+                // Nor through another buffer: a regional clock can feed a
+                // BUFG or BUFH, and past one it is a different clock on the
+                // global network, which reaches the whole die.  A pip through
+                // a site (its exit) or a tile route-through leads there; the
+                // buffer's own exit from its site, at the start, does not.
+                const auto &pd = chip_pip_info(ctx->chip_info, pip);
+                const bool leaves_a_site = pd.flags == PIP_SITE_EXIT;
+                const bool is_the_buffers_own_exit = w == src;
+                const auto &pex = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+                const bool is_a_tile_routethru =
+                        pd.flags == PIP_TILE_ROUTING && (pex.pip_config & PIP_CFG_ROUTETHRU) != 0;
+                const bool passes_another_buffer = (leaves_a_site && !is_the_buffers_own_exit) || is_a_tile_routethru;
+                if (passes_another_buffer)
+                    continue;
                 const bool already_visited = visited.count(dst) > 0;
                 if (already_visited)
                     continue;
