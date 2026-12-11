@@ -227,6 +227,17 @@ TEST_F(XilinxXdcTest, any_backslash_at_the_end_of_a_line_continues_it_as_in_viva
     EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
 }
 
+// The backslash, the newline and the spaces and tabs that start the next line are one space, also inside braces, as
+// Tcl and Vivado read them. The reader kept the indentation: a value split over two lines was another value than on
+// one line.
+TEST_F(XilinxXdcTest, a_continued_line_loses_its_indentation)
+{
+    CellInfo *lut = ctx->createCell(ctx->id("lut"), ctx->id("LUT2"));
+    parse("set_property LOCK_PINS {I0:A6\\\n"
+          "    \tI1:A5} [get_cells lut]\n");
+    EXPECT_EQ(lut->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
 // Vivado's PULLUP/PULLDOWN/KEEPER TRUE on a port: the pull resistor the bitstream writer reads
 // from PULLTYPE. Without it, an open-drain bus with no external pull-up (I2C) floated.
 TEST_F(XilinxXdcTest, pullup_true_selects_the_pull_up)

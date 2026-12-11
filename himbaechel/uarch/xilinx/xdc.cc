@@ -382,6 +382,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
         std::string next;
         while (continues && std::getline(in, next)) {
             ++continuation_lines;
+            // the spaces and tabs that start the next line go too: one space in all, also inside braces or quotes
+            next.erase(0, next.find_first_not_of(" \t"));
             continues = cut(next);
             line += next;
         }
