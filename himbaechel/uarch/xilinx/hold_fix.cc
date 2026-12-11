@@ -455,7 +455,9 @@ void XilinxImpl::fixup_hold()
         return chain;
     };
 
-    int total_buffers = 0, total_detours = 0;
+    // total_buffers numbers the buffers' names and counts the splices, undone ones too; total_placed counts the
+    // buffers that stayed
+    int total_buffers = 0, total_detours = 0, total_placed = 0;
     for (int pass = 0; pass < max_passes; pass++) {
         const auto &violations = ctx->timing_result.min_delay_violations;
         if (violations.empty()) {
@@ -897,15 +899,16 @@ void XilinxImpl::fixup_hold()
                      companions);
         log_info("Hold-fix pass %d: %d detour(s), %d feedthrough buffer(s); %zu hold violation(s) remain.\n", pass,
                  detoured, placed, ctx->timing_result.min_delay_violations.size());
+        total_placed += placed;
         bool pass_changed_nothing = detoured == 0 && placed == 0;
         if (pass_changed_nothing)
             break;
     }
 
-    bool anything_was_fixed = total_detours > 0 || total_buffers > 0;
+    bool anything_was_fixed = total_detours > 0 || total_placed > 0;
     if (anything_was_fixed) {
         log_info("Hold-fix: %d detour(s) + %d feedthrough buffer(s) total; %zu hold violation(s) remain.\n",
-                 total_detours, total_buffers, ctx->timing_result.min_delay_violations.size());
+                 total_detours, total_placed, ctx->timing_result.min_delay_violations.size());
 
         // The timing analysis in Arch::route ran BEFORE this pass and flagged the
         // hold violations we have now fixed as a nonfatal error -- a sticky flag
