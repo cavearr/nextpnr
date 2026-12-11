@@ -588,8 +588,10 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
                 // every bel pin the walk touches returns the whole die: a wire
                 // brushing some bel's data input says nothing about the clock
                 // reaching its CLK, and the resulting rectangle was the whole
-                // die -- no constraint at all.
-                const bool pin_is_a_clock = bp.pin == id_CLK;
+                // die -- no constraint at all.  A slice flop's clock pin is
+                // CK, not CLK: counting only CLK left out every slice column
+                // past the region's last DSP, BRAM or I/O column.
+                const bool pin_is_a_clock = bp.pin == id_CLK || bp.pin == id_CK;
                 if (!pin_is_a_clock)
                     continue;
                 Loc l = ctx->getBelLocation(bp.bel);
