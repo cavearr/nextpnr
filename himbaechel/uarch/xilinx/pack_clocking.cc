@@ -570,7 +570,8 @@ static bool clock_route_exists(Context *ctx, WireId src, WireId dst)
     while (!visit.empty() && visited.size() < max_visit) {
         WireId cursor = visit.front();
         visit.pop();
-        if (cursor == dst)
+        const bool reached_dst = cursor == dst;
+        if (reached_dst)
             return true;
         for (auto pip : ctx->getPipsDownhill(cursor)) {
             WireId w = ctx->getPipDstWire(pip);
@@ -579,7 +580,8 @@ static bool clock_route_exists(Context *ctx, WireId src, WireId dst)
                     intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD,
                               id_NODE_SINGLE, id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG,
                               id_HQUAD, id_OPTDELAY, id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
-            if (wire_is_not_clock_routing || visited.count(w))
+            const bool not_to_visit = wire_is_not_clock_routing || visited.count(w);
+            if (not_to_visit)
                 continue;
             visited.insert(w);
             visit.push(w);
@@ -605,7 +607,8 @@ void XC7Packer::constrain_bufmr_sinks()
         if (!is_placed_bufmr)
             continue;
         NetInfo *mr_out = mr->getPort(id_O);
-        if (mr_out == nullptr)
+        const bool bufmr_drives_nothing = mr_out == nullptr;
+        if (bufmr_drives_nothing)
             continue;
         WireId mr_wire = ctx->getBelPinWire(mr->bel, id_O);
         for (auto &usr : mr_out->users) {
@@ -617,38 +620,49 @@ void XC7Packer::constrain_bufmr_sinks()
 
             std::vector<WireId> sink_wires;
             NetInfo *out = ci->getPort(id_O);
-            if (out != nullptr)
-                for (auto &s : out->users)
-                    if (s.cell->bel != BelId()) {
+            const bool buffer_drives_a_net = out != nullptr;
+            if (buffer_drives_a_net)
+                for (auto &s : out->users) {
+                    const bool sink_is_placed = s.cell->bel != BelId();
+                    if (sink_is_placed) {
                         WireId w = ctx->getBelPinWire(s.cell->bel, s.port);
-                        if (w != WireId())
+                        const bool sink_pin_has_a_wire = w != WireId();
+                        if (sink_pin_has_a_wire)
                             sink_wires.push_back(w);
                     }
+                }
 
             BelId chosen;
             // Nothing placed to aim for: the nearest site, as for a pad.
-            if (sink_wires.empty())
+            const bool no_sink_is_placed = sink_wires.empty();
+            if (no_sink_is_placed)
                 chosen = find_bel_with_short_route(mr_wire, ci->type, id_I);
             for (BelId b : ctx->getBels()) {
-                if (chosen != BelId())
+                const bool a_site_is_chosen = chosen != BelId();
+                if (a_site_is_chosen)
                     break;
-                if (ctx->getBelType(b) != ci->type || !ctx->checkBelAvail(b))
+                const bool bel_is_not_a_free_candidate = ctx->getBelType(b) != ci->type || !ctx->checkBelAvail(b);
+                if (bel_is_not_a_free_candidate)
                     continue;
                 WireId in = ctx->getBelPinWire(b, id_I), o = ctx->getBelPinWire(b, id_O);
-                if (!clock_route_exists(ctx, mr_wire, in))
+                const bool bufmr_reaches_the_site = clock_route_exists(ctx, mr_wire, in);
+                if (!bufmr_reaches_the_site)
                     continue;
                 bool reaches_sinks = true;
-                for (auto w : sink_wires)
-                    if (!clock_route_exists(ctx, o, w)) {
+                for (auto w : sink_wires) {
+                    const bool site_reaches_the_sink = clock_route_exists(ctx, o, w);
+                    if (!site_reaches_the_sink) {
                         reaches_sinks = false;
                         break;
                     }
+                }
                 if (!reaches_sinks)
                     continue;
                 chosen = b;
                 break;
             }
-            if (chosen == BelId())
+            const bool no_site_is_reachable = chosen == BelId();
+            if (no_site_is_reachable)
                 log_error("%s '%s': no free site is reachable from BUFMR '%s' at %s that also reaches its "
                           "placed sinks\n",
                           ci->type.c_str(ctx), ctx->nameOf(ci), ctx->nameOf(mr), ctx->nameOfBel(mr->bel));

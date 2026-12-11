@@ -2757,12 +2757,14 @@ struct FasmBackend
                 // clock also leaves the tile (HCLK_CMT_MUX_CLK* towards the
                 // BUFGs), as seen with a pad driving both a BUFG and a BUFMR.
                 std::map<std::string, bool> ccio_used;
-                if (pips_by_tile.count(tile)) {
+                const bool tile_has_used_pips = pips_by_tile.count(tile);
+                if (tile_has_used_pips) {
                     for (auto pip : pips_by_tile[tile]) {
                         auto &pd = chip_pip_info(ctx->chip_info, pip);
                         std::string src =
                                 IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.src_wire)).name).str(ctx);
-                        if (!boost::starts_with(src, "HCLK_CMT_CCIO"))
+                        const bool src_is_a_ccio = boost::starts_with(src, "HCLK_CMT_CCIO");
+                        if (!src_is_a_ccio)
                             continue;
                         std::string dst =
                                 IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
@@ -3780,7 +3782,8 @@ struct FasmBackend
             log_error("BUFMRCE '%s' has its CE tied inactive\n", ci->name.c_str(ctx));
         const std::string ce_type = str_or_default(ci->params, ctx->id("CE_TYPE"), "SYNC");
         const bool ce_type_async = ce_type == "ASYNC";
-        if (!ce_type_async && ce_type != "SYNC")
+        const bool ce_type_is_unknown = !ce_type_async && ce_type != "SYNC";
+        if (ce_type_is_unknown)
             log_error("BUFMRCE '%s': CE_TYPE must be \"SYNC\" or \"ASYNC\", not \"%s\"\n", ci->name.c_str(ctx),
                       ce_type.c_str());
         const bool init_out = int_or_default(ci->params, ctx->id("INIT_OUT"), 0) != 0;
