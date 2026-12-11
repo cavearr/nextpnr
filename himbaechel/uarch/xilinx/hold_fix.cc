@@ -720,17 +720,24 @@ void XilinxImpl::fixup_hold()
             // Check every sink first, then undo: an undo erases the buffer's
             // net, which the tags of other cells in the tile still point to
             // until the tags are rebuilt.
+            // The ports moved with the sink are checked too: a companion can
+            // sit in another position, whose state changes with its port.
             int sink_blocked = 0;
             std::vector<bool> sink_slice_is_illegal(pending.size(), false);
             for (size_t k = 0; k < pending.size(); k++) {
-                const bool sink_exists = ctx->cells.count(pending[k].sink_cell) != 0;
-                CellInfo *sink = sink_exists ? ctx->cells.at(pending[k].sink_cell).get() : nullptr;
-                const bool sink_is_in_a_logic_tile =
-                        sink != nullptr && sink->bel != BelId() && is_logic_tile(sink->bel);
-                if (!sink_is_in_a_logic_tile)
-                    continue;
-                update_logic_bel(sink->bel, sink);
-                sink_slice_is_illegal[k] = !isBelLocationValid(sink->bel);
+                for (const PortRef &pr : pending[k].moved) {
+                    CellInfo *ci = pr.cell;
+                    const bool port_is_in_a_logic_tile = ci != nullptr && ci->bel != BelId() && is_logic_tile(ci->bel);
+                    if (!port_is_in_a_logic_tile)
+                        continue;
+                    update_logic_bel(ci->bel, ci);
+                }
+                for (const PortRef &pr : pending[k].moved) {
+                    CellInfo *ci = pr.cell;
+                    const bool port_is_in_a_logic_tile = ci != nullptr && ci->bel != BelId() && is_logic_tile(ci->bel);
+                    if (port_is_in_a_logic_tile && !isBelLocationValid(ci->bel))
+                        sink_slice_is_illegal[k] = true;
+                }
             }
             std::vector<Pending> kept;
             for (size_t k = 0; k < pending.size(); k++) {
