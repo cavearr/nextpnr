@@ -81,15 +81,15 @@ TEST_F(XilinxSitePinDelayTest, lut_input_pips_carry_the_physical_pin_delay)
     const std::vector<delay_t> into_a1 = delay_by_physical_pin(ctx->getBelPinWire(lut6, id_A1));
     const std::vector<delay_t> into_a2 = delay_by_physical_pin(ctx->getBelPinWire(lut6, id_A2));
     const std::vector<delay_t> into_a6 = delay_by_physical_pin(ctx->getBelPinWire(lut6, id_A6));
+    // X-Ray's slow maximum of physical pins A1 to A6 of a SLICEL in a CLBLL_L (artix7 tile_type_CLBLL_L.json, the
+    // larger of the last two figures of each site pin's delay), in whole ps as the generator writes them
+    const std::vector<delay_t> xray = {-1, 516, 507, 344, 284, 112, 5};
     for (int pin = 1; pin <= 5; pin++) {
-        ASSERT_GE(into_a1.at(pin), 0);
+        EXPECT_EQ(into_a1.at(pin), xray.at(pin));
         // The delay is the physical pin's, whichever logical input the pip leads to
-        EXPECT_EQ(into_a1.at(pin), into_a2.at(pin));
+        EXPECT_EQ(into_a2.at(pin), xray.at(pin));
     }
-    ASSERT_GE(into_a6.at(6), 0);
-    // A1 is the slowest pin of a LUT, A6 the fastest
-    EXPECT_GT(into_a1.at(1), into_a1.at(5));
-    EXPECT_GT(into_a1.at(5), into_a6.at(6));
+    EXPECT_EQ(into_a6.at(6), xray.at(6));
 }
 
 // A kintex7 LUT is three times faster than the artix7 one the 100/125 ps stub comes from: Vivado gives every input of a
