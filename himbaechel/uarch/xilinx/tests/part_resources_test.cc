@@ -21,9 +21,12 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
+#include "log.h"
 #include "nextpnr.h"
+#include "uarch/xilinx/pack.h"
 #include "uarch/xilinx/xilinx.h"
 #define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
 #include "himbaechel_constids.h"
@@ -92,6 +95,124 @@ TEST_F(XilinxPartResourcesTest, csg324_counts_its_bonded_io)
         // every IDELAY counts, bonded or not, as in Vivado
         EXPECT_EQ(n[id_IDELAYE2], 250) << device;
     }
+}
+
+// The LUT limit of a part counts LUTs, and the packer puts two cells in one LUT.
+// Each test is a design of exactly the 20800 LUTs of an xc7a35t, in more cells.
+class XilinxLutLimitTest : public ::testing::Test
+{
+  protected:
+    virtual void SetUp()
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7a35tcsg324-1";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = static_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    virtual void TearDown() { delete ctx; }
+
+    CellInfo *add_lut() { return ctx->createCell(ctx->idf("lut%d", lut_count++), id_SLICE_LUTX); }
+
+    NetInfo *add_net() { return ctx->createNet(ctx->idf("net%d", net_count++)); }
+
+    void expect_the_part_is_full()
+    {
+        EXPECT_NO_THROW(xil->check_part_limits());
+        add_lut();
+        EXPECT_THROW(xil->check_part_limits(), log_execution_error_exception);
+    }
+
+    ArchArgs chipArgs;
+    Context *ctx;
+    XilinxImpl *xil;
+    int lut_count = 0, net_count = 0;
+};
+
+TEST_F(XilinxLutLimitTest, a_lut_on_its_own_is_one_lut)
+{
+    for (int i = 0; i < 20800; i++)
+        add_lut();
+    expect_the_part_is_full();
+}
+
+// A RAM32M is eight cells in the four LUTs of a slice.
+TEST_F(XilinxLutLimitTest, a_ram32m_is_four_luts)
+{
+    for (int i = 0; i < 5200; i++)
+        ctx->createCell(ctx->idf("ram%d", i), id_RAM32M);
+    XC7Packer p(ctx, xil);
+    p.pack_dram();
+    ASSERT_EQ(ctx->cells.size(), 41600u);
+    expect_the_part_is_full();
+}
+
+// A carry bit is the LUT of its S and the LUT of its DI, in one LUT.
+TEST_F(XilinxLutLimitTest, a_carry_bit_is_one_lut)
+{
+    for (int i = 0; i < 5200; i++) {
+        CellInfo *carry = ctx->createCell(ctx->idf("carry%d", i), id_CARRY4);
+        for (auto port : {id_CI, id_CYINIT})
+            carry->addInput(port);
+        for (int z = 0; z < 4; z++) {
+            for (IdString port : {ctx->idf("S[%d]", z), ctx->idf("DI[%d]", z)}) {
+                carry->addInput(port);
+                carry->connectPort(port, add_net());
+            }
+            carry->addOutput(ctx->idf("O[%d]", z));
+            carry->connectPort(ctx->idf("O[%d]", z), add_net());
+            carry->addOutput(ctx->idf("CO[%d]", z));
+        }
+    }
+    XC7Packer p(ctx, xil);
+    // pack_carries() ties open carry inputs to the ground net, which pack_constants() makes, as in a build
+    p.pack_constants();
+    p.pack_carries();
+    p.pack_luts();
+    // the carries, their LUTs and the two constant drivers
+    ASSERT_EQ(ctx->cells.size(), 5200u + 41600u + 2u);
+    expect_the_part_is_full();
+}
+
+// A LUT6_2 is the LUT of its O6 and the LUT of its O5, in one LUT.
+TEST_F(XilinxLutLimitTest, a_lut6_2_is_one_lut)
+{
+    for (int i = 0; i < 20800; i++) {
+        CellInfo *lut = ctx->createCell(ctx->idf("pair%d", i), id_LUT6_2);
+        for (auto port : {id_O5, id_O6}) {
+            lut->addOutput(port);
+            lut->connectPort(port, add_net());
+        }
+    }
+    XC7Packer p(ctx, xil);
+    auto pairs = p.split_lut6_2();
+    p.pack_luts();
+    p.constrain_lut6_2_pairs(pairs);
+    ASSERT_EQ(ctx->cells.size(), 41600u);
+    expect_the_part_is_full();
+}
+
+// Once placed, two cells in one LUT are one LUT, whoever put them there.
+TEST_F(XilinxLutLimitTest, two_cells_placed_in_a_lut_are_one_lut)
+{
+    for (int i = 0; i < 20799; i++)
+        add_lut();
+    BelId lut6, lut5;
+    for (BelId bel : ctx->getBels()) {
+        const bool first_lut6 = lut6 == BelId() && xil->is_logic_tile(bel) && ctx->getBelType(bel) == id_SLICE_LUTX;
+        if (first_lut6)
+            lut6 = bel;
+    }
+    ASSERT_NE(lut6, BelId());
+    Loc loc = ctx->getBelLocation(lut6);
+    lut6 = ctx->getBelByLocation(Loc(loc.x, loc.y, (loc.z & ~0xF) | BEL_6LUT));
+    lut5 = ctx->getBelByLocation(Loc(loc.x, loc.y, (loc.z & ~0xF) | BEL_5LUT));
+    ASSERT_NE(lut5, BelId());
+    ctx->bindBel(lut6, add_lut(), STRENGTH_LOCKED);
+    ctx->bindBel(lut5, add_lut(), STRENGTH_LOCKED);
+    expect_the_part_is_full();
 }
 
 // The JSON report is what apio reads. Cells on a type whose bels are all
@@ -311,4 +432,105 @@ TEST_F(XilinxPartResourcesTest, a_used_gtp_or_xadc_pad_counts_in_pad_used)
         rows = utilization_rows(ctx);
         EXPECT_EQ(rows.at("PAD").second, 2) << device;
     }
+}
+
+// SLICE_LUTX available counts each LUT once (its LUT6 bel), so used counts the
+// LUTs that hold a cell: a LUT6 and a LUT5 that share one LUT are one LUT used.
+// Counted by cell, the pair was two, and a design whose LUTs all fit could
+// report more LUTs used than the part has.
+class XilinxLutUtilisationTest : public ::testing::Test
+{
+  protected:
+    virtual void SetUp()
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7a35tcsg324-1";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = static_cast<XilinxImpl *>(ctx->uarch.get());
+        for (int i = 0; i < 6; i++)
+            nets.push_back(ctx->createNet(ctx->idf("n%d", i)));
+    }
+
+    virtual void TearDown() { delete ctx; }
+
+    // A packed LUT reading the first `inputs` nets on A1..
+    CellInfo *lut(const char *name, int inputs)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_SLICE_LUTX);
+        const IdString pins[] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+        for (int i = 0; i < inputs; i++) {
+            ci->addInput(pins[i]);
+            ci->connectPort(pins[i], nets.at(i));
+        }
+        ci->addOutput(id_O6);
+        ci->connectPort(id_O6, ctx->createNet(ctx->idf("%s_o", name)));
+        return ci;
+    }
+
+    // The bel of the given name in the first logic tile
+    BelId logic_bel(const char *name)
+    {
+        IdString want = ctx->id(name);
+        for (BelId bel : ctx->getBels())
+            if (xil->is_logic_tile(bel) && ctx->getBelName(bel)[1] == want)
+                return bel;
+        return BelId();
+    }
+
+    void tag_cells()
+    {
+        ctx->assignArchInfo();
+        xil->assign_cell_tags();
+        xil->cell_tags_set = true;
+    }
+
+    ArchArgs chipArgs;
+    Context *ctx;
+    XilinxImpl *xil;
+    std::vector<NetInfo *> nets;
+};
+
+TEST_F(XilinxLutUtilisationTest, a_lut6_and_a_lut5_in_one_lut_count_once)
+{
+    CellInfo *six = lut("six", 5);
+    CellInfo *five = lut("five", 5);
+    tag_cells();
+    BelId a6 = logic_bel("SLICE_X0Y0.A6LUT");
+    BelId a5 = logic_bel("SLICE_X0Y0.A5LUT");
+    ASSERT_NE(a6, BelId());
+    ASSERT_NE(a5, BelId());
+    ctx->bindBel(a6, six, STRENGTH_LOCKED);
+    ctx->bindBel(a5, five, STRENGTH_LOCKED);
+    // The placer accepts the pair: five shared inputs, one output each.
+    EXPECT_TRUE(ctx->isBelLocationValid(a6));
+    auto rows = utilization_rows(*ctx);
+    ASSERT_EQ(rows.count("SLICE_LUTX"), 1u);
+    EXPECT_EQ(rows.at("SLICE_LUTX").first, 20800);
+    EXPECT_EQ(rows.at("SLICE_LUTX").second, 1);
+}
+
+TEST_F(XilinxLutUtilisationTest, a_lut6_with_six_inputs_and_a_lut5_take_two_luts)
+{
+    CellInfo *six = lut("six", 6);
+    CellInfo *five = lut("five", 5);
+    tag_cells();
+    BelId a6 = logic_bel("SLICE_X0Y0.A6LUT");
+    BelId a5 = logic_bel("SLICE_X0Y0.A5LUT");
+    BelId b5 = logic_bel("SLICE_X0Y0.B5LUT");
+    ASSERT_NE(a6, BelId());
+    ASSERT_NE(a5, BelId());
+    ASSERT_NE(b5, BelId());
+    ctx->bindBel(a6, six, STRENGTH_LOCKED);
+    ctx->bindBel(a5, five, STRENGTH_LOCKED);
+    // A LUT6 that reads six inputs leaves no room for a LUT5 in its LUT.
+    EXPECT_FALSE(ctx->isBelLocationValid(a6));
+    ctx->unbindBel(a5);
+    ctx->bindBel(b5, five, STRENGTH_LOCKED);
+    EXPECT_TRUE(ctx->isBelLocationValid(a6));
+    // A LUT5 alone in a LUT uses that LUT.
+    auto rows = utilization_rows(*ctx);
+    ASSERT_EQ(rows.count("SLICE_LUTX"), 1u);
+    EXPECT_EQ(rows.at("SLICE_LUTX").second, 2);
 }

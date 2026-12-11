@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <map>
 #include <queue>
 #include <unordered_set>
 #include "design_utils.h"
@@ -99,6 +100,13 @@ std::pair<CellInfo *, PortRef> XilinxPacker::insert_pad_and_buf(CellInfo *npnr_i
     // Copy IO attributes to pad
     for (auto &attr : npnr_io->attrs)
         pad_cell->attrs[attr.first] = attr.second;
+    // Vivado takes these in any case
+    for (IdString property : {id_IOSTANDARD, id_SLEW}) {
+        auto attr = pad_cell->attrs.find(property);
+        const bool has_text = attr != pad_cell->attrs.end() && attr->second.is_string;
+        if (has_text)
+            attr->second = boost::to_upper_copy(attr->second.as_string());
+    }
     NetInfo *ionet = nullptr;
     PortRef iobuf;
     iobuf.cell = nullptr;
@@ -167,12 +175,34 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
     bool is_se_iobuf = xil_iob->type.in(id_IOBUF, id_IOBUF_DCIEN, id_IOBUF_INTERMDISABLE);
     bool is_se_obuf = xil_iob->type.in(id_OBUF, id_OBUFT);
 
+    // IBUFDISABLE and DCITERMDISABLE tied low are the site's own default.
+    // Vivado does not route such a pin and leaves its .I feature off.
+    const bool has_dcien = xil_iob->type.in(id_IOBUF_DCIEN, id_IOBUFDS_DCIEN);
+    const bool has_disable_pins = has_dcien || xil_iob->type == id_IBUF_IBUFDISABLE;
+    if (has_disable_pins) {
+        for (IdString port : {id_IBUFDISABLE, id_DCITERMDISABLE}) {
+            const NetInfo *net = xil_iob->getPort(port);
+            const bool tied_low = net != nullptr && net->constant_value == id_GND;
+            if (tied_low)
+                xil_iob->disconnectPort(port);
+        }
+    }
+
     auto pad_site = [&](NetInfo *n) {
         for (auto user : n->users)
             if (user.cell->type == id_PAD)
                 return uarch->get_bel_site(ctx->getBelByNameStr(user.cell->attrs[id_BEL].as_string()));
         NPNR_ASSERT_FALSE(("can't find PAD for net " + n->name.str(ctx)).c_str());
     };
+    const bool needs_hp_bank = has_dcien;
+    if (needs_hp_bank) {
+        NetInfo *pad_net = xil_iob->getPort(id_IO);
+        NPNR_ASSERT(pad_net != nullptr);
+        const bool on_hr_bank = !boost::contains(ctx->get_tile_type(pad_site(pad_net).tile).str(ctx), "IOB18");
+        if (on_hr_bank)
+            log_error("%s '%s' is on a high-range bank, but only high-performance banks have DCITERMDISABLE.\n",
+                      xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob));
+    }
 
     if (is_se_ibuf || is_se_iobuf) {
         log_info("Generating input buffer for '%s'\n", xil_iob->name.c_str(ctx));
@@ -263,6 +293,12 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         if (has_diff_term)
             inbuf->params[id_DIFF_TERM] = diff_term->second;
         if (is_iob18) {
+            // Compared as text: a new id here would shift every later one.
+            for (auto &param : xil_iob->params) {
+                const bool is_ibuf_low_pwr = param.first.str(ctx) == "IBUF_LOW_PWR";
+                if (is_ibuf_low_pwr)
+                    inbuf->params[param.first] = param.second;
+            }
             ctx->bindBel(uarch->get_site_bel(site_p, ctx->id("IOB18M.INBUF_DCIEN")), inbuf, STRENGTH_LOCKED);
             inbuf->attrs[id_X_IOB_SITE_TYPE] = std::string("IOB18M");
         } else {
@@ -277,7 +313,10 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         // buffer on the N pad is not that receiver. The bel names below are
         // created only on this path: an unconditional id would shift every
         // later id and move place and route of every design.
-        const bool has_complement = is_diff_out_ibuf;
+        // IOBUFDS_DCIEN has the same two receivers, with nothing on OB, and
+        // its IBUFDISABLE goes to both.
+        const bool dcien_disables_input = has_dcien && xil_iob->getPort(id_IBUFDISABLE) != nullptr;
+        const bool has_complement = is_diff_out_ibuf || dcien_disables_input;
         if (has_complement) {
             // IOB18 INBUF_DCIEN has IBUFDISABLE and no INTERMDISABLE port.
             // Dropping the port would build a buffer that ignores it.
@@ -506,8 +545,30 @@ void XC7Packer::pack_io()
     flush_cells();
     pool<BelId> used_io_bels;
     dict<std::string, std::string> io_bel_owner; // bel name -> IO cell name
+    // The XDC may set IBUF_LOW_PWR on either port of a pair, as it may IOSTANDARD (below), and wins over the parameter
+    // of the buffer, in Vivado too. Compared as text: a new id here would shift every later one.
+    pool<IdString> low_pwr_from_xdc; // names of the buffers
+    for (auto &iob : pad_and_buf) {
+        CellInfo *pad = iob.first, *buf = iob.second.cell;
+        for (auto &attr : pad->attrs) {
+            const bool is_ibuf_low_pwr = attr.first.str(ctx) == "IBUF_LOW_PWR";
+            if (!is_ibuf_low_pwr)
+                continue;
+            const bool ports_differ = low_pwr_from_xdc.count(buf->name) && buf->params.at(attr.first) != attr.second;
+            if (ports_differ)
+                log_error("%s '%s': its two ports have different values of IBUF_LOW_PWR\n", buf->type.c_str(ctx),
+                          ctx->nameOf(buf));
+            buf->params[attr.first] = attr.second;
+            low_pwr_from_xdc.insert(buf->name);
+        }
+    }
     for (auto &iob : pad_and_buf) {
         CellInfo *pad = iob.first;
+        for (auto &param : iob.second.cell->params) {
+            const bool is_ibuf_low_pwr = param.first.str(ctx) == "IBUF_LOW_PWR";
+            if (is_ibuf_low_pwr)
+                pad->attrs[param.first] = param.second;
+        }
         // Process location constraints
         if (pad->attrs.count(id_PACKAGE_PIN)) {
             // Copy first: inserting LOC can reallocate the dict that the reference points into.
@@ -681,6 +742,23 @@ void XC7Packer::pack_io()
                       iob.second.cell->type.c_str(ctx), ctx->nameOf(iob.second.cell), ctx->nameOf(partner),
                       partner->attrs.at(id_IOSTANDARD).as_string().c_str(), ctx->nameOf(pad),
                       pad->attrs.at(id_IOSTANDARD).as_string().c_str());
+    }
+    // A buffer may give the standard, the drive strength and the slew rate of its port as parameters. The XDC wins
+    // over them, as in Vivado, and "DEFAULT" is the same as no parameter. An LVDS or TMDS output has no slew rate.
+    for (auto &iob : pad_and_buf) {
+        CellInfo *pad = iob.first;
+        const CellInfo *buf = iob.second.cell;
+        for (IdString property : {id_IOSTANDARD, id_DRIVE, id_SLEW}) {
+            auto param = buf->params.find(property);
+            const bool buffer_sets_it = param != buf->params.end() && param->second != Property("DEFAULT");
+            const std::string iostandard = str_or_default(pad->attrs, id_IOSTANDARD);
+            const bool is_lvds_or_tmds = boost::contains(iostandard, "LVDS") || boost::starts_with(iostandard, "TMDS");
+            const bool means_nothing = property == id_SLEW && is_lvds_or_tmds;
+            const bool port_takes_it = buffer_sets_it && !means_nothing && !pad->attrs.count(property);
+            if (port_takes_it)
+                pad->attrs[property] =
+                        param->second.is_string ? Property(boost::to_upper_copy(param->second.str)) : param->second;
+        }
     }
     // Constrain unconstrained IO
     for (auto &iob : pad_and_buf) {
@@ -856,6 +934,7 @@ void XC7Packer::pack_io()
     hpiobuf_rules[id_OBUF].port_xform[id_O] = id_OUT;
     hpiobuf_rules[id_OBUF].port_xform[id_T] = id_TRI;
     hpiobuf_rules[id_OBUFT] = XFormRule(hpiobuf_rules[id_OBUF]);
+    hpiobuf_rules[id_OBUFT_DCIEN] = XFormRule(hpiobuf_rules[id_OBUF]);
 
     hpiobuf_rules[id_IBUF].new_type = id_IOB18_INBUF_DCIEN;
     hpiobuf_rules[id_IBUF].port_xform[id_I] = id_PAD;
@@ -927,6 +1006,55 @@ void XC7Packer::pack_io()
     }
 }
 
+// The directions (I input, O output, B bidirectional) in which write_io_config() gives a pad of each standard the bits
+// Vivado gives it, on a high-range and on a high-performance bank. It writes only what it has a row for, so a pad of
+// any other standard would come out without its input buffer, its drive or its reference, and nothing would say so.
+struct IoStandardDirections
+{
+    const char *high_range;
+    const char *high_performance;
+};
+// clang-format off
+static const std::map<std::string, IoStandardDirections> io_standard_directions = {
+        {"LVCMOS12", {"IOB", "IOB"}},
+        {"LVCMOS15", {"IOB", "IOB"}},
+        {"LVCMOS18", {"IOB", "IOB"}},
+        {"LVCMOS25", {"IOB", ""}},
+        {"LVCMOS33", {"IOB", ""}},
+        {"LVTTL", {"IOB", ""}},
+        {"LVDS", {"", "IOB"}},
+        {"LVDS_25", {"IOB", ""}},
+        {"TMDS_33", {"IO", ""}},
+        {"BLVDS_25", {"IOB", ""}},
+        {"SSTL12", {"", "IOB"}},
+        {"SSTL135", {"IOB", "IOB"}},
+        {"SSTL135_R", {"IOB", ""}},
+        {"SSTL15", {"IOB", "IOB"}},
+        {"SSTL15_R", {"IOB", ""}},
+        {"SSTL18_I", {"IO", "I"}},
+        {"SSTL18_II", {"IOB", "I"}},
+        {"HSTL_I", {"IO", "I"}},
+        {"HSTL_I_18", {"IO", "I"}},
+        {"HSTL_II", {"IOB", "I"}},
+        {"HSTL_II_18", {"IOB", "I"}},
+        {"HSUL_12", {"IOB", "I"}},
+        {"MOBILE_DDR", {"IOB", ""}},
+        {"HSTL_I_12", {"", "I"}},
+        {"DIFF_SSTL12", {"", "IOB"}},
+        {"DIFF_SSTL135", {"IOB", "IOB"}},
+        {"DIFF_SSTL135_R", {"IOB", ""}},
+        {"DIFF_SSTL15", {"IOB", "IOB"}},
+        {"DIFF_SSTL15_R", {"IOB", ""}},
+        {"DIFF_SSTL18_I", {"IO", "I"}},
+        {"DIFF_SSTL18_II", {"IOB", "I"}},
+        {"DIFF_HSTL_I", {"IO", "I"}},
+        {"DIFF_HSTL_I_18", {"IO", "I"}},
+        {"DIFF_HSTL_II", {"IOB", "I"}},
+        {"DIFF_HSTL_II_18", {"IOB", "I"}},
+        {"DIFF_HSUL_12", {"IOB", "I"}},
+        {"DIFF_MOBILE_DDR", {"IOB", ""}}};
+// clang-format on
+
 void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
 {
     // GT pads (OPAD/IPAD sites) don't need IOSTANDARD constraints
@@ -942,18 +1070,60 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
         log_error("port %s has no IOSTANDARD property\n", ci->name.c_str(ctx));
 
     auto iostandard = iostandard_attr->second.as_string();
+
+    const bool is_hp_bank = boost::contains(belname, "IOB18");
+    const NetInfo *net = ci->getPort(id_PAD);
+    bool is_input = false;
+    for (auto &user : net->users)
+        is_input |= boost::contains(user.cell->type.str(ctx), "INBUF");
+    const bool is_driven = net->driver.cell != nullptr;
+    const char direction = !is_driven ? 'I' : is_input ? 'B' : 'O';
+    // DCI is written, or dropped with a warning, on top of the standard without its suffix
+    std::string standard = iostandard;
+    for (const std::string suffix : {"_T_DCI", "_DCI"}) {
+        const bool has_suffix = boost::ends_with(standard, suffix);
+        if (has_suffix)
+            standard.erase(standard.size() - suffix.size());
+    }
+    auto directions = io_standard_directions.find(standard);
+    const bool known_standard = directions != io_standard_directions.end();
+    const std::string supported = !known_standard ? ""
+                                  : is_hp_bank    ? directions->second.high_performance
+                                                  : directions->second.high_range;
+    // The input-only standards of a high-performance bank have not been measured on Virtex-7
+    const bool not_measured = supported == "I" && is_hp_bank && boost::starts_with(ctx->args.device, "xc7v");
+    const bool unsupported_standard = not_measured || supported.find(direction) == std::string::npos;
+    if (unsupported_standard)
+        log_error("unsupported IO standard %s for port %s, %s on a high %s bank\n", iostandard.c_str(),
+                  ci->name.c_str(ctx),
+                  direction == 'I'   ? "an input"
+                  : direction == 'O' ? "an output"
+                                     : "bidirectional",
+                  is_hp_bank ? "performance" : "range");
+
     if (!boost::starts_with(iostandard, "LVTTL") && !boost::starts_with(iostandard, "LVCMOS"))
         return;
+
+    // The cell type is "PAD" here, so the bank type comes from the site the pad
+    // sits on.  Testing the type never matched and sent every pad down the
+    // high-performance branch below.
+    bool is_iob33 = boost::contains(belname, "IOB33");
+    const bool is_virtex7 = boost::starts_with(ctx->args.device, "xc7v");
+    const NetInfo *pad_net = ci->getPort(id_PAD);
+    const bool is_output = pad_net != nullptr && pad_net->driver.cell != nullptr;
+
+    // None of the LVCMOS12 drive codes of Virtex-7 has been seen in a Vivado
+    // bitstream, and the one row write_io_config has for them is not the code
+    // of any strength on the parts where they could be measured.
+    const bool lvcmos12_code_unknown = is_virtex7 && !is_iob33 && is_output && iostandard == "LVCMOS12";
+    if (lvcmos12_code_unknown)
+        log_error("port %s: LVCMOS12 outputs are not supported on Virtex-7\n", ci->name.c_str(ctx));
 
     // no drive strength attribute: use default
     if (!ci->attrs.count(id_DRIVE))
         return;
     auto drive = int_or_default(ci->attrs, id_DRIVE, 0);
 
-    // The cell type is "PAD" here, so the bank type comes from the site the pad
-    // sits on.  Testing the type never matched and sent every pad down the
-    // high-performance branch below.
-    bool is_iob33 = boost::contains(belname, "IOB33");
     if (is_iob33) {
         if (drive == 4 || drive == 8 || drive == 12)
             return;
@@ -962,6 +1132,14 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
         if ((iostandard == "LVCMOS18" || iostandard == "LVTTL") && drive == 24)
             return;
     } else { // IOB18
+        // Of the LVCMOS15 and LVCMOS18 drive codes of Virtex-7 only the 12 mA
+        // ones have been seen in a Vivado bitstream, and write_io_config has no
+        // other to write: any other strength would come out as LVCMOS18's 12 mA.
+        const bool is_lvcmos15_or_18 = iostandard == "LVCMOS15" || iostandard == "LVCMOS18";
+        const bool drive_code_unknown = is_virtex7 && is_output && is_lvcmos15_or_18 && drive != 12;
+        if (drive_code_unknown)
+            log_error("unsupported DRIVE strength %d for port %s: %s on Virtex-7 is supported at 12 mA only\n", drive,
+                      ci->name.c_str(ctx), iostandard.c_str());
         if (drive == 2 || drive == 4 || drive == 6 || drive == 8)
             return;
         if (iostandard != "LVCMOS12" && (drive == 12 || drive == 16))
@@ -1299,6 +1477,25 @@ void XC7Packer::pack_iologic()
         }
     }
 
+    // An ILOGIC has one inverter for the pad's undelayed input, on its way to the
+    // IDDR or ISERDESE2 and to the fabric alike.  Vivado stops on the two at once
+    // too (DRC PDRC-158, "DINV uses more than one arc").
+    auto check_inverted_d = [&](CellInfo *ci, NetInfo *d) {
+        const bool inverts_d = bool_or_default(ci->params, id_IS_D_INVERTED, false);
+        if (!inverts_d)
+            return;
+        CellInfo *drv = d->driver.cell;
+        const bool comes_delayed = drv->type == id_IDELAYE2;
+        NetInfo *input = comes_delayed ? drv->getPort(id_IDATAIN) : d;
+        for (auto &usr : input->users) {
+            const bool needs_it_as_it_is = usr.cell != ci && usr.cell->type != id_IDELAYE2;
+            if (needs_it_as_it_is)
+                log_error("%s '%s' has IS_D_INVERTED, but its input also goes to '%s': the ILOGIC cannot invert it for "
+                          "one only\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), ctx->nameOf(usr.cell));
+        }
+    };
+
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
         if (ci->type == id_ODDR) {
@@ -1445,6 +1642,7 @@ void XC7Packer::pack_iologic()
             else
                 log_error("%s '%s' has D input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                           ctx->nameOf(ci), drv->type.c_str(ctx));
+            check_inverted_d(ci, d);
 
             SiteIndex il_site = get_ilogic_site(io_bel, ci);
 
@@ -1538,6 +1736,12 @@ void XC7Packer::pack_iologic()
                 else
                     log_error("%s '%s' has DDLY input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), drv->type.c_str(ctx));
+                // The delayed input does not pass the inverter, but D does when it
+                // is connected too.
+                NetInfo *undelayed = ci->getPort(id_D);
+                const bool d_is_connected_too = undelayed != nullptr && undelayed == drv->getPort(id_IDATAIN);
+                if (d_is_connected_too)
+                    check_inverted_d(ci, undelayed);
             } else if (iobdelay == "NONE") {
                 NetInfo *d = ci->getPort(id_D);
                 if (!d || !d->driver.cell)
@@ -1549,6 +1753,7 @@ void XC7Packer::pack_iologic()
                 else
                     log_error("%s '%s' has D input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), drv->type.c_str(ctx));
+                check_inverted_d(ci, d);
             } else {
                 log_error("%s '%s' has unsupported IOBDELAY value '%s'\n", ci->type.c_str(ctx), ctx->nameOf(ci),
                           iobdelay.c_str());

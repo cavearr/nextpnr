@@ -19,10 +19,12 @@
 
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
+#include "log.h"
 #include "nextpnr.h"
 #include "uarch/xilinx/pack.h"
 #include "uarch/xilinx/xilinx.h"
@@ -67,6 +69,16 @@ TEST_F(XilinxPackTest, pack_cfg_startupe2)
     EXPECT_EQ(ci->type, id_STARTUP_STARTUP);
     EXPECT_NE(ci->bel, BelId());
     EXPECT_EQ(ctx->getBelType(ci->bel), id_STARTUP_STARTUP);
+}
+
+TEST_F(XilinxPackTest, pack_cfg_xadc_takes_its_site)
+{
+    CellInfo *ci = ctx->createCell(ctx->id("xadc"), id_XADC);
+    XC7Packer p(ctx, xil);
+    p.pack_cfg();
+    EXPECT_EQ(ci->type, id_XADC_XADC);
+    ASSERT_NE(ci->bel, BelId());
+    EXPECT_EQ(ctx->getBelType(ci->bel), id_XADC_XADC);
 }
 
 TEST_F(XilinxPackTest, pack_cfg_bscane2_chain)
@@ -227,6 +239,31 @@ TEST_F(XilinxPackTest, cells_ibufgds_alias)
     EXPECT_NE(ci->ports.count(id_O), size_t(0));
 }
 
+// The IBUF_LOW_PWR parameter of a buffer was ignored. The XDC wins over it, as in Vivado.
+TEST_F(XilinxPackTest, a_port_takes_the_ibuf_low_pwr_of_its_buffer)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    for (const char *name : {"E3", "D3"}) {
+        CellInfo *port = ctx->createCell(ctx->id(name), ctx->id("$nextpnr_ibuf"));
+        CellInfo *buf = ctx->createCell(ctx->idf("%s_ibuf", name), id_IBUF);
+        port->addOutput(id_O);
+        buf->addInput(id_I);
+        buf->addOutput(id_O);
+        NetInfo *net = ctx->createNet(ctx->id(name));
+        port->connectPort(id_O, net);
+        buf->connectPort(id_I, net);
+        port->attrs[id_PACKAGE_PIN] = std::string(name);
+        port->attrs[id_IOSTANDARD] = std::string("SSTL15");
+        buf->params[ibuf_low_pwr] = std::string("FALSE");
+    }
+    ctx->cells.at(ctx->id("D3"))->attrs[ibuf_low_pwr] = std::string("TRUE");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("E3"))->attrs, ibuf_low_pwr, ""), "FALSE");
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("D3"))->attrs, ibuf_low_pwr, ""), "TRUE");
+}
+
 // An IBUFGDS on two top-level ports, clk_p and clk_n, as yosys leaves them.
 static std::pair<CellInfo *, CellInfo *> create_diff_input(Context *ctx)
 {
@@ -245,6 +282,78 @@ static std::pair<CellInfo *, CellInfo *> create_diff_input(Context *ctx)
     buf->connectPort(id_I, ctx->nets.at(ctx->id("clk_p")).get());
     buf->connectPort(id_IB, ctx->nets.at(ctx->id("clk_n")).get());
     return std::make_pair(p_port, n_port);
+}
+
+// An OBUF on the top-level port q, as yosys leaves it. Returns the port and the buffer.
+static std::pair<CellInfo *, CellInfo *> create_output(Context *ctx)
+{
+    CellInfo *port = ctx->createCell(ctx->id("q"), ctx->id("$nextpnr_obuf"));
+    CellInfo *buf = ctx->createCell(ctx->id("ob"), id_OBUF);
+    port->addInput(id_I);
+    buf->addInput(id_I);
+    buf->addOutput(id_O);
+    NetInfo *net = ctx->createNet(ctx->id("q"));
+    buf->connectPort(id_O, net);
+    port->connectPort(id_I, net);
+    port->attrs[id_PACKAGE_PIN] = std::string("H5");
+    return std::make_pair(port, buf);
+}
+
+// The parameters of a buffer used to be ignored: this one came out at 12 mA and slow. They are read in any case.
+TEST_F(XilinxPackTest, a_port_takes_the_parameters_of_its_buffer)
+{
+    auto output = create_output(ctx);
+    output.second->params[id_IOSTANDARD] = std::string("LVTTL");
+    output.second->params[id_DRIVE] = Property(8, 32);
+    output.second->params[id_SLEW] = std::string("fast");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    const CellInfo *pad = ctx->cells.at(ctx->id("q")).get();
+    EXPECT_EQ(str_or_default(pad->attrs, id_IOSTANDARD, ""), "LVTTL");
+    EXPECT_EQ(int_or_default(pad->attrs, id_DRIVE, 0), 8);
+    EXPECT_EQ(str_or_default(pad->attrs, id_SLEW, ""), "FAST");
+}
+
+TEST_F(XilinxPackTest, the_xdc_wins_over_the_parameters_of_a_buffer)
+{
+    auto output = create_output(ctx);
+    output.first->attrs[id_IOSTANDARD] = std::string("LVCMOS33");
+    output.first->attrs[id_DRIVE] = std::string("16");
+    output.first->attrs[id_SLEW] = std::string("SLOW");
+    output.second->params[id_IOSTANDARD] = std::string("LVTTL");
+    output.second->params[id_DRIVE] = Property(8, 32);
+    output.second->params[id_SLEW] = std::string("FAST");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    const CellInfo *pad = ctx->cells.at(ctx->id("q")).get();
+    EXPECT_EQ(str_or_default(pad->attrs, id_IOSTANDARD, ""), "LVCMOS33");
+    EXPECT_EQ(int_or_default(pad->attrs, id_DRIVE, 0), 16);
+    EXPECT_EQ(str_or_default(pad->attrs, id_SLEW, ""), "SLOW");
+}
+
+// "DEFAULT" is the library's value for a buffer that has no standard of its own.
+TEST_F(XilinxPackTest, a_buffer_with_the_default_standard_gives_its_port_none)
+{
+    auto output = create_output(ctx);
+    output.second->params[id_IOSTANDARD] = std::string("DEFAULT");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+}
+
+// Both ports of a pair take the standard of their buffer.
+TEST_F(XilinxPackTest, both_ports_of_a_pair_take_the_standard_of_their_buffer)
+{
+    auto ports = create_diff_input(ctx);
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("E3");
+    ctx->cells.at(ctx->id("ib"))->params[id_IOSTANDARD] = std::string("LVDS_25");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_p"))->attrs, id_IOSTANDARD, ""), "LVDS_25");
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_n"))->attrs, id_IOSTANDARD, ""), "LVDS_25");
 }
 
 // The two ports of a differential pair share one standard, and the XDC may give
@@ -292,7 +401,137 @@ TEST_F(XilinxPackTest, diff_pair_with_two_standards_is_an_error)
     EXPECT_THROW(p.pack_io(), log_execution_error_exception);
 }
 
+// IBUF_LOW_PWR too: on the N port alone, it wins over the parameter of the buffer.
+TEST_F(XilinxPackTest, diff_pair_takes_the_ibuf_low_pwr_of_the_n_port)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    auto ports = create_diff_input(ctx);
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("E3");
+    ports.first->attrs[id_IOSTANDARD] = std::string("DIFF_SSTL15");
+    ports.second->attrs[ibuf_low_pwr] = std::string("TRUE");
+    ctx->cells.at(ctx->id("ib"))->params[ibuf_low_pwr] = std::string("FALSE");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_p"))->attrs, ibuf_low_pwr, ""), "TRUE");
+    EXPECT_EQ(str_or_default(ctx->cells.at(ctx->id("clk_n"))->attrs, ibuf_low_pwr, ""), "TRUE");
+}
+
+TEST_F(XilinxPackTest, diff_pair_with_two_values_of_ibuf_low_pwr_is_an_error)
+{
+    const IdString ibuf_low_pwr = ctx->id("IBUF_LOW_PWR");
+    auto ports = create_diff_input(ctx);
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("E3");
+    ports.first->attrs[id_IOSTANDARD] = std::string("DIFF_SSTL15");
+    ports.first->attrs[ibuf_low_pwr] = std::string("TRUE");
+    ports.second->attrs[ibuf_low_pwr] = std::string("FALSE");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+}
+
 // Helper: create an SRLC32E with the ports a real (yosys) design carries.
+// An input buffer, whose output may go to a LUT.
+static NetInfo *create_input(Context *ctx, bool to_fabric)
+{
+    CellInfo *io = ctx->createCell(ctx->id("pad"), ctx->id("$nextpnr_ibuf"));
+    io->addOutput(id_O);
+    io->connectPort(id_O, ctx->createNet(ctx->id("pad")));
+    io->attrs[id_PACKAGE_PIN] = std::string("C17");
+    io->attrs[id_IOSTANDARD] = std::string("LVCMOS33");
+    CellInfo *buf = ctx->createCell(ctx->id("buf"), id_IBUF);
+    buf->addInput(id_I);
+    buf->addOutput(id_O);
+    buf->connectPort(id_I, ctx->nets.at(ctx->id("pad")).get());
+    NetInfo *d = ctx->createNet(ctx->id("d"));
+    buf->connectPort(id_O, d);
+    if (to_fabric) {
+        CellInfo *lut = ctx->createCell(ctx->id("lut"), id_LUT1);
+        lut->addInput(id_I0);
+        lut->connectPort(id_I0, d);
+    }
+    return d;
+}
+
+// An IDDR with IS_D_INVERTED behind an input buffer, whose input may also go to a LUT.
+static void create_inverted_iddr(Context *ctx, bool also_to_fabric)
+{
+    NetInfo *d = create_input(ctx, also_to_fabric);
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    iddr->addInput(id_D);
+    iddr->connectPort(id_D, d);
+    iddr->params[id_IS_D_INVERTED] = Property(1, 1);
+}
+
+// An ISERDESE2 with IS_D_INVERTED that takes the delayed input of a pad, whose input also goes to a LUT. Its D may be
+// connected too.
+static void create_inverted_iserdes(Context *ctx, bool with_d)
+{
+    NetInfo *d = create_input(ctx, true);
+    NetInfo *delayed = ctx->createNet(ctx->id("delayed"));
+    CellInfo *idelay = ctx->createCell(ctx->id("idelay"), id_IDELAYE2);
+    idelay->addInput(id_IDATAIN);
+    idelay->connectPort(id_IDATAIN, d);
+    idelay->addOutput(id_DATAOUT);
+    idelay->connectPort(id_DATAOUT, delayed);
+    CellInfo *iserdes = ctx->createCell(ctx->id("iserdes"), id_ISERDESE2);
+    iserdes->addInput(id_DDLY);
+    iserdes->connectPort(id_DDLY, delayed);
+    if (with_d) {
+        iserdes->addInput(id_D);
+        iserdes->connectPort(id_D, d);
+    }
+    iserdes->params[id_IOBDELAY] = std::string("IFD");
+    iserdes->params[id_IS_D_INVERTED] = Property(1, 1);
+}
+
+TEST_F(XilinxPackTest, iddr_with_d_inverted_whose_input_goes_to_the_fabric_is_an_error)
+{
+    create_inverted_iddr(ctx, true);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_THROW(p.pack_iologic(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: IDDR 'iddr' has IS_D_INVERTED, but its input also goes to 'lut': the ILOGIC cannot "
+                            "invert it for one only\n");
+}
+
+TEST_F(XilinxPackTest, iddr_with_d_inverted_alone_is_accepted)
+{
+    create_inverted_iddr(ctx, false);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_NO_THROW(p.pack_iologic());
+}
+
+TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_connected_whose_input_goes_to_the_fabric_is_an_error)
+{
+    create_inverted_iserdes(ctx, true);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_THROW(p.pack_iologic(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: ISERDESE2 'iserdes' has IS_D_INVERTED, but its input also goes to 'lut': the "
+                            "ILOGIC cannot invert it for one only\n");
+}
+
+// The delayed input does not pass the inverter.
+TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_not_connected_is_accepted)
+{
+    create_inverted_iserdes(ctx, false);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_NO_THROW(p.pack_iologic());
+}
+
 static CellInfo *create_srlc32e(Context *ctx, const char *name)
 {
     CellInfo *ci = ctx->createCell(ctx->id(name), id_SRLC32E);
@@ -396,6 +635,60 @@ class XilinxPackTestK325t : public ::testing::Test
     XilinxImpl *xil;
 };
 
+// The IOB features of an IBUFGDS on the pair Y13/Y12 of an HP bank, packed and written
+static std::string hp_diff_input_fasm(Context *ctx, XilinxImpl *xil, const std::string &iostandard,
+                                      const dict<IdString, Property> &params = {})
+{
+    auto ports = create_diff_input(ctx);
+    ctx->cells.at(ctx->id("ib"))->params = params;
+    ports.first->attrs[id_PACKAGE_PIN] = std::string("Y13");
+    ports.second->attrs[id_PACKAGE_PIN] = std::string("Y12");
+    for (CellInfo *port : {ports.first, ports.second})
+        port->attrs[id_IOSTANDARD] = iostandard;
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_pad = ci->type == id_PAD;
+        if (is_pad)
+            ctx->bindBel(ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string()), ci, STRENGTH_LOCKED);
+    }
+    for (BelId bel : ctx->getBels()) {
+        for (const char *name : {"$PACKER_GND_DRV", "$PACKER_VCC_DRV"}) {
+            CellInfo *drv = ctx->cells.at(ctx->id(name)).get();
+            const bool bel_takes_driver = drv->bel == BelId() && ctx->getBelType(bel) == drv->type;
+            if (bel_takes_driver)
+                ctx->bindBel(bel, drv, STRENGTH_LOCKED);
+        }
+    }
+    std::stringstream out;
+    xil->write_fasm(out);
+    return out.str();
+}
+
+// A differential input on an HP bank always got the 100 ohm termination (IBUFDS_BANK_GLUE) and the high-performance
+// receiver. Vivado sets them with DIFF_TERM TRUE and IBUF_LOW_PWR FALSE. The names the Zynq-7 database does not have
+// are the same bits as names it has.
+TEST_F(XilinxPackTestK325t, hp_diff_input_with_the_defaults)
+{
+    const std::string fasm = hp_diff_input_fasm(ctx, xil, "DIFF_SSTL15");
+    EXPECT_NE(fasm.find(".IOB_Y0.LVDS_SSTL12_SSTL135_SSTL15.IN_DIFF\n"), std::string::npos) << fasm;
+    for (const char *feature : {"IBUFDS_BANK_GLUE", "ZIBUF_LOW_PWR", ".IOB_Y0.SSTL12_SSTL135_SSTL15.IN_DIFF",
+                                ".IOB_Y0.LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY"})
+        EXPECT_EQ(fasm.find(feature), std::string::npos) << feature << "\n" << fasm;
+}
+
+TEST_F(XilinxPackTestK325t, hp_diff_input_with_diff_term_and_high_performance)
+{
+    dict<IdString, Property> params;
+    params[id_DIFF_TERM] = std::string("TRUE");
+    params[ctx->id("IBUF_LOW_PWR")] = std::string("FALSE");
+    const std::string fasm = hp_diff_input_fasm(ctx, xil, "LVDS", params);
+    EXPECT_NE(fasm.find(".IOB_Y0.IBUFDS_BANK_GLUE\n"), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find(".DIFF.ZIBUF_LOW_PWR\n"), std::string::npos) << fasm;
+}
+
 TEST_F(XilinxPackTestK325t, pack_io_pcie_retype_preplace)
 {
     // PCIE_2_1 must retype to PCIE_2_1_PCIE_2_1 in pack_io and then bind to
@@ -407,6 +700,239 @@ TEST_F(XilinxPackTestK325t, pack_io_pcie_retype_preplace)
     p.pack_gbs();
     EXPECT_NE(ci->bel, BelId());
     EXPECT_EQ(ctx->getBelType(ci->bel), id_PCIE_2_1_PCIE_2_1);
+}
+
+// An IOBUF_DCIEN or IOBUFDS_DCIEN on the given package pins. Each of its inputs is on a net of the port's name, which a
+// test may create first to drive it.
+static void create_dcien(Context *ctx, IdString type, std::vector<std::pair<IdString, const char *>> pads)
+{
+    CellInfo *buf = ctx->createCell(ctx->id("buf"), type);
+    for (auto &pad : pads) {
+        const IdString name = ctx->id(pad.second);
+        NetInfo *net = ctx->createNet(name);
+        CellInfo *io = ctx->createCell(name, ctx->id("$nextpnr_iobuf"));
+        io->addOutput(id_O);
+        io->connectPort(id_O, net);
+        io->attrs[id_PACKAGE_PIN] = std::string(pad.second);
+        io->attrs[id_IOSTANDARD] = std::string(pads.size() == 2 ? "DIFF_SSTL15" : "SSTL15");
+        buf->addInout(pad.first);
+        buf->connectPort(pad.first, net);
+    }
+    for (IdString port : {id_I, id_T, id_IBUFDISABLE, id_DCITERMDISABLE}) {
+        buf->addInput(port);
+        auto net = ctx->nets.find(port);
+        const bool has_net = net != ctx->nets.end();
+        buf->connectPort(port, has_net ? net->second.get() : ctx->createNet(port));
+    }
+    buf->addOutput(id_O);
+    buf->connectPort(id_O, ctx->createNet(ctx->id("from_pad")));
+}
+
+// Packs the I/O, binds each pad to the bel the packer gave it and each constant to one of its bels, and writes the FASM
+static std::string pack_io_and_write_fasm(Context *ctx, XilinxImpl *xil)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_pad = ci->type == id_PAD;
+        if (is_pad)
+            ctx->bindBel(ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string()), ci, STRENGTH_LOCKED);
+    }
+    for (BelId bel : ctx->getBels()) {
+        for (const char *name : {"$PACKER_GND_DRV", "$PACKER_VCC_DRV"}) {
+            CellInfo *drv = ctx->cells.at(ctx->id(name)).get();
+            const bool bel_takes_driver = drv->bel == BelId() && ctx->getBelType(bel) == drv->type;
+            if (bel_takes_driver)
+                ctx->bindBel(bel, drv, STRENGTH_LOCKED);
+        }
+    }
+    std::stringstream out;
+    xil->write_fasm(out);
+    return out.str();
+}
+
+// IOBUF_DCIEN stopped the packer with an uncaught std::out_of_range. Its disable inputs go to the two buffers of the
+// site, and each sets its own feature.
+TEST_F(XilinxPackTestK325t, iobuf_dcien)
+{
+    create_dcien(ctx, id_IOBUF_DCIEN, {{id_IO, "Y13"}});
+    const std::string fasm = pack_io_and_write_fasm(ctx, xil);
+    const CellInfo *obuf = ctx->nets.at(ctx->id("Y13"))->driver.cell;
+    ASSERT_NE(obuf, nullptr);
+    EXPECT_EQ(obuf->type, id_IOB18_OUTBUF_DCIEN);
+    EXPECT_EQ(obuf->getPort(id_DCITERMDISABLE), ctx->nets.at(id_DCITERMDISABLE).get());
+    const CellInfo *ibuf = ctx->nets.at(ctx->id("from_pad"))->driver.cell;
+    ASSERT_NE(ibuf, nullptr);
+    EXPECT_EQ(ibuf->type, id_IOB18_INBUF_DCIEN);
+    EXPECT_EQ(ibuf->getPort(id_IBUFDISABLE), ctx->nets.at(id_IBUFDISABLE).get());
+    EXPECT_NE(fasm.find(".IOB_Y0.DCITERMDISABLE.I\n"), std::string::npos) << fasm;
+    EXPECT_NE(fasm.find(".IOB_Y0.IBUFDISABLE.I\n"), std::string::npos) << fasm;
+}
+
+// Tied low, both are the site's default: Vivado does not route them and sets no feature.
+TEST_F(XilinxPackTestK325t, iobuf_dcien_tied_low)
+{
+    CellInfo *gnd = ctx->createCell(ctx->id("gnd"), id_GND);
+    gnd->addOutput(id_Y);
+    gnd->connectPort(id_Y, ctx->createNet(id_IBUFDISABLE));
+    CellInfo *gnd2 = ctx->createCell(ctx->id("gnd2"), id_GND);
+    gnd2->addOutput(id_Y);
+    gnd2->connectPort(id_Y, ctx->createNet(id_DCITERMDISABLE));
+    create_dcien(ctx, id_IOBUF_DCIEN, {{id_IO, "Y13"}});
+    const std::string fasm = pack_io_and_write_fasm(ctx, xil);
+    EXPECT_EQ(fasm.find("DISABLE.I\n"), std::string::npos) << fasm;
+}
+
+// The pair sets them on its two halves.
+TEST_F(XilinxPackTestK325t, iobufds_dcien)
+{
+    create_dcien(ctx, id_IOBUFDS_DCIEN, {{id_IO, "Y13"}, {id_IOB, "Y12"}});
+    const std::string fasm = pack_io_and_write_fasm(ctx, xil);
+    for (const char *feature : {".IOB_Y0.DCITERMDISABLE.I\n", ".IOB_Y1.DCITERMDISABLE.I\n", ".IOB_Y0.IBUFDISABLE.I\n",
+                                ".IOB_Y1.IBUFDISABLE.I\n"})
+        EXPECT_NE(fasm.find(feature), std::string::npos) << feature << fasm;
+}
+
+// E3 is on an HR bank, whose sites have no DCITERMDISABLE. Vivado does not place it either.
+TEST_F(XilinxPackTest, iobuf_dcien_on_an_hr_bank_is_an_error)
+{
+    create_dcien(ctx, id_IOBUF_DCIEN, {{id_IO, "E3"}});
+    EXPECT_THROW(pack_io_and_write_fasm(ctx, xil), log_execution_error_exception);
+}
+
+// The kintex7 database does not describe the XADC site yet. preplace_unique bound nothing, and the placer stopped
+// later with a message that did not say why; the packer says it now.
+TEST_F(XilinxPackTestK325t, pack_cfg_xadc_without_a_site_in_the_chipdb_is_an_error)
+{
+    CellInfo *ci = ctx->createCell(ctx->id("xadc"), id_XADC);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    EXPECT_THROW(p.pack_cfg(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(ci->bel, BelId());
+    EXPECT_EQ(errors.str(),
+              "ERROR: XADC 'xadc': the chipdb of xc7k325tffg676-1 has no XADC_XADC site, so it cannot be placed\n");
+}
+
+class XilinxPackTestVx485t : public ::testing::Test
+{
+  protected:
+    virtual void SetUp()
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7vx485tffg1761-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    virtual void TearDown() { delete ctx; }
+
+    // A port on BA22, a pin of a RIOB18, with its buffer as yosys leaves it.
+    void add_port(bool is_output, const char *drive, const char *iostandard = "LVCMOS18")
+    {
+        CellInfo *io = ctx->createCell(ctx->id("port"), ctx->id(is_output ? "$nextpnr_obuf" : "$nextpnr_ibuf"));
+        CellInfo *buf = ctx->createCell(ctx->id("buf"), is_output ? id_OBUF : id_IBUF);
+        NetInfo *net = ctx->createNet(ctx->id("port"));
+        buf->addInput(id_I);
+        buf->addOutput(id_O);
+        if (is_output) {
+            io->addInput(id_I);
+            io->connectPort(id_I, net);
+            buf->connectPort(id_O, net);
+        } else {
+            io->addOutput(id_O);
+            io->connectPort(id_O, net);
+            buf->connectPort(id_I, net);
+        }
+        io->attrs[id_PACKAGE_PIN] = std::string("BA22");
+        io->attrs[id_IOSTANDARD] = std::string(iostandard);
+        const bool has_drive = drive != nullptr;
+        if (has_drive)
+            io->attrs[id_DRIVE] = std::string(drive);
+    }
+
+    ArchArgs chipArgs;
+    Context *ctx;
+    XilinxImpl *xil;
+};
+
+// The drive code of LVCMOS18 on Virtex-7 is known at 12 mA only. Any other strength was built with that one.
+TEST_F(XilinxPackTestVx485t, lvcmos18_output_at_another_strength_than_12_is_an_error)
+{
+    add_port(true, "8");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: unsupported DRIVE strength 8 for port port: LVCMOS18 on Virtex-7 is supported at "
+                            "12 mA only\n");
+}
+
+TEST_F(XilinxPackTestVx485t, lvcmos18_output_at_12_is_accepted)
+{
+    add_port(true, "12");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
+}
+
+// An input has no drive: its DRIVE is ignored.
+TEST_F(XilinxPackTestVx485t, lvcmos18_input_with_a_drive_is_accepted)
+{
+    add_port(false, "8");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
+}
+
+// The same for LVCMOS15, whose other strengths came out as LVCMOS18 at 12 mA.
+TEST_F(XilinxPackTestVx485t, lvcmos15_output_at_another_strength_than_12_is_an_error)
+{
+    add_port(true, "8", "LVCMOS15");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: unsupported DRIVE strength 8 for port port: LVCMOS15 on Virtex-7 is supported at "
+                            "12 mA only\n");
+}
+
+TEST_F(XilinxPackTestVx485t, lvcmos15_output_at_12_is_accepted)
+{
+    add_port(true, "12", "LVCMOS15");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
+}
+
+// No LVCMOS12 drive code is known there: an output was built, with or without a DRIVE, with one that is none of them.
+TEST_F(XilinxPackTestVx485t, lvcmos12_output_is_an_error)
+{
+    add_port(true, nullptr, "LVCMOS12");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_THROW(p.pack_io(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: port port: LVCMOS12 outputs are not supported on Virtex-7\n");
+}
+
+TEST_F(XilinxPackTestVx485t, lvcmos12_input_is_accepted)
+{
+    add_port(false, "8", "LVCMOS12");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    EXPECT_NO_THROW(p.pack_io());
 }
 
 // Helper: a RAMB36E1 as yosys emits it for a single-port-width memory.
@@ -588,6 +1114,51 @@ TEST_F(XilinxPackTest, lut6_2_with_a_bel_and_no_output_is_an_error)
     XC7Packer p(ctx, xil);
     EXPECT_THROW(p.split_lut6_2(), log_execution_error_exception);
 }
+
+// An open DI or S of a carry is tied low: each gets a LUT of its own that reads ground, instead of reading the X input
+// or the LUT of its position, which another cell may use.
+TEST_F(XilinxPackTest, open_carry_inputs_are_tied_low)
+{
+    XC7Packer p(ctx, xil);
+    auto connect = [&](CellInfo *ci, const std::string &port, const std::string &net) {
+        IdString name = ctx->id(net);
+        ci->connectPort(ctx->id(port), ctx->nets.count(name) ? ctx->nets.at(name).get() : ctx->createNet(name));
+    };
+    // a CARRY4 with DI and S[0] open
+    CellInfo *c4 = p.create_cell(id_CARRY4, ctx->id("c4"));
+    connect(c4, "CYINIT", "ci");
+    for (int i = 0; i < 4; i++) {
+        connect(c4, stringf("O[%d]", i), stringf("o%d", i));
+        if (i > 0)
+            connect(c4, stringf("S[%d]", i), stringf("s%d", i));
+    }
+    // a MUXCY without a DI port, as yosys writes an instance that leaves DI out
+    CellInfo *muxcy = ctx->createCell(ctx->id("m"), id_MUXCY);
+    muxcy->addInput(id_CI);
+    muxcy->addInput(id_S);
+    muxcy->addOutput(id_O);
+    connect(muxcy, "CI", "mci");
+    connect(muxcy, "S", "ms");
+    connect(muxcy, "O", "mo");
+
+    p.pack_constants();
+    p.pack_carries();
+
+    auto reads_ground = [&](const std::string &cell, const std::string &port) {
+        NetInfo *net = ctx->cells.at(ctx->id(cell))->getPort(ctx->id(port));
+        if (net == nullptr || net->driver.cell == nullptr)
+            return false;
+        NetInfo *lut_in = net->driver.cell->getPort(id_I0);
+        return lut_in != nullptr && lut_in->name == ctx->id("$PACKER_GND_NET");
+    };
+    const std::string packed = "c4$split$muxcy0$PACKED_CARRY4$";
+    for (int i = 0; i < 4; i++)
+        EXPECT_TRUE(reads_ground(packed, stringf("DI%d", i))) << "DI" << i;
+    EXPECT_TRUE(reads_ground(packed, "S0"));
+    EXPECT_FALSE(reads_ground(packed, "S1"));
+    EXPECT_TRUE(reads_ground("m$PACKED_CARRY4$", "DI0"));
+}
+
 // ---------------------------------------------------------------------------
 // Replication of a flip-flop whose sinks the placement spread apart (replicate.cc)
 
@@ -704,4 +1275,85 @@ TEST_F(XilinxReplicateTest, spread_flip_flop_is_split_towards_its_far_sinks)
     EXPECT_EQ(far_on_copy, 4);
     EXPECT_EQ(near_on_orig, 4);
     EXPECT_TRUE(ctx->isBelLocationValid(copy->bel));
+}
+
+// A port q of the standard and direction (I input, O output, B bidirectional) on a package pin, with its buffer as
+// yosys leaves it.
+static void create_port(Context *ctx, const char *pin, const char *iostandard, char direction)
+{
+    const char *port_type = direction == 'I' ? "$nextpnr_ibuf" : direction == 'O' ? "$nextpnr_obuf" : "$nextpnr_iobuf";
+    const IdString buf_type = direction == 'I' ? id_IBUF : direction == 'O' ? id_OBUF : id_IOBUF;
+    const IdString pad_port = direction == 'I' ? id_I : direction == 'O' ? id_O : id_IO;
+    CellInfo *port = ctx->createCell(ctx->id("q"), ctx->id(port_type));
+    CellInfo *buf = ctx->createCell(ctx->id("buf"), buf_type);
+    NetInfo *net = ctx->createNet(ctx->id("q"));
+    if (direction != 'O') {
+        port->addOutput(id_O);
+        port->connectPort(id_O, net);
+    }
+    if (direction != 'I')
+        port->addInput(id_I);
+    if (direction == 'O')
+        port->connectPort(id_I, net);
+    buf->addInput(id_I);
+    buf->addInput(id_T);
+    buf->addOutput(id_O);
+    if (direction == 'B')
+        buf->addInout(id_IO);
+    buf->connectPort(pad_port, net);
+    port->attrs[id_PACKAGE_PIN] = std::string(pin);
+    port->attrs[id_IOSTANDARD] = std::string(iostandard);
+}
+
+// What packing that port says: nothing, or the error.
+static std::string pack_port(const char *device, const char *pin, const char *iostandard, char direction)
+{
+    init_share_dirname();
+    ArchArgs args;
+    args.device = device;
+    Context ctx(args);
+    ctx.uarch->init(&ctx);
+    ctx.late_init();
+    create_port(&ctx, pin, iostandard, direction);
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(&ctx, reinterpret_cast<XilinxImpl *>(ctx.uarch.get()));
+    p.pack_constants();
+    try {
+        p.pack_io();
+    } catch (log_execution_error_exception &) {
+    }
+    log_streams.pop_back();
+    return errors.str();
+}
+
+// B13 is on a high-range bank. These were built without a drive or an input buffer, and nothing said so.
+TEST(XilinxIoStandardTest, a_standard_a_high_range_bank_cannot_write_is_an_error)
+{
+    const char *hr = "xc7a50tcsg324-1";
+    EXPECT_EQ(pack_port(hr, "B13", "PCI33_3", 'O'),
+              "ERROR: unsupported IO standard PCI33_3 for port q, an output on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "HSTL_I_12", 'I'),
+              "ERROR: unsupported IO standard HSTL_I_12 for port q, an input on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "SSTL18_I", 'B'),
+              "ERROR: unsupported IO standard SSTL18_I for port q, bidirectional on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "LVCMOS17", 'I'),
+              "ERROR: unsupported IO standard LVCMOS17 for port q, an input on a high range bank\n");
+    EXPECT_EQ(pack_port(hr, "B13", "SSTL18_I", 'O'), "");
+    EXPECT_EQ(pack_port(hr, "B13", "SSTL18_II", 'B'), "");
+    EXPECT_EQ(pack_port(hr, "B13", "lvcmos33", 'B'), "");
+}
+
+// U2 is on a high-performance bank.
+TEST(XilinxIoStandardTest, a_standard_a_high_performance_bank_cannot_write_is_an_error)
+{
+    const char *hp = "xc7k160tffg676-2";
+    EXPECT_EQ(pack_port(hp, "U2", "HSTL_I", 'O'),
+              "ERROR: unsupported IO standard HSTL_I for port q, an output on a high performance bank\n");
+    EXPECT_EQ(pack_port(hp, "U2", "SSTL18_II", 'B'),
+              "ERROR: unsupported IO standard SSTL18_II for port q, bidirectional on a high performance bank\n");
+    EXPECT_EQ(pack_port(hp, "U2", "LVDCI_18", 'O'),
+              "ERROR: unsupported IO standard LVDCI_18 for port q, an output on a high performance bank\n");
+    EXPECT_EQ(pack_port(hp, "U2", "HSTL_I", 'I'), "");
+    EXPECT_EQ(pack_port(hp, "U2", "SSTL15_T_DCI", 'B'), "");
 }

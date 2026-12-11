@@ -65,7 +65,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             return str;
         }
     };
-    auto split_to_args = [](const std::string &str, bool group_brackets) {
+    // A word that starts with a quote runs to the next quote, spaces, braces and brackets included, as Tcl reads
+    // it: LOCK_PINS "I0:A6 I1:A5" or -dict "IOSTANDARD LVDS_25 DIFF_TERM TRUE" was split at its spaces. A quote
+    // inside a word, or inside braces or brackets, is an ordinary character, as before.
+    auto split_to_args = [&](const std::string &str, bool group_brackets) {
         std::vector<std::string> split_args;
         std::string buffer;
         auto flush = [&]() {
@@ -74,7 +77,22 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             buffer.clear();
         };
         int brcount = 0;
+        bool quoted = false;
         for (char c : str) {
+            const bool inside_a_quoted_word = quoted;
+            if (inside_a_quoted_word) {
+                const bool closes_the_quote = c == '"';
+                if (closes_the_quote)
+                    quoted = false;
+                buffer += c;
+                continue;
+            }
+            const bool opens_a_quoted_word = group_brackets && c == '"' && brcount == 0 && buffer.empty();
+            if (opens_a_quoted_word) {
+                quoted = true;
+                buffer += c;
+                continue;
+            }
             if ((c == '[' || c == '{') && group_brackets) {
                 ++brcount;
             }
@@ -93,6 +111,9 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             }
             buffer += c;
         }
+        const bool quote_left_open = quoted;
+        if (quote_left_open)
+            log_error("unbalanced quote in '%s' (on line %d)\n", str.c_str(), lineno);
         flush();
         return split_args;
     };
@@ -347,7 +368,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 num_errors++;
                 goto nextline;
             } else if (arguments.at(1) == "-dict") {
-                std::vector<std::string> dict_args = split_to_args(strip_quotes(arguments.at(2)), false);
+                // a Tcl list: a value in braces or quotes is one word, spaces and all
+                std::vector<std::string> dict_args = tcl_words(strip_quotes(arguments.at(2)));
                 if ((dict_args.size() % 2) != 0) {
                     log_nonfatal_error("expected an even number of argument for dictionary (on line %d)\n", lineno);
                     num_errors++;
@@ -360,11 +382,26 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             } else {
                 arg_pairs.emplace_back(std::move(arguments.at(1)), std::move(arguments.at(2)));
             }
+            // Vivado reads {TRUE}, "TRUE" and TRUE as one value. Kept with its braces or quotes, a value
+            // read as another one: DIFF_TERM {TRUE} as false, PACKAGE_PIN "E3" as a package pin named "E3".
+            for (auto &pair : arg_pairs)
+                pair.second = strip_quotes(pair.second);
             // Warning : ug835 has lowercase example, so probably supporting lowercase too is needed
             if (arg_pairs.size() == 1 && arg_pairs.front().first == "INTERNAL_VREF") { // get_iobanks not supported
                 log_warning("INTERNAL_VREF isn't supported, ignoring (on line %d)\n", lineno);
                 continue;
             }
+            // A slave bank of a DCI cascade leaves its own VRN and VRP pins unconnected, or uses them as I/O.
+            // Were the constraint ignored, each of them would calibrate against those pins, not the master's resistors.
+            // Vivado reads property names in any case, and a -dict can carry it among other properties.
+            const bool sets_dci_cascade = std::any_of(
+                    arg_pairs.begin(), arg_pairs.end(), [](const std::pair<std::string, std::string> &pair) {
+                        return boost::algorithm::to_upper_copy(pair.first) == "DCI_CASCADE";
+                    });
+            if (sets_dci_cascade)
+                log_error("DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN and VRP pins (on "
+                          "line %d)\n",
+                          lineno);
             if (arguments.at(3).size() > 2 && arguments.at(3) == "[current_design]") {
                 log_warning("[current_design] isn't supported, ignoring (on line %d)\n", lineno);
                 continue;
@@ -405,9 +442,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 // misses are reported (verbose-only) inside get_cells now
                 dest.insert(dest.end(), dest_loc.begin(), dest_loc.end());
             }
-            auto normalize_pull_value = [&](const std::string &raw) {
-                return raw.empty() ? std::string() : boost::algorithm::to_upper_copy(strip_quotes(raw));
-            };
+            auto normalize_pull_value = [](const std::string &raw) { return boost::algorithm::to_upper_copy(raw); };
             for (auto c : dest) {
                 for (const auto &pair : arg_pairs) {
                     if (ctx->debug)

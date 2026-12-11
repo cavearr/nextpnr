@@ -1,0 +1,374 @@
+{
+ "units": "ps",
+ "classes": {
+  "sgl": {
+   "rise": 0.5405,
+   "fall": 1.3113
+  },
+  "dbl": {
+   "rise": 0.5088,
+   "fall": 1.3326
+  },
+  "quad": {
+   "rise": 0.5435,
+   "fall": 1.4474
+  },
+  "hex": {
+   "rise": 0.5112,
+   "fall": 1.3233
+  },
+  "lvb": {
+   "rise": 0.4947,
+   "fall": 1.1884
+  },
+  "lv": {
+   "rise": 0.5001,
+   "fall": 1.3217
+  },
+  "lh": {
+   "rise": 0.6055,
+   "fall": 1.4454
+  }
+ },
+ "lut_pin": {
+  "A1": {
+   "rise": 360.6,
+   "fall": 756.9
+  },
+  "A2": {
+   "rise": 357.0,
+   "fall": 748.3
+  },
+  "A3": {
+   "rise": 280.2,
+   "fall": 594.8
+  },
+  "A4": {
+   "rise": 246.5,
+   "fall": 525.7
+  },
+  "A5": {
+   "rise": 154.1,
+   "fall": 344.8
+  },
+  "A6": {
+   "rise": 88.8,
+   "fall": 185.1
+  }
+ },
+ "per_use": {
+  "fan": {
+   "rise": 20.8,
+   "fall": 46.9
+  },
+  "byp": {
+   "rise": 25.7,
+   "fall": 49.2
+  }
+ },
+ "lut_stage_overhead": 0,
+ "clk_q": [
+  141,
+  465
+ ],
+ "setup": {
+  "D": [
+   100,
+   150
+  ],
+  "CE": [
+   100,
+   450
+  ],
+  "SR": [
+   100,
+   670
+  ],
+  "WE": [
+   100,
+   880
+  ],
+  "DI": [
+   100,
+   590
+  ],
+  "WA": [
+   100,
+   200
+  ]
+ },
+ "hold": {
+  "D": [
+   70,
+   192
+  ],
+  "CE": [
+   0,
+   0
+  ],
+  "SR": [
+   0,
+   0
+  ],
+  "WE": [
+   48,
+   166
+  ],
+  "DI": [
+   144,
+   346
+  ],
+  "WA": [
+   170,
+   728
+  ]
+ },
+ "bram": {
+  "setup": {
+   "ADDR": [
+    268,
+    715
+   ],
+   "WE": [
+    291,
+    681
+   ],
+   "EN": [
+    205,
+    592
+   ],
+   "RST": [
+    233,
+    508
+   ],
+   "DI_WF": [
+    345,
+    886
+   ],
+   "DI_NC": [
+    345,
+    886
+   ],
+   "DI_RF": [
+    139,
+    390
+   ]
+  },
+  "hold": {
+   "ADDR": [
+    180,
+    360
+   ],
+   "WE": [
+    89,
+    197
+   ],
+   "EN": [
+    96,
+    227
+   ],
+   "RST": [
+    189,
+    453
+   ],
+   "DI_WF": [
+    296,
+    667
+   ],
+   "DI_NC": [
+    296,
+    667
+   ],
+   "DI_RF": [
+    155,
+    405
+   ]
+  },
+  "clk_q": {
+   "DO": [
+    585,
+    2454
+   ]
+  }
+ },
+ "dsp48e1": {
+  "A->P": [
+   609,
+   4050
+  ],
+  "B->P": [
+   571,
+   3880
+  ],
+  "C->P": [
+   308,
+   1925
+  ],
+  "PCIN->P": [
+   246,
+   1606
+  ],
+  "CARRYIN->P": [
+   352,
+   1498
+  ],
+  "A->PCOUT": [
+   631,
+   4269
+  ],
+  "B->PCOUT": [
+   593,
+   4074
+  ],
+  "C->PCOUT": [
+   331,
+   2133
+  ],
+  "PCIN->PCOUT": [
+   267,
+   1812
+  ],
+  "A->CARRYOUT": [
+   603,
+   4039
+  ],
+  "B->CARRYOUT": [
+   565,
+   3843
+  ],
+  "C->CARRYOUT": [
+   302,
+   1901
+  ],
+  "CARRYCASCIN->P": [
+   262,
+   1213
+  ],
+  "CARRYCASCIN->PCOUT": [
+   283,
+   1421
+  ],
+  "add:A->P": [
+   404,
+   2197
+  ],
+  "add:B->P": [
+   405,
+   2176
+  ],
+  "add:C->P": [
+   308,
+   1925
+  ],
+  "add:PCIN->P": [
+   246,
+   1606
+  ],
+  "add:CARRYCASCIN->P": [
+   262,
+   1213
+  ],
+  "add:CARRYIN->P": [
+   352,
+   1498
+  ],
+  "add:A->PCOUT": [
+   426,
+   2402
+  ],
+  "add:B->PCOUT": [
+   428,
+   2382
+  ],
+  "add:C->PCOUT": [
+   331,
+   2133
+  ],
+  "add:PCIN->PCOUT": [
+   267,
+   1812
+  ],
+  "add:CARRYCASCIN->PCOUT": [
+   283,
+   1421
+  ],
+  "add:A->CARRYCASCOUT": [
+   414,
+   2546
+  ],
+  "add:B->CARRYCASCOUT": [
+   415,
+   2525
+  ],
+  "add:C->CARRYCASCOUT": [
+   317,
+   2274
+  ],
+  "add:PCIN->CARRYCASCOUT": [
+   255,
+   1955
+  ],
+  "add:CARRYCASCIN->CARRYCASCOUT": [
+   271,
+   1563
+  ],
+  "A->CARRYCASCOUT": [
+   618,
+   4412
+  ],
+  "B->CARRYCASCOUT": [
+   580,
+   4217
+  ],
+  "C->CARRYCASCOUT": [
+   317,
+   2274
+  ],
+  "PCIN->CARRYCASCOUT": [
+   255,
+   1955
+  ],
+  "CARRYCASCIN->CARRYCASCOUT": [
+   271,
+   1563
+  ],
+  "clk->P": [
+   126,
+   478
+  ],
+  "preg_setup": [
+   146,
+   30
+  ],
+  "preg_hold": [
+   0,
+   0
+  ]
+ },
+ "site_zero": true,
+ "sources": {
+  "classes.sgl": "fall: fit (measured); rise: VC707 rise/fall ratio (estimated, fast corner not measured)",
+  "classes.dbl": "fall: fit (measured); rise: VC707 rise/fall ratio (estimated, fast corner not measured)",
+  "classes.quad": "fall: fit (measured); rise: VC707 rise/fall ratio (estimated, fast corner not measured)",
+  "classes.hex": "fall: fit (measured); rise: VC707 rise/fall ratio (estimated, fast corner not measured)",
+  "classes.lvb": "fall: fit (measured); rise: VC707 rise/fall ratio (estimated, fast corner not measured)",
+  "classes.lv": "fall: fit (measured); rise: VC707 rise/fall ratio (estimated, fast corner not measured)",
+  "classes.lh": "fall: fit (measured); rise: VC707 rise/fall ratio (estimated, fast corner not measured)",
+  "lut_pin.A1": "fall: fit (measured); rise: 0.48 x fall, VC707 ratio (estimated)",
+  "lut_pin.A2": "fall: fit (measured); rise: 0.48 x fall, VC707 ratio (estimated)",
+  "lut_pin.A3": "fall: fit (measured); rise: 0.48 x fall, VC707 ratio (estimated)",
+  "lut_pin.A4": "fall: fit (measured); rise: 0.48 x fall, VC707 ratio (estimated)",
+  "lut_pin.A5": "fall: fit (measured); rise: 0.48 x fall, VC707 ratio (estimated)",
+  "lut_pin.A6": "fall: fit (measured, A6 recovered from the decoder fix); rise: 0.48 x fall, VC707 ratio (estimated)",
+  "per_use.fan": "fall: fit (measured); rise: VC707 ratio (estimated)",
+  "per_use.byp": "fall: fit (measured); rise: VC707 ratio (estimated)",
+  "clk_q": "max 465: measured (Vivado, mean over worst paths; library 456); min 141: library fast corner",
+  "setup": "max: measured (Vivado library setup on the worst paths) + 149 uncertainty; min: stub 100 (unused by setup analysis)",
+  "hold": "library [fast min, slow max] (FDRE C->D/CE/R, RAMD64E WE/I/WADR worst bit); negative library holds (CE -45, R -20) clipped to 0",
+  "bram": "library (RAMB36E1/RAMB18E1 get_timing_arcs; slow max equals the prjxray SDF); setup max + 149 uncertainty; hold [fast min, slow max] replaces the SDF window (-566..360 for ADDR); DO clock-to-out without output register",
+  "dsp48e1": "A->P, B->P max: measured on routed legend64 (4050/3880); other max: library x 1.058 (the measured excess over the library on A->P/B->P, same configuration difference assumed); min: library fast corner; clk->P: library (P/PCOUT); preg_setup max: library PREG setup - A->P arc (-119) + 149 uncertainty, min 146 kept (estimated); preg_hold: library (0)",
+  "site_zero": "measured: Vivado times the carry-chain link (CARRY4 CO3 -> COUT, site pip COUTUSED) and in-slice LUT/CARRY4 -> flip-flop D (site pips [A-D]FFMUX, [A-D]5FFMUX from O5/O6/XOR/CY/F7/F8) as net delay 0.000; the 20 ps stub becomes 0",
+  "not covered": "LUT RAM / SRL clock-to-out, CARRY4 and MUXF arcs: prjxray SDF (stock generator; CARRY4 slow max agrees with Vivado routed figures to ~0.02 ns, CI->CO3 0.114 = Vivado); other site stubs SITE_NULL 20 ps: stock stub (in the fit's unclassed rest); LUT cell arc 10 ps base: fit convention (the stage cost is on lut_pin)"
+ },
+ "source": "consistent calibration (sonata-cal conscal, 2026-11-30): routing factors from an endpoint-level fit of nextpnr's STA to Vivado's slow corner on the json2dcp conversion of the same routes (A, B, F1 fitted; H held out; json2dcp with the dual-exit fix, so that Vivado times every net), objective: asymmetric L1 on nextpnr/Vivado - 1 (tau 0.80), top-20 Vivado endpoints of each route held in [1.00, 1.03]; every other entry from Vivado's library or measurement (see 'sources'). Uses the generator keys 'setup', 'hold', 'clk_q', 'bram' and 'site_zero' (see README.md)"
+}

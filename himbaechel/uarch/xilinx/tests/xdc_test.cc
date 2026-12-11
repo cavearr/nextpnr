@@ -19,7 +19,9 @@
 
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
 #include "log.h"
@@ -188,4 +190,108 @@ TEST_F(XilinxXdcTest, conflicting_pulltype_does_not_overwrite_existing_pull)
                  log_execution_error_exception);
     ASSERT_EQ(sda->attrs.count(ctx->id("PULLTYPE")), 1U);
     EXPECT_EQ(sda->attrs.at(ctx->id("PULLTYPE")).as_string(), "PULLUP");
+}
+
+// Vivado reads {TRUE}, "TRUE" and TRUE as one value. A value that kept its braces or quotes read as another
+// one: DIFF_TERM {TRUE} as false, so the pair had no termination; PACKAGE_PIN "E3" as a package pin named "E3".
+TEST_F(XilinxXdcTest, braced_quoted_and_bare_values_are_the_same_value)
+{
+    const std::vector<std::string> ports = {"braced", "quoted", "bare", "in_a_dict"};
+    for (const std::string &port : ports)
+        ctx->createCell(ctx->id(port), ctx->id("$nextpnr_ibuf"));
+    parse("set_property DIFF_TERM {TRUE} [get_ports braced]\n"
+          "set_property IOSTANDARD {LVDS_25} [get_ports braced]\n"
+          "set_property PACKAGE_PIN {E3} [get_ports braced]\n"
+          "set_property DIFF_TERM \"TRUE\" [get_ports quoted]\n"
+          "set_property IOSTANDARD \"LVDS_25\" [get_ports quoted]\n"
+          "set_property PACKAGE_PIN \"E3\" [get_ports quoted]\n"
+          "set_property DIFF_TERM TRUE [get_ports bare]\n"
+          "set_property IOSTANDARD LVDS_25 [get_ports bare]\n"
+          "set_property PACKAGE_PIN E3 [get_ports bare]\n"
+          "set_property -dict {DIFF_TERM {TRUE} IOSTANDARD \"LVDS_25\" PACKAGE_PIN E3} [get_ports in_a_dict]\n");
+    for (const std::string &port : ports) {
+        const CellInfo *cell = ctx->cells.at(ctx->id(port)).get();
+        EXPECT_EQ(cell->attrs.at(ctx->id("DIFF_TERM")).as_string(), "TRUE") << port;
+        EXPECT_EQ(cell->attrs.at(ctx->id("IOSTANDARD")).as_string(), "LVDS_25") << port;
+        EXPECT_EQ(cell->attrs.at(ctx->id("PACKAGE_PIN")).as_string(), "E3") << port;
+        EXPECT_EQ(cell->attrs.at(ctx->id("LOC")).as_string(), "E3") << port;
+    }
+}
+
+// A value in braces is one word, spaces and all: LOCK_PINS takes a list. In a -dict it was split at the spaces,
+// and the dictionary had an odd number of words.
+TEST_F(XilinxXdcTest, a_braced_value_with_spaces_is_kept_whole)
+{
+    CellInfo *a = ctx->createCell(ctx->id("lut_a"), ctx->id("LUT2"));
+    CellInfo *b = ctx->createCell(ctx->id("lut_b"), ctx->id("LUT2"));
+    parse("set_property LOCK_PINS {I0:A6 I1:A5} [get_cells lut_a]\n"
+          "set_property -dict {LOCK_PINS {I0:A6 I1:A5}} [get_cells lut_b]\n");
+    EXPECT_EQ(a->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+    EXPECT_EQ(b->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
+// A value in quotes is one word too, as Vivado reads it. The line was split at the spaces before the quotes were
+// stripped, and the first half ended in an unbalanced quote.
+TEST_F(XilinxXdcTest, a_quoted_value_with_spaces_is_kept_whole)
+{
+    CellInfo *quoted = ctx->createCell(ctx->id("lut_quoted"), ctx->id("LUT2"));
+    CellInfo *braced = ctx->createCell(ctx->id("lut_braced"), ctx->id("LUT2"));
+    parse("set_property LOCK_PINS \"I0:A6 I1:A5\" [get_cells lut_quoted]\n"
+          "set_property LOCK_PINS {I0:A6 I1:A5} [get_cells lut_braced]\n");
+    EXPECT_EQ(quoted->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+    EXPECT_EQ(braced->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
+TEST_F(XilinxXdcTest, a_quoted_dict_is_read_as_its_braced_form)
+{
+    CellInfo *quoted = ctx->createCell(ctx->id("quoted"), ctx->id("$nextpnr_ibuf"));
+    CellInfo *braced = ctx->createCell(ctx->id("braced"), ctx->id("$nextpnr_ibuf"));
+    CellInfo *lut_quoted = ctx->createCell(ctx->id("lut_quoted"), ctx->id("LUT2"));
+    CellInfo *lut_braced = ctx->createCell(ctx->id("lut_braced"), ctx->id("LUT2"));
+    parse("set_property -dict \"IOSTANDARD LVDS_25 DIFF_TERM TRUE\" [get_ports quoted]\n"
+          "set_property -dict {IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports braced]\n"
+          "set_property -dict \"LOCK_PINS {I0:A6 I1:A5}\" [get_cells lut_quoted]\n"
+          "set_property -dict {LOCK_PINS {I0:A6 I1:A5}} [get_cells lut_braced]\n");
+    for (const CellInfo *cell : {quoted, braced}) {
+        EXPECT_EQ(cell->attrs.at(ctx->id("IOSTANDARD")).as_string(), "LVDS_25") << cell->name.c_str(ctx);
+        EXPECT_EQ(cell->attrs.at(ctx->id("DIFF_TERM")).as_string(), "TRUE") << cell->name.c_str(ctx);
+    }
+    EXPECT_EQ(lut_quoted->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+    EXPECT_EQ(lut_braced->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
+TEST_F(XilinxXdcTest, a_value_with_an_unbalanced_quote_is_an_error)
+{
+    CellInfo *p = ctx->createCell(ctx->id("p"), ctx->id("$nextpnr_ibuf"));
+    EXPECT_THROW(parse("set_property IOSTANDARD \"LVDS_25 [get_ports p]\n"), log_execution_error_exception);
+    EXPECT_EQ(p->attrs.count(ctx->id("IOSTANDARD")), 0U);
+}
+
+// A DCI cascade lets a bank use the VRN and VRP resistors of another bank; nextpnr calibrates every bank against its
+// own pins, so it stops instead of building a bitstream whose slave banks reference floating pins.
+TEST_F(XilinxXdcTest, dci_cascade_is_an_error_that_says_so)
+{
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    EXPECT_THROW(parse("set_property DCI_CASCADE {32 34} [get_iobanks 33]\n"), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN and VRP "
+                            "pins (on line 1)\n");
+}
+
+// The same constraint in lowercase, or inside a -dict with other properties, stops with the same message, not with
+// the one about get_iobanks targets.
+TEST_F(XilinxXdcTest, dci_cascade_in_lowercase_or_in_a_dict_is_an_error)
+{
+    for (const std::string constraint :
+         {"set_property dci_cascade {32 34} [get_iobanks 33]\n",
+          "set_property -dict {INTERNAL_VREF 0.75 DCI_CASCADE {32 34}} [get_iobanks 33]\n"}) {
+        std::ostringstream errors;
+        log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+        EXPECT_THROW(parse(constraint), log_execution_error_exception);
+        log_streams.pop_back();
+        EXPECT_EQ(errors.str(), "ERROR: DCI_CASCADE isn't supported: each bank with DCI standards uses its own VRN "
+                                "and VRP pins (on line 1)\n")
+                << constraint;
+    }
 }

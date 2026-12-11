@@ -182,6 +182,7 @@ struct XC7Packer : public XilinxPacker
 
     // Carries
     bool has_illegal_fanout(NetInfo *carry);
+    void tie_open_carry_inputs();
     void pack_carries();
 
     // IO

@@ -609,6 +609,15 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;
+        // Never route THROUGH a BUFR site (its I -> O site pip).  A placed
+        // BUFR's nets end at I and start at O, so they never need it, and the
+        // FASM writer configures a BUFR from its cell only: an unbound site
+        // crossed as routing gets no IN_USE and passes nothing on hardware.
+        // The BUFR-datapath guard above holds only while the design has no
+        // BUFR; with one anywhere, a pad -> BUFG clock was routed through an
+        // unused BUFR next to its pad (examples/cmoda7-bufr-bufg).
+        if (extra_data.bel_name == ID_BUFR)
+            return true;
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {
@@ -2066,11 +2075,21 @@ void XilinxImpl::assign_cell_tags()
                 if (chipdb_has_mem_timing)
                     ci->timing_index = mem_timing;
             }
+            // A LUT that pack_carries gave to a chain, for an S or DI input, sits in the chain's cluster at the
+            // position of that input and reaches the CARRY4 inside the site: its position's output mux stays free.
+            // A CARRY4 of another cluster, or a CYINIT or CIN, is reached from outside the site, through that
+            // output mux: the O5 half of an instantiated LUT6_2, a cluster of its own, feeding a chain's CYINIT
+            // let the placer put a used 5FF beside it, and the route failed.
             ct.lut.only_drives_carry = false;
-            if (ci->cluster != ClusterId() && ct.lut.output_count > 0 && ct.lut.output_sigs[0] != nullptr &&
-                ct.lut.output_sigs[0]->users.entries() == 1 &&
-                (*ct.lut.output_sigs[0]->users.begin()).cell->type == id_CARRY4)
-                ct.lut.only_drives_carry = true;
+            const bool drives_one_port = ci->cluster != ClusterId() && ct.lut.output_count > 0 &&
+                                         ct.lut.output_sigs[0] != nullptr &&
+                                         ct.lut.output_sigs[0]->users.entries() == 1;
+            if (drives_one_port) {
+                const PortRef &reader = *ct.lut.output_sigs[0]->users.begin();
+                const bool reader_is_own_carry = reader.cell->type == id_CARRY4 && reader.cell->cluster == ci->cluster;
+                const bool reader_is_s_or_di = reader.port != id_CYINIT && reader.port != id_CIN;
+                ct.lut.only_drives_carry = reader_is_own_carry && reader_is_s_or_di;
+            }
 
             const IdString addr_msb_sigs[] = {id_WA7, id_WA8, id_WA9};
             for (int i = 0; i < 3; i++)
@@ -2118,8 +2137,42 @@ void XilinxImpl::assign_cell_tags()
             IdString variant = ctx->idf("%s_%s_%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP",
                                         read_sdp ? "RSDP" : "RTDP", write_mode_a, write_mode_b);
             ci->timing_index = ctx->get_cell_timing_idx(variant);
+        } else if (ci->type == id_DSP48E1_DSP48E1 && chipdb_has_dsp_variants()) {
+            // The multiplier or the adder alone, with the product combinational or in the P register (see
+            // the chipdb generator: only a chipdb made with --timing-cal and a "dsp48e1" table has them).
+            auto param_str = [&](const char *name) {
+                auto fnd = ci->params.find(ctx->id(name));
+                return fnd == ci->params.end() ? std::string() : (fnd->second.is_string ? fnd->second.as_string() : std::string());
+            };
+            const bool adder_only = param_str("USE_MULT") == "NONE";
+            const bool preg = int_or_default(ci->params, ctx->id("PREG"), 1) != 0;
+            const int idx = adder_only ? (preg ? dsp_variant_idx[2] : dsp_variant_idx[1]) : (preg ? dsp_variant_idx[0] : -1);
+            if (idx >= 0)
+                ci->timing_index = idx;
         }
     }
+}
+
+// Whether the chipdb carries the DSP48E1 timing variants (X_DSP_PREG, X_DSP_ADD, X_DSP_ADD_PREG), found by name
+// among its cell timings, so that a chipdb without them leaves the cell as it was and makes no new IdString.
+bool XilinxImpl::chipdb_has_dsp_variants()
+{
+    if (!dsp_variants_known) {
+        dsp_variants_known = true;
+        static const char *names[3] = {"X_DSP_PREG", "X_DSP_ADD", "X_DSP_ADD_PREG"};
+        for (int i = 0; i < 3; i++)
+            dsp_variant_idx[i] = -1;
+        if (ctx->speed_grade == nullptr)
+            return false;
+        const auto &types = ctx->speed_grade->cell_types;
+        for (int t = 0; t < types.ssize(); t++) {
+            const std::string &n = IdString(types[t].type_variant).str(ctx);
+            for (int i = 0; i < 3; i++)
+                if (n == names[i])
+                    dsp_variant_idx[i] = t;
+        }
+    }
+    return dsp_variant_idx[0] >= 0 || dsp_variant_idx[1] >= 0 || dsp_variant_idx[2] >= 0;
 }
 
 void XilinxImpl::index_control_sets()

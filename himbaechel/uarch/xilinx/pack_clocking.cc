@@ -178,6 +178,21 @@ void XilinxPacker::preplace_unique(CellInfo *cell)
             return;
         }
     }
+    // Nothing was bound. When the chipdb has no site of this type at all (an XADC on a family whose database does not
+    // describe it yet), the placer used to stop later with a message that did not say why.
+    bool chipdb_has_the_site = false;
+    for (auto bel : ctx->getBels()) {
+        const bool bel_is_of_this_type = ctx->getBelType(bel) == cell->type;
+        if (bel_is_of_this_type) {
+            chipdb_has_the_site = true;
+            break;
+        }
+    }
+    const bool chipdb_lacks_the_site = !chipdb_has_the_site;
+    if (chipdb_lacks_the_site)
+        log_error("%s '%s': the chipdb of %s has no %s site, so it cannot be placed\n",
+                  str_or_default(cell->attrs, id_X_ORIG_TYPE, cell->type.str(ctx)).c_str(), ctx->nameOf(cell),
+                  ctx->args.device.c_str(), cell->type.c_str(ctx));
 }
 
 // Undo a global buffer sitting between an input pad and a PLL/MMCM reference
