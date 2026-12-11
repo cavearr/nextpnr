@@ -1,5 +1,5 @@
 {
-    "note": "Per family: the speed grade X-Ray's delays are (the grade of the part its fuzzers ran on) and, per other grade, the factor on every delay. Vivado 2026.1, one design placed and routed once per device and re-timed on each grade of it (open_checkpoint -part, the same route): the sum of get_net_delays -interconnect_only (slow max) over every connection, divided by the sum on X-Ray's grade. Per connection the ratio is nearly constant (xc7a50t -2: median 0.817, 10% to 90% of connections 0.790 to 0.831). A grade that is not here keeps X-Ray's delays: -2L (Vivado times an xc7a50t-2L as a -2 and an xc7a50tl-2L close to a -1), -1IL and -1Q (as -1 on an xc7s50), and every virtex7 grade (not measured). A die of another fabric than the one the family's delays were measured on has its own factors under \"dies\", for every grade: Vivado's sum over the sum the generator's delays give on Vivado's own route of that die. The xc7z030 and the xc7z045 (which the xc7z035 shares) are kintex7 fabric, and zynq7's X-Ray delays are an xc7z010's, artix7 fabric; the xc7z100 was not measured and keeps X-Ray's delays. The factor scales the cell arcs too, because Vivado's own cell arcs change with the grade by about the same factor (write_sdf of the same routes on each grade, every IOPATH and setup arc of every cell, the sum over the sum on X-Ray's grade): artix7 -2 0.829 and -3 0.747, spartan7 -2 0.829, zynq7 -2 0.829 and -3 0.747, kintex7 -1 1.216. Two differ: kintex7 -3, whose cell arcs change by 0.970 against its factor of 0.914, and the xc7z030 and the xc7z045, whose cell arcs change by about 0.61, 0.50 and 0.49 (-1, -2, -3) from an xc7z010 -1 against the dies' factors of about 0.75, 0.61 and 0.56.",
+    "note": "Per family: the speed grade X-Ray's delays are (the grade of the part its fuzzers ran on) and, per other grade, the factor on every delay. Vivado 2026.1, one design placed and routed once per device and re-timed on each grade of it (open_checkpoint -part, the same route): the sum of get_net_delays -interconnect_only (slow max) over every connection, divided by the sum on X-Ray's grade. Per connection the ratio is nearly constant (xc7a50t -2: median 0.817, 10% to 90% of connections 0.790 to 0.831). A grade that is not here keeps X-Ray's delays: -2L (Vivado times an xc7a50t-2L as a -2 and an xc7a50tl-2L close to a -1), -1IL and -1Q (as -1 on an xc7s50), and every virtex7 grade (not measured). A die of another fabric than the one the family's delays were measured on has its own factors under \"dies\", for every grade: Vivado's sum over the sum the generator's delays give on Vivado's own route of that die. The xc7z030, the xc7z045 (which the xc7z035 shares) and the xc7z100 are kintex7 fabric, and zynq7's X-Ray delays are an xc7z010's, artix7 fabric. The factor scales the cell arcs too, because Vivado's own cell arcs change with the grade by about the same factor (write_sdf of the same routes on each grade, every IOPATH and setup arc of every cell, the sum over the sum on X-Ray's grade): artix7 -2 0.829 and -3 0.747, spartan7 -2 0.829, zynq7 -2 0.829 and -3 0.747, kintex7 -1 1.216. Two differ: kintex7 -3, whose cell arcs change by 0.970 against its factor of 0.914, and the xc7z030, the xc7z045 and the xc7z100, whose cell arcs change by about 0.61, 0.50 and 0.49 (-1, -2, -3; Vivado has no -3 xc7z100) from an xc7z010 -1 against the dies' factors of about 0.75, 0.61 and 0.56.",
     "artix7": {
         "xray_grade": "1",
         "routes": "xc7a50tfgg484, xc7a50tcsg324, xc7a100tcsg324",
@@ -45,6 +45,13 @@
                     "1": 0.753,
                     "2": 0.607,
                     "3": 0.556
+                }
+            },
+            "xc7z100": {
+                "routes": "xc7z100ffg900",
+                "grades": {
+                    "1": 0.752,
+                    "2": 0.606
                 }
             }
         }
