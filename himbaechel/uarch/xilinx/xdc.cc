@@ -791,6 +791,14 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             }
             if (is_groups) {
                 const bool one_group = groups.size() == 1;
+                // [get_clocks] alone is every clock: no clock is left outside the group, and Vivado times every path
+                const bool one_group_of_every_clock = one_group && groups.front().complement;
+                if (one_group_of_every_clock) {
+                    log_warning("ignoring set_clock_groups with one group of every clock: no other clock to exclude, "
+                                "these paths stay timed (on line %d)\n",
+                                lineno);
+                    goto nextline;
+                }
                 if (one_group) {
                     // one group: asynchronous to every other clock
                     XdcClockSet others = groups.front();

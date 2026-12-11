@@ -546,6 +546,47 @@ TEST_F(XilinxClockExceptionTimingTest, one_group_keeps_its_own_paths)
     EXPECT_FLOAT_EQ(crit(d), 1.0f);
 }
 
+// Vivado: one group of every clock leaves no other clock, and every path stays timed. Taking the clocks outside the
+// group as every clock again excluded every crossing.
+TEST_F(XilinxClockExceptionTimingTest, one_group_of_every_clock_excludes_nothing)
+{
+    build();
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    parse("set_clock_groups -asynchronous -group [get_clocks]\n"
+          "set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks]\n");
+    log_streams.pop_back();
+    EXPECT_EQ(paths().size(), size_t(0));
+    EXPECT_NE(warnings.str().find("one group of every clock"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(on line 1)"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(on line 2)"), std::string::npos) << warnings.str();
+    apply_and_time();
+    EXPECT_FLOAT_EQ(crit(b), 1.0f);
+    EXPECT_FLOAT_EQ(crit(c), 1.0f);
+    EXPECT_FLOAT_EQ(crit(d), 1.0f);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
+}
+
+// One group whose selector finds no clock (a misspelled name, a net the design lacks) is an empty group: no clock in
+// it, nothing excluded, and a warning naming the line, as Vivado
+TEST_F(XilinxClockExceptionTimingTest, one_group_that_finds_no_clock_excludes_nothing)
+{
+    build();
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    parse("set_clock_groups -asynchronous -group [get_clocks clk_misspelled]\n"
+          "set_clock_groups -asynchronous -group [get_clocks -of [get_nets no_such_net]]\n");
+    apply_and_time();
+    log_streams.pop_back();
+    EXPECT_NE(warnings.str().find("no clock named 'clk_misspelled' (on line 1)"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("matches no launch clock"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(on line 2)"), std::string::npos) << warnings.str();
+    EXPECT_FLOAT_EQ(crit(b), 1.0f);
+    EXPECT_FLOAT_EQ(crit(c), 1.0f);
+    EXPECT_FLOAT_EQ(crit(d), 1.0f);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
+}
+
 // An exception whose clocks clock no register excludes nothing, and leaves no attribute
 TEST_F(XilinxClockExceptionTimingTest, an_exception_on_no_register_clock_excludes_nothing)
 {
