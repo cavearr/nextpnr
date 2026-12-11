@@ -44,6 +44,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
     std::string line;
     std::string linebuf;
     int lineno = 0;
+    int continuation_lines = 0;
     unsigned num_errors = 0;
     int missing_targets = 0;
 
@@ -343,11 +344,30 @@ void XilinxImpl::parse_xdc(const std::string &filename)
     };
 
     while (std::getline(in, line)) {
-        ++lineno;
+        lineno += 1 + continuation_lines;
+        continuation_lines = 0;
         // Trim comments, from # until end of the line
         size_t cstart = line.find('#');
         if (cstart != std::string::npos)
             line = line.substr(0, cstart);
+        // A backslash at the end of a line continues the command on the next line, as Tcl reads it: the backslash and
+        // the newline become a space. The messages name the line the command starts on.
+        auto continues = [](std::string &str) {
+            const size_t end = str.find_last_not_of('\r');
+            const bool ends_with_a_backslash = end != std::string::npos && str.at(end) == '\\';
+            if (ends_with_a_backslash)
+                str = str.substr(0, end) + " ";
+            return ends_with_a_backslash;
+        };
+        std::string next;
+        while (continues(line) && std::getline(in, next)) {
+            ++continuation_lines;
+            const size_t next_cstart = next.find('#');
+            const bool next_has_a_comment = next_cstart != std::string::npos;
+            if (next_has_a_comment)
+                next = next.substr(0, next_cstart);
+            line += next;
+        }
         if (isempty(line))
             continue;
         // a ';' ends a Tcl command; the Digilent master XDCs end every line with one
