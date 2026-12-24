@@ -1422,7 +1422,41 @@ void XC7Packer::pack_iologic()
 
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type == id_IDELAYE2) {
+        if (ci->type == id_IDELAYE2 && str_or_default(ci->params, id_DELAY_SRC, "IDATAIN") == "DATAIN") {
+            // The delay element is fed from the fabric, not from a pad, so any free IDELAYE2 would do. Clock
+            // forwarding (a delayed clock on an ODDR's C) is the use this is for: take the IDELAYE2 of the
+            // forwarded clock's own pad, which is an output and so leaves it unused.
+            NetInfo *d = ci->getPort(ctx->id("DATAIN"));
+            if (!d || !d->driver.cell)
+                log_error("%s '%s' has disconnected DATAIN input\n", ci->type.c_str(ctx), ctx->nameOf(ci));
+            NetInfo *dataout = ci->getPort(id_DATAOUT);
+            BelId io_bel, idelay_bel;
+            if (dataout != nullptr) {
+                for (auto &usr : dataout->users) {
+                    NetInfo *q = usr.cell->type == id_ODDR ? usr.cell->getPort(id_Q) : nullptr;
+                    if (q == nullptr)
+                        continue;
+                    for (auto &q_usr : q->users) {
+                        if (!boost::contains(q_usr.cell->type.str(ctx), "OUTBUF") || q_usr.cell->bel == BelId())
+                            continue;
+                        BelId bel = uarch->get_site_bel(get_idelay_site(q_usr.cell->bel, ci), id_IDELAYE2);
+                        if (bel != BelId() && ctx->checkBelAvail(bel)) {
+                            io_bel = q_usr.cell->bel;
+                            idelay_bel = bel;
+                        }
+                    }
+                }
+            }
+            if (idelay_bel == BelId())
+                log_error("%s '%s' with DELAY_SRC=DATAIN is only supported when its DATAOUT clocks an ODDR whose pad "
+                          "has a free IDELAYE2\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci));
+            log_info("   binding fabric delay cell '%s' to bel '%s'\n", ctx->nameOf(ci), ctx->nameOfBel(idelay_bel));
+            ctx->bindBel(idelay_bel, ci, STRENGTH_LOCKED);
+
+            ci->attrs[id_X_IO_BEL] = ctx->getBelName(io_bel).str(ctx);
+            iodelay_to_io[ci->name] = io_bel;
+        } else if (ci->type == id_IDELAYE2) {
             NetInfo *d = ci->getPort(id_IDATAIN);
             if (!d || !d->driver.cell)
                 log_error("%s '%s' has disconnected IDATAIN input\n", ci->type.c_str(ctx), ctx->nameOf(ci));
