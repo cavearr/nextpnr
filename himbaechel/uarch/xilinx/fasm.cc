@@ -2321,9 +2321,16 @@ struct FasmBackend
             // IS_OCLK_INVERTED=TRUE with neither bit set, an unprogrammed
             // state that corresponds to no value of the parameter.
             // (Port of nextpnr-xilinx c05f0d05.)
-            bool oclk_inv = bool_or_default(ci->params, id_IS_OCLK_INVERTED, false);
-            write_bit("IFF.INV_OCLK", oclk_inv);
-            write_bit("IFF.ZINV_OCLK", !oclk_inv);
+            // Vivado writes neither when OCLK is unused (NETWORKING mode, or OCLK tied): seen on every ISERDES of a
+            // VC707 design's Vivado bitstream.
+            NetInfo *oclk = ci->getPort(ctx->id("OCLK"));
+            const bool oclk_used = oclk != nullptr && oclk->driver.cell != nullptr &&
+                                   !oclk->driver.cell->type.in(id_PSEUDO_GND, id_PSEUDO_VCC);
+            if (oclk_used) {
+                bool oclk_inv = bool_or_default(ci->params, id_IS_OCLK_INVERTED, false);
+                write_bit("IFF.INV_OCLK", oclk_inv);
+                write_bit("IFF.ZINV_OCLK", !oclk_inv);
+            }
 
             std::string iobdelay = str_or_default(ci->params, id_IOBDELAY, "NONE");
             write_bit("IFFDELMUXE3.P0", (iobdelay == "IFD"));
