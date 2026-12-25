@@ -1379,13 +1379,16 @@ void XC7Packer::pack_iologic()
         const IdString gnd = ctx->id("$PACKER_GND_NET");
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
-            if (!ci->type.in(id_IDDR, id_ODDR))
+            const bool not_a_ddr_register = !ci->type.in(id_IDDR, id_ODDR);
+            if (not_a_ddr_register)
                 continue;
             NetInfo *set = ci->getPort(id_S), *reset = ci->getPort(id_R);
-            if (set == nullptr || reset == nullptr)
+            const bool has_one_at_most = set == nullptr || reset == nullptr;
+            if (has_one_at_most)
                 continue;
             const bool set_idle = set->name == gnd, reset_idle = reset->name == gnd;
-            if (!set_idle && !reset_idle)
+            const bool drives_both = !set_idle && !reset_idle;
+            if (drives_both)
                 log_error("%s '%s' drives both S and R; its site's flip-flop has one set/reset pin.\n",
                           ci->type.c_str(ctx), ctx->nameOf(ci));
             const IdString drop = set_idle ? id_S : id_R;
