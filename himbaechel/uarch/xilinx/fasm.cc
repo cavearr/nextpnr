@@ -642,6 +642,9 @@ struct FasmBackend
             if (lut5 && lut6) {
                 lbound = (i == 1) ? 0 : 32;
                 ubound = (i == 1) ? 32 : 64;
+            } else if (i == 1) {
+                // a 5LUT on its own: O5 reads only INIT[31:0], and Vivado leaves the unused O6 half clear
+                ubound = 32;
             }
             // SRL16E / SRLC32E: pack_srls() keeps the shift register's own
             // 16-/32-bit INIT on the SLICE_LUTX cell it creates, but that cell
