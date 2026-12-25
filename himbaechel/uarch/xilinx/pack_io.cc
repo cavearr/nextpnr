@@ -1372,6 +1372,27 @@ void XC7Packer::pack_iologic()
 {
     log_info("Packing IOLOGIC...\n");
     dict<IdString, BelId> iodelay_to_io;
+    // The I/O logic's flip-flop has one set/reset pin, SR, which both an IDDR's or ODDR's S and R become: one of them
+    // tied low is no set or reset at all (Xilinx's DDR3 PHY ties S of its DQS phase detector so) and is dropped, so
+    // the other is the one SR carries.  Both driven is a cell the site cannot be.
+    {
+        const IdString gnd = ctx->id("$PACKER_GND_NET");
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (!ci->type.in(id_IDDR, id_ODDR))
+                continue;
+            NetInfo *set = ci->getPort(id_S), *reset = ci->getPort(id_R);
+            if (set == nullptr || reset == nullptr)
+                continue;
+            const bool set_idle = set->name == gnd, reset_idle = reset->name == gnd;
+            if (!set_idle && !reset_idle)
+                log_error("%s '%s' drives both S and R; its site's flip-flop has one set/reset pin.\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci));
+            const IdString drop = set_idle ? id_S : id_R;
+            ci->disconnectPort(drop);
+            ci->ports.erase(drop);
+        }
+    }
     dict<IdString, XFormRule> iologic_rules;
 
     // IDDR
