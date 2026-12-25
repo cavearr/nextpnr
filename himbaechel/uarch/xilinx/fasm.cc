@@ -2673,22 +2673,28 @@ struct FasmBackend
         dict<std::string, std::set<int>> gclk_rows;
         const int grid_width = ctx->chip_info->width;
         std::set<int> rebuf_rows;
-        for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++)
-            if (ctx->get_tile_type(tile) == ctx->id("CLK_BUFG_REBUF"))
+        for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+            const bool is_rebuf = ctx->get_tile_type(tile) == ctx->id("CLK_BUFG_REBUF");
+            if (is_rebuf)
                 rebuf_rows.insert(tile / grid_width);
+        }
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             NetInfo *out_net = ci->type == id_BUFGCTRL && ci->bel != BelId() ? ci->getPort(id_O) : nullptr;
-            if (out_net == nullptr)
+            const bool drives_nothing = out_net == nullptr;
+            if (drives_nothing)
                 continue;
             for (auto &w : out_net->wires) {
                 PipId pip = w.second.pip;
-                if (pip == PipId() || pip.tile != ci->bel.tile)
+                const bool not_at_the_bufg = pip == PipId() || pip.tile != ci->bel.tile;
+                if (not_at_the_bufg)
                     continue;
                 auto &pd = chip_pip_info(ctx->chip_info, pip);
                 std::string dst = IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
-                if (boost::starts_with(dst, "CLK_BUFG_CK_GCLK"))
-                    gclk_rows["GCLK" + dst.substr(std::string("CLK_BUFG_CK_GCLK").size())].insert(pip.tile / grid_width);
+                const bool onto_a_lane = boost::starts_with(dst, "CLK_BUFG_CK_GCLK");
+                if (onto_a_lane)
+                    gclk_rows["GCLK" + dst.substr(std::string("CLK_BUFG_CK_GCLK").size())].insert(pip.tile /
+                                                                                                  grid_width);
             }
         }
 
@@ -2827,7 +2833,8 @@ struct FasmBackend
                 const int row = tile / grid_width;
                 for (auto &gclk : all_gclk) {
                     auto rows = gclk_rows.find(gclk);
-                    if (rows == gclk_rows.end())
+                    const bool lane_has_no_rows = rows == gclk_rows.end();
+                    if (lane_has_no_rows)
                         continue;
                     const int first = *rows->second.begin(), last = *rows->second.rbegin();
                     const bool inside = first < row && row < last;
