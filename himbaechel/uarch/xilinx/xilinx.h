@@ -203,6 +203,7 @@ struct XilinxImpl : HimbaechelAPI
     // Cached: is_pip_unavail is on the router's hot path.
     mutable bool design_has_bufr = false;
     mutable bool design_has_bufr_valid = false;
+    IdString idelmux_name; // the mux of an HP ILOGIC between the pad and its delay
     // Both inline, as on main: the router asks for every pip it explores.  Without -o pr-reserve and -o pr-window
     // they are the one is_pip_unavail call; those options' rules are out of line (pr_window.cc).
     bool checkPipAvail(PipId pip) const override

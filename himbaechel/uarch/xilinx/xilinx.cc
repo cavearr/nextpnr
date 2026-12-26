@@ -270,6 +270,7 @@ void XilinxImpl::init(Context *ctx)
     HimbaechelAPI::init(ctx);
     for (int i = 0; i < 6; i++)
         x_orig_port_ids[i] = ctx->id(stringf("X_ORIG_PORT_A%d", i + 1));
+    idelmux_name = ctx->id("IDELMUX");
 
     // Resolve the repeated-name bel types once (the placer looks buckets up per
     // cell); everything else buckets as its own type.
@@ -626,6 +627,12 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
         // unused BUFR next to its pad (examples/cmoda7-bufr-bufg).
         const bool crosses_bufr_site = extra_data.bel_name == ID_BUFR;
         if (crosses_bufr_site)
+            return true;
+        // An ILOGIC gives its input to the fabric, delayed or not, by a pip of the tile, and that pip carries the bits
+        // (IDELMUXE3, ZINV_D). The way through the site is the same wires with no bits: a delayed input came out
+        // without its delay. The chipdb has no such way in an HR ILOGIC, whose mux is IDELMUXE3.
+        const bool crosses_idelmux = extra_data.bel_name == idelmux_name.index;
+        if (crosses_idelmux)
             return true;
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
