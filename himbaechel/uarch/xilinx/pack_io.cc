@@ -1368,6 +1368,98 @@ void XC7Packer::fold_inverter(CellInfo *cell, std::string port)
     }
 }
 
+// Can this pad lend its IDELAYE2 to a delay fed from the fabric? The delayed signal leaves the I/O column through the
+// ILOGIC of the pad, so the pad's own input must be unused too.
+bool XC7Packer::pad_can_lend_its_idelay(BelId input_bel, const CellInfo *cell)
+{
+    SiteIndex site = uarch->get_bel_site(input_bel);
+    // A site has one input buffer bel for each kind of pad: alone, or either half of a pair
+    for (const char *name : {"IOB33.INBUF_EN", "IOB33M.INBUF_EN", "IOB33S.INBUF_EN", "IOB18.INBUF_DCIEN",
+                             "IOB18M.INBUF_DCIEN", "IOB18S.INBUF_DCIEN"}) {
+        BelId bel = uarch->get_site_bel(site, ctx->id(name));
+        const bool pad_input_is_used = bel != BelId() && !ctx->checkBelAvail(bel);
+        if (pad_input_is_used)
+            return false;
+    }
+    BelId idelay_bel = uarch->get_site_bel(get_idelay_site(input_bel, cell), id_IDELAYE2);
+    return idelay_bel != BelId() && ctx->checkBelAvail(idelay_bel);
+}
+
+// An IDELAYE2 with DELAY_SRC "DATAIN" takes its input from the fabric, so no pad fixes its place. When it delays the
+// clock of an ODDR (a forwarded clock) it goes next to the pad that ODDR drives. Any other goes to the first free pad,
+// in a clock region that already has a delay if there is one: each region with delays needs an IDELAYCTRL.
+void XC7Packer::place_fabric_idelay(CellInfo *ci, dict<IdString, BelId> &iodelay_to_io)
+{
+    NetInfo *datain = ci->getPort(ctx->id("DATAIN"));
+    const bool has_no_input = datain == nullptr || datain->driver.cell == nullptr;
+    if (has_no_input)
+        log_error("%s '%s' has DELAY_SRC DATAIN and a disconnected DATAIN input\n", ci->type.c_str(ctx),
+                  ctx->nameOf(ci));
+    // The pad input is not used. A constant on it has no route, and a 0 has become a 1 and an inverter by now
+    ci->disconnectPort(id_IDATAIN);
+    ci->params.erase(id_IS_IDATAIN_INVERTED);
+
+    auto input_bel_of = [&](BelId io_bel) {
+        const bool is_hp = boost::contains(uarch->bel_name_in_site(io_bel).str(ctx), "IOB18");
+        return uarch->get_site_bel(uarch->get_bel_site(io_bel), ctx->id(is_hp ? "IOB18.INBUF_DCIEN" : "IOB33.INBUF_EN"));
+    };
+
+    BelId io_bel;
+    NetInfo *dataout = ci->getPort(id_DATAOUT);
+    const bool has_dataout = dataout != nullptr;
+    if (has_dataout) {
+        for (auto &usr : dataout->users) {
+            const bool clocks_an_oddr = usr.cell->type == id_ODDR && usr.port == id_C;
+            NetInfo *q = clocks_an_oddr ? usr.cell->getPort(id_Q) : nullptr;
+            const bool drives_nothing = q == nullptr;
+            if (drives_nothing)
+                continue;
+            for (auto &q_usr : q->users) {
+                const bool is_a_pad_output =
+                        boost::contains(q_usr.cell->type.str(ctx), "OUTBUF") && q_usr.cell->bel != BelId();
+                if (!is_a_pad_output)
+                    continue;
+                BelId input_bel = input_bel_of(q_usr.cell->bel);
+                const bool pad_is_free = pad_can_lend_its_idelay(input_bel, ci);
+                if (pad_is_free)
+                    io_bel = input_bel;
+            }
+        }
+    }
+    const bool no_pad_chosen = io_bel == BelId();
+    if (no_pad_chosen) {
+        pool<int> regions_with_delays;
+        for (auto &delay : iodelay_to_io)
+            regions_with_delays.insert(uarch->hclk_for_iob(delay.second));
+        for (BelId bel : ctx->getBels()) {
+            const bool is_pad_input = ctx->getBelType(bel).in(id_IOB33_INBUF_EN, id_IOB18_INBUF_DCIEN);
+            if (!is_pad_input)
+                continue;
+            const bool in_a_region_with_delays = regions_with_delays.count(uarch->hclk_for_iob(bel)) > 0;
+            const bool is_no_better = io_bel != BelId() && !in_a_region_with_delays;
+            if (is_no_better)
+                continue;
+            const bool pad_is_free = pad_can_lend_its_idelay(bel, ci);
+            if (!pad_is_free)
+                continue;
+            io_bel = bel;
+            const bool nothing_better_to_find = in_a_region_with_delays || regions_with_delays.empty();
+            if (nothing_better_to_find)
+                break;
+        }
+    }
+    const bool no_free_pad = io_bel == BelId();
+    if (no_free_pad)
+        log_error("%s '%s' has DELAY_SRC DATAIN, and no pad with an unused input has a free IDELAYE2 for it\n",
+                  ci->type.c_str(ctx), ctx->nameOf(ci));
+
+    BelId idelay_bel = uarch->get_site_bel(get_idelay_site(io_bel, ci), id_IDELAYE2);
+    log_info("   binding fabric delay cell '%s' to bel '%s'\n", ctx->nameOf(ci), ctx->nameOfBel(idelay_bel));
+    ctx->bindBel(idelay_bel, ci, STRENGTH_LOCKED);
+    ci->attrs[id_X_IO_BEL] = ctx->getBelName(io_bel).str(ctx);
+    iodelay_to_io[ci->name] = io_bel;
+}
+
 void XC7Packer::pack_iologic()
 {
     log_info("Packing IOLOGIC...\n");
@@ -1420,43 +1512,15 @@ void XC7Packer::pack_iologic()
         return outbuf;
     };
 
+    std::vector<CellInfo *> fabric_idelays;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type == id_IDELAYE2 && str_or_default(ci->params, id_DELAY_SRC, "IDATAIN") == "DATAIN") {
-            // The delay element is fed from the fabric, not from a pad, so any free IDELAYE2 would do. Clock
-            // forwarding (a delayed clock on an ODDR's C) is the use this is for: take the IDELAYE2 of the
-            // forwarded clock's own pad, which is an output and so leaves it unused.
-            NetInfo *d = ci->getPort(ctx->id("DATAIN"));
-            if (!d || !d->driver.cell)
-                log_error("%s '%s' has disconnected DATAIN input\n", ci->type.c_str(ctx), ctx->nameOf(ci));
-            NetInfo *dataout = ci->getPort(id_DATAOUT);
-            BelId io_bel, idelay_bel;
-            if (dataout != nullptr) {
-                for (auto &usr : dataout->users) {
-                    NetInfo *q = usr.cell->type == id_ODDR ? usr.cell->getPort(id_Q) : nullptr;
-                    if (q == nullptr)
-                        continue;
-                    for (auto &q_usr : q->users) {
-                        if (!boost::contains(q_usr.cell->type.str(ctx), "OUTBUF") || q_usr.cell->bel == BelId())
-                            continue;
-                        BelId bel = uarch->get_site_bel(get_idelay_site(q_usr.cell->bel, ci), id_IDELAYE2);
-                        if (bel != BelId() && ctx->checkBelAvail(bel)) {
-                            io_bel = q_usr.cell->bel;
-                            idelay_bel = bel;
-                        }
-                    }
-                }
-            }
-            if (idelay_bel == BelId())
-                log_error("%s '%s' with DELAY_SRC=DATAIN is only supported when its DATAOUT clocks an ODDR whose pad "
-                          "has a free IDELAYE2\n",
-                          ci->type.c_str(ctx), ctx->nameOf(ci));
-            log_info("   binding fabric delay cell '%s' to bel '%s'\n", ctx->nameOf(ci), ctx->nameOfBel(idelay_bel));
-            ctx->bindBel(idelay_bel, ci, STRENGTH_LOCKED);
-
-            ci->attrs[id_X_IO_BEL] = ctx->getBelName(io_bel).str(ctx);
-            iodelay_to_io[ci->name] = io_bel;
-        } else if (ci->type == id_IDELAYE2) {
+        const bool is_idelay = ci->type == id_IDELAYE2;
+        const bool is_fed_from_the_fabric =
+                is_idelay && str_or_default(ci->params, id_DELAY_SRC, "IDATAIN") == "DATAIN";
+        if (is_fed_from_the_fabric) {
+            fabric_idelays.push_back(ci);
+        } else if (is_idelay) {
             NetInfo *d = ci->getPort(id_IDATAIN);
             if (!d || !d->driver.cell)
                 log_error("%s '%s' has disconnected IDATAIN input\n", ci->type.c_str(ctx), ctx->nameOf(ci));
@@ -1511,6 +1575,10 @@ void XC7Packer::pack_iologic()
         }
     }
 
+    // After the delays that a pad fixes, so that none of these takes a site one of them needs
+    for (CellInfo *ci : fabric_idelays)
+        place_fabric_idelay(ci, iodelay_to_io);
+
     // An ILOGIC has one inverter for the pad's undelayed input, on its way to the
     // IDDR or ISERDESE2 and to the fabric alike.  Vivado stops on the two at once
     // too (DRC PDRC-158, "DINV uses more than one arc").
@@ -1521,6 +1589,9 @@ void XC7Packer::pack_iologic()
         CellInfo *drv = d->driver.cell;
         const bool comes_delayed = drv->type == id_IDELAYE2;
         NetInfo *input = comes_delayed ? drv->getPort(id_IDATAIN) : d;
+        const bool has_no_pad_input = input == nullptr; // a delay fed from the fabric
+        if (has_no_pad_input)
+            return;
         for (auto &usr : input->users) {
             const bool needs_it_as_it_is = usr.cell != ci && usr.cell->type != id_IDELAYE2;
             if (needs_it_as_it_is)

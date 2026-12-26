@@ -209,6 +209,8 @@ struct XC7Packer : public XilinxPacker
     SiteIndex get_ioctrl_site(BelId io_bel);
     SiteIndex get_odelay_site(BelId io_bel, const CellInfo *cell);
     SiteIndex get_idelay_site(BelId io_bel, const CellInfo *cell);
+    bool pad_can_lend_its_idelay(BelId input_bel, const CellInfo *cell);
+    void place_fabric_idelay(CellInfo *ci, dict<IdString, BelId> &iodelay_to_io);
     // OSERDESE2 masters whose OFB feeds an ISERDESE2 (loopback, no IOB anchor)
     std::unordered_set<CellInfo *> unconstrained_oserdes;
     // Call before packing constants
