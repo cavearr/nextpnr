@@ -197,6 +197,30 @@ struct XilinxImpl : HimbaechelAPI
     mutable dict<PseudoPipKey, std::vector<std::string>> pseudo_pip_config;
     mutable bool pseudo_pip_keys_valid = false;
     bool is_pip_unavail(PipId pip) const;
+    // The input delay of the PCIe hard block (xilinx.cc, init_pcie_input_delay).  Each PCIE_2_1 input
+    // reaches its pin in a PCIE_INT_INTERFACE tile either directly (IMUX -> OUT) or through a delay
+    // element (IMUX -> DELAY -> OUT), and Vivado takes the delay.  Per tile type, one mark per pip:
+    // PCIE_DIRECT_DELAYABLE on a direct pip whose delayed leg prjxray can program, which the router is
+    // then refused; PCIE_DIRECT_UNDELAYABLE on a direct pip whose delayed leg prjxray has no bit for
+    // (prjxray #89), left usable and reported after routing; PCIE_DELAY_LEG on a DELAY -> OUT pip.
+    // Empty with -o pcie-input-delay=0.
+    enum : uint8_t
+    {
+        PCIE_PIP_OTHER = 0,
+        PCIE_DIRECT_DELAYABLE = 1,
+        PCIE_DIRECT_UNDELAYABLE = 2,
+        PCIE_DELAY_LEG = 3,
+    };
+    std::vector<std::vector<uint8_t>> pcie_imux_marks;
+    void init_pcie_input_delay();
+    uint8_t pcie_imux_mark(PipId pip) const
+    {
+        if (pcie_imux_marks.empty())
+            return PCIE_PIP_OTHER;
+        const auto &marks = pcie_imux_marks.at(ctx->chip_info->tile_insts[pip.tile].type);
+        return marks.empty() ? uint8_t(PCIE_PIP_OTHER) : marks.at(pip.index);
+    }
+    void report_pcie_input_delay() const;
     // Does this design instantiate a BUFR?  The regional-clock datapath
     // (RCLK_BEFORE_DIV -> RCLK_OUT -> RCLK2RCLK -> CK_BUFRCLK) runs through a
     // BUFR, so those wires are a buffer's output rather than general routing.
