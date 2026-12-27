@@ -299,6 +299,69 @@ TEST_F(XilinxClockEdgeTest, ramb36_registered_b_changes_only_b_clock_to_output)
     }
 }
 
+// The clock to output of each port follows its own output register and nothing else: the same two figures for both
+// primitives, in TDP and in SDP, and with any WRITE_MODE.
+TEST_F(XilinxClockEdgeTest, each_block_ram_port_is_timed_by_its_own_output_register)
+{
+    auto clock = [&](const char *name) {
+        NetInfo *net = ctx->createNet(ctx->id(name));
+        CellInfo *buf = ctx->createCell(ctx->idf("buf_%s", name), id_BUFG);
+        buf->addInput(id_I);
+        buf->addOutput(id_O);
+        buf->connectPort(id_O, net);
+        return net;
+    };
+    NetInfo *a = clock("a");
+    NetInfo *b = clock("b");
+    struct Use
+    {
+        bool is_ramb36;
+        const char *ram_mode, *write_mode_a, *write_mode_b;
+        int width;
+    };
+    const std::vector<Use> uses{{true, "TDP", "READ_FIRST", "READ_FIRST", 18},
+                                {true, "TDP", "WRITE_FIRST", "NO_CHANGE", 36},
+                                {true, "SDP", "READ_FIRST", "READ_FIRST", 72},
+                                {false, "TDP", "WRITE_FIRST", "WRITE_FIRST", 9},
+                                {false, "TDP", "NO_CHANGE", "READ_FIRST", 18},
+                                {false, "SDP", "WRITE_FIRST", "WRITE_FIRST", 36}};
+    std::vector<CellInfo *> rams;
+    for (const Use &use : uses) {
+        for (int registers = 0; registers < 4; registers++) {
+            const std::string name = "ram" + std::to_string(rams.size());
+            CellInfo *ram = use.is_ramb36 ? yosys_ramb36(name.c_str()) : yosys_ramb18(name.c_str());
+            for (const char *p : {"READ_WIDTH_A", "READ_WIDTH_B", "WRITE_WIDTH_A", "WRITE_WIDTH_B"})
+                ram->params[ctx->id(p)] = Property(use.width);
+            ram->params[ctx->id("RAM_MODE")] = Property(use.ram_mode);
+            ram->params[ctx->id("WRITE_MODE_A")] = Property(use.write_mode_a);
+            ram->params[ctx->id("WRITE_MODE_B")] = Property(use.write_mode_b);
+            ram->params[id_DOA_REG] = Property(registers & 1, 1);
+            ram->params[id_DOB_REG] = Property(registers >> 1, 1);
+            ram->connectPort(id_CLKARDCLK, a);
+            ram->connectPort(id_CLKBWRCLK, b);
+            rams.push_back(ram);
+        }
+    }
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_bram();
+    assign_timing();
+    auto clock_to_output = [&](CellInfo *ram, const char *pin) {
+        return ctx->getPortClockingInfo(ram, ctx->id(pin), 0).clockToQ.maxDelay();
+    };
+    const auto plain = clock_to_output(rams.at(0), "DOADO0");
+    const auto registered = clock_to_output(rams.at(3), "DOADO0");
+    EXPECT_GT(registered, 0);
+    EXPECT_LT(registered, plain);
+    for (size_t i = 0; i < rams.size(); i++) {
+        const bool port_a_is_registered = i & 1, port_b_is_registered = i & 2;
+        for (const char *pin : {"DOADO0", "DOPADOP0"})
+            EXPECT_EQ(clock_to_output(rams.at(i), pin), port_a_is_registered ? registered : plain) << i << " " << pin;
+        for (const char *pin : {"DOBDO0", "DOPBDOP0"})
+            EXPECT_EQ(clock_to_output(rams.at(i), pin), port_b_is_registered ? registered : plain) << i << " " << pin;
+    }
+}
+
 TEST_F(XilinxClockEdgeTest, a_block_ram_takes_the_edge_of_each_port_clock)
 {
     // A port and the clock port it is timed on, by its exact name, and whether that is port B's clock. On a

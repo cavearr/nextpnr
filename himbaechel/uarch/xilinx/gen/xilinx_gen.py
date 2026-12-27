@@ -658,42 +658,45 @@ def import_bram_timings(timing, sdf, device):
                     if port == "B" and entry.pin == "DIBDIU": import_bus_sethold(cell, "DIBDI", di_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
                     if port == "B" and entry.pin == "DIPBDIPU": import_bus_sethold(cell, "DIPBDIP", dip_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
 
+    # The clock to output of a data output depends on that port's own output register (DOA_REG, DOB_REG) and on nothing
+    # else: Vivado gives the same two figures for RAMB18E1 and RAMB36E1, in TDP and in SDP, with every width and
+    # WRITE_MODE. The unregistered variant keeps its name, so a chipdb without the others still works. --timing-cal
+    # only has figures without the output register.
+    def do_cell(port, reg):
+        ram_mode = "RAMB18SDP" if port == "A" else "RAMB18TDP"
+        return sdf.cells[(f"RAMBFIFO36E1RAM_MODE_U_{ram_mode}_U_DO{port}_REG_U_{reg}_EN_ECC_READ_FALSE", "RAMBFIFO36E1")]
+
+    output_registers = ((0, 0), (1, 0), (0, 1), (1, 1)) if TIMING_CAL is None else ((0, 0),)
     write_modes = ("NC", "RF", "WF")
     for wsdp, rsdp, mode_a, mode_b in itertools.product((False, True), (False, True), write_modes, write_modes):
         variant = f"{'WSDP' if wsdp else 'WTDP'}_{'RSDP' if rsdp else 'RTDP'}_{mode_a}_{mode_b}"
-        bram18 = timing.add_cell_variant("DEFAULT", f"RAMB18E1_RAMB18E1_{variant}")
+        for doa, dob in output_registers:
+            registers = ("_DOA1" if doa else "") + ("_DOB1" if dob else "")
+            bram18 = timing.add_cell_variant("DEFAULT", f"RAMB18E1_RAMB18E1_{variant}{registers}")
 
-        for entry in sdf.cells[("RAMBFIFO36E1", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.SetupHoldCheck):
-                if entry.pin == "ADDRAU": import_bus_sethold(bram18, "ADDRARDADDR", 14, "CLKARDCLK", entry)
-                if entry.pin == "ADDRBU": import_bus_sethold(bram18, "ADDRBWRADDR", 14, "CLKBWRCLK", entry)
-                if entry.pin == "WEAU": import_bus_sethold(bram18, "WEA", 4, "CLKARDCLK", entry)
-                if entry.pin == "WEBU": import_bus_sethold(bram18, "WEBWE", 8, "CLKBWRCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1_ISFIFO_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.SetupHoldCheck):
-                if entry.pin == "ENARDENU": import_pin_sethold(bram18, "ENARDEN", "CLKARDCLK", entry)
-                if entry.pin == "ENBWRENU": import_pin_sethold(bram18, "ENBWREN", "CLKBWRCLK", entry)
-                if entry.pin == "RSTRAMAU": import_pin_sethold(bram18, "RSTRAMARSTRAM", "CLKARDCLK", entry)
-                if entry.pin == "RSTRAMBU": import_pin_sethold(bram18, "RSTRAMB", "CLKBWRCLK", entry)
-        import_data_in_sethold(bram18, 16, 2, wsdp, mode_a, mode_b)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_U_RAMB18SDP_U_DOA_REG_U_0_EN_ECC_READ_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.IOPath):
-                if entry.to_pin == "DOADOU": import_bus_clkq(bram18, "DOADO", 16, "CLKARDCLK", entry)
-                if entry.to_pin == "DOPADOPU": import_bus_clkq(bram18, "DOPADOP", 2, "CLKARDCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_U_RAMB18TDP_U_DOB_REG_U_0_EN_ECC_READ_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.IOPath):
-                if entry.to_pin == "DOBDOU": import_bus_clkq(bram18, "DOBDO", 16, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
-                if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram18, "DOPBDOP", 2, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
+            for entry in sdf.cells[("RAMBFIFO36E1", "RAMBFIFO36E1")].entries:
+                if isinstance(entry, parse_sdf.SetupHoldCheck):
+                    if entry.pin == "ADDRAU": import_bus_sethold(bram18, "ADDRARDADDR", 14, "CLKARDCLK", entry)
+                    if entry.pin == "ADDRBU": import_bus_sethold(bram18, "ADDRBWRADDR", 14, "CLKBWRCLK", entry)
+                    if entry.pin == "WEAU": import_bus_sethold(bram18, "WEA", 4, "CLKARDCLK", entry)
+                    if entry.pin == "WEBU": import_bus_sethold(bram18, "WEBWE", 8, "CLKBWRCLK", entry)
+            for entry in sdf.cells[("RAMBFIFO36E1_ISFIFO_FALSE", "RAMBFIFO36E1")].entries:
+                if isinstance(entry, parse_sdf.SetupHoldCheck):
+                    if entry.pin == "ENARDENU": import_pin_sethold(bram18, "ENARDEN", "CLKARDCLK", entry)
+                    if entry.pin == "ENBWRENU": import_pin_sethold(bram18, "ENBWREN", "CLKBWRCLK", entry)
+                    if entry.pin == "RSTRAMAU": import_pin_sethold(bram18, "RSTRAMARSTRAM", "CLKARDCLK", entry)
+                    if entry.pin == "RSTRAMBU": import_pin_sethold(bram18, "RSTRAMB", "CLKBWRCLK", entry)
+            import_data_in_sethold(bram18, 16, 2, wsdp, mode_a, mode_b)
+            for entry in do_cell("A", doa).entries:
+                if isinstance(entry, parse_sdf.IOPath):
+                    if entry.to_pin == "DOADOU": import_bus_clkq(bram18, "DOADO", 16, "CLKARDCLK", entry)
+                    if entry.to_pin == "DOPADOPU": import_bus_clkq(bram18, "DOPADOP", 2, "CLKARDCLK", entry)
+            for entry in do_cell("B", dob).entries:
+                if isinstance(entry, parse_sdf.IOPath):
+                    if entry.to_pin == "DOBDOU": import_bus_clkq(bram18, "DOBDO", 16, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
+                    if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram18, "DOPBDOP", 2, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
 
-        # Keep the unregistered table for older databases and calibrated inputs.
-        # Only the two B output buses differ in the registered variant.
-        def dob_key(dob):
-            return (f"RAMBFIFO36E1RAM_MODE_U_RAMB18TDP_U_DOB_REG_U_{dob}_EN_ECC_READ_FALSE", "RAMBFIFO36E1")
-
-        has_dob = variant == "WTDP_RTDP_RF_RF" and TIMING_CAL is None and dob_key(1) in sdf.cells
-        for dob in ((0, 1) if has_dob else (0,)):
-            suffix = "_DOB1" if dob else ""
-            bram36 = timing.add_cell_variant("DEFAULT", f"RAMB36E1_RAMB36E1_{variant}{suffix}")
+            bram36 = timing.add_cell_variant("DEFAULT", f"RAMB36E1_RAMB36E1_{variant}{registers}")
             # The packed RAMB36 has no CLKARDCLK or CLKBWRCLK port, only the L and U halves (CLKARDCLKL/U, CLKBWRCLKL/U),
             # which the packer connects to the same clock net. An arc that names the unsuffixed clock is dropped by the
             # timing analyser without a word, which left every RAMB36 read (clock-to-out of DO*) and its address and
@@ -714,11 +717,11 @@ def import_bram_timings(timing, sdf, device):
                         if entry.pin == "RSTRAMAU": import_pin_sethold(bram36, f"RSTRAMARSTRAM{u}", f"CLKARDCLK{u}", entry)
                         if entry.pin == "RSTRAMBU": import_pin_sethold(bram36, f"RSTRAMB{u}", f"CLKBWRCLK{u}", entry)
             import_data_in_sethold(bram36, 32, 4, wsdp, mode_a, mode_b, clk_sfx="L")
-            for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_U_RAMB18SDP_U_DOA_REG_U_0_EN_ECC_READ_FALSE", "RAMBFIFO36E1")].entries:
+            for entry in do_cell("A", doa).entries:
                 if isinstance(entry, parse_sdf.IOPath):
                     if entry.to_pin == "DOADOU": import_bus_clkq(bram36, "DOADO", 32, "CLKARDCLKL", entry)
                     if entry.to_pin == "DOPADOPU": import_bus_clkq(bram36, "DOPADOP", 4, "CLKARDCLKL", entry)
-            for entry in sdf.cells[dob_key(dob)].entries:
+            for entry in do_cell("B", dob).entries:
                 if isinstance(entry, parse_sdf.IOPath):
                     if entry.to_pin == "DOBDOU": import_bus_clkq(bram36, "DOBDO", 32, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
                     if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram36, "DOPBDOP", 4, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
