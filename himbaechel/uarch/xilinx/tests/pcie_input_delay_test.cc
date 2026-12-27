@@ -104,6 +104,59 @@ TEST_F(XilinxPcieInputDelayTest, undelayable_input_keeps_the_direct_pip)
     EXPECT_TRUE(ctx->checkPipAvail(direct));
 }
 
+// The receive side of the PIPE (PIPERX*) runs at up to 250 MHz and goes in directly, as Vivado routes it.  The inputs
+// on the user's side keep the delay.
+TEST_F(XilinxPcieInputDelayTest, the_pipe_inputs_stay_direct)
+{
+    auto refused = [&]() {
+        int count = 0;
+        for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+            const auto &tt = ctx->chip_info->tile_types[ctx->chip_info->tile_insts[tile].type];
+            const bool is_interface = IdString(tt.type_name).str(ctx).find("PCIE_INT_INTERFACE") == 0;
+            if (!is_interface)
+                continue;
+            for (int i = 0; i < tt.pips.ssize(); i++) {
+                const std::string src = IdString(tt.wires[tt.pips[i].src_wire].name).str(ctx);
+                const std::string dst = IdString(tt.wires[tt.pips[i].dst_wire].name).str(ctx);
+                const bool is_from_the_fabric = src.find("DELAY") == std::string::npos;
+                const bool is_direct = is_from_the_fabric && dst.find("_OUT") != std::string::npos;
+                count += is_direct && !ctx->checkPipAvail(PipId(tile, i));
+            }
+        }
+        return count;
+    };
+    CellInfo *pcie = ctx->createCell(ctx->id("pcie"), id_PCIE_2_1_PCIE_2_1);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_pcie_bel = ctx->getBelType(bel) == id_PCIE_2_1_PCIE_2_1;
+        if (is_pcie_bel)
+            pcie->bel = bel;
+    }
+    ASSERT_NE(pcie->bel, BelId());
+    auto add_input = [&](const char *name) {
+        pcie->addInput(ctx->id(name));
+        pcie->cell_bel_pins[ctx->id(name)].push_back(ctx->id(name));
+    };
+    const int all = refused();
+    EXPECT_GT(all, 0);
+    add_input("TRNTD0");
+    add_input("TRNTSOF");
+    xil->choose_pcie_delayed_inputs();
+    EXPECT_EQ(refused(), all);
+    add_input("PIPERX0DATA0");
+    add_input("PIPERX0PHYSTATUS");
+    xil->choose_pcie_delayed_inputs();
+    EXPECT_EQ(refused(), all - 2);
+}
+
+// With no PCIe block in the design nothing is refused: a pip less would move the routes of a design that has none.
+TEST_F(XilinxPcieInputDelayTest, a_design_without_the_block_keeps_its_pips)
+{
+    PipId direct = pcie_l_pip(imux(0), out(0));
+    ASSERT_NE(direct, PipId());
+    xil->choose_pcie_delayed_inputs();
+    EXPECT_TRUE(ctx->checkPipAvail(direct));
+}
+
 // -o pcie-input-delay=0 gives the direct pips back.
 TEST_F(XilinxPcieInputDelayTest, option_off_keeps_the_direct_pip)
 {

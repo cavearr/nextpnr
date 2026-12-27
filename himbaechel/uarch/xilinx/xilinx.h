@@ -212,13 +212,21 @@ struct XilinxImpl : HimbaechelAPI
         PCIE_DELAY_LEG = 3,
     };
     std::vector<std::vector<uint8_t>> pcie_imux_marks;
+    // The direct pips of the PIPERX* inputs, which stay usable
+    pool<PipId> pcie_direct_pips;
     void init_pcie_input_delay();
+    void choose_pcie_delayed_inputs();
     uint8_t pcie_imux_mark(PipId pip) const
     {
         if (pcie_imux_marks.empty())
             return PCIE_PIP_OTHER;
         const auto &marks = pcie_imux_marks.at(ctx->chip_info->tile_insts[pip.tile].type);
         return marks.empty() ? uint8_t(PCIE_PIP_OTHER) : marks.at(pip.index);
+    }
+    // A direct pip that would leave out a delay the input needs
+    bool pcie_skips_the_delay(PipId pip) const
+    {
+        return pcie_imux_mark(pip) == PCIE_DIRECT_DELAYABLE && !pcie_direct_pips.count(pip);
     }
     void report_pcie_input_delay() const;
     // Does this design instantiate a BUFR?  The regional-clock datapath

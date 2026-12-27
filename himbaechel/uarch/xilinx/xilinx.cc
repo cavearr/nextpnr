@@ -534,6 +534,50 @@ void XilinxImpl::init_pcie_input_delay()
     }
 }
 
+// Which direct pips stay open after all, once the PCIe block has its bel.  The receive side of the PIPE (PIPERX*) runs
+// at up to 250 MHz, and Vivado brings all of it in directly: the delay would take the setup of its slowest inputs.  A
+// design without a PCIe block has nothing to delay, and a pip less would only move its routes.
+void XilinxImpl::choose_pcie_delayed_inputs()
+{
+    pcie_direct_pips.clear();
+    const bool is_switched_off = pcie_imux_marks.empty();
+    if (is_switched_off)
+        return;
+    bool has_pcie_block = false;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_pcie_block = ci->type == id_PCIE_2_1_PCIE_2_1 && ci->bel != BelId();
+        if (!is_pcie_block)
+            continue;
+        has_pcie_block = true;
+        for (auto &port : ci->ports) {
+            const bool is_pipe_rx = boost::starts_with(port.first.str(ctx), "PIPERX");
+            if (!is_pipe_rx)
+                continue;
+            for (IdString pin : ctx->getBelPinsForCellPin(ci, port.first)) {
+                // From the pin of the bel back to the PCIE_INT_INTERFACE tile: one way in, a few wires long
+                WireId wire = ctx->getBelPinWire(ci->bel, pin);
+                for (int depth = 0; depth < 4 && wire != WireId(); depth++) {
+                    WireId source;
+                    for (PipId pip : ctx->getPipsUphill(wire)) {
+                        const uint8_t mark = pcie_imux_mark(pip);
+                        const bool is_direct = mark == PCIE_DIRECT_DELAYABLE;
+                        const bool is_inside_the_site = mark == PCIE_PIP_OTHER;
+                        if (is_direct)
+                            pcie_direct_pips.insert(pip);
+                        if (is_inside_the_site)
+                            source = ctx->getPipSrcWire(pip);
+                    }
+                    wire = source;
+                }
+            }
+        }
+    }
+    const bool has_nothing_to_delay = !has_pcie_block;
+    if (has_nothing_to_delay)
+        pcie_imux_marks.clear();
+}
+
 // After routing: how many PCIE_2_1 inputs went through the input delay, and which could not.  An input tied to a
 // constant has no hold time to meet, so it is only counted.
 void XilinxImpl::report_pcie_input_delay() const
@@ -550,6 +594,7 @@ void XilinxImpl::report_pcie_input_delay() const
             if (pip == PipId())
                 continue;
             uint8_t mark = pcie_imux_mark(pip);
+            const bool leaves_the_delay_out = pcie_skips_the_delay(pip);
             if (mark == PCIE_DELAY_LEG)
                 delayed++;
             else if (mark == PCIE_DIRECT_UNDELAYABLE && is_constant)
@@ -557,7 +602,7 @@ void XilinxImpl::report_pcie_input_delay() const
             else if (mark == PCIE_DIRECT_UNDELAYABLE)
                 undelayed.push_back(
                         stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
-            else if (mark == PCIE_DIRECT_DELAYABLE)
+            else if (leaves_the_delay_out)
                 delay_skipped.push_back(
                         stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
         }
@@ -590,8 +635,10 @@ bool XilinxImpl::is_pip_unavail(PipId pip) const
     const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
     unsigned pip_type = pip_data.flags;
 
-    // A PCIE_2_1 input whose delayed leg can be programmed takes it (init_pcie_input_delay).
-    if (pcie_imux_mark(pip) == PCIE_DIRECT_DELAYABLE)
+    // A PCIE_2_1 input whose delayed leg can be programmed takes it (init_pcie_input_delay), but for the PIPE's
+    // (choose_pcie_delayed_inputs).
+    const bool must_take_the_delay = pcie_skips_the_delay(pip);
+    if (must_take_the_delay)
         return true;
 
     // The regional-clock (BUFR) datapath is a BUFFER, not routing.
@@ -1502,6 +1549,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 
 void XilinxImpl::preRoute()
 {
+    choose_pcie_delayed_inputs();
     if (!cell_tags_set) {
         // We loaded a pre-placed design. Need to set tags and update bel-cell map
         assign_cell_tags();
@@ -1682,7 +1730,8 @@ void XilinxImpl::apply_prerouted()
                     const bool wire_is_the_source = (p == PipId());
                     if (wire_is_the_source)
                         break;
-                    if (pcie_imux_mark(p) == PCIE_DIRECT_DELAYABLE)
+                    const bool pip_leaves_the_delay_out = pcie_skips_the_delay(p);
+                    if (pip_leaves_the_delay_out)
                         path_skips_the_pcie_input_delay = true;
                     cur = ctx->getPipSrcWire(p);
                 }
