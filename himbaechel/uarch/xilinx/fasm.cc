@@ -553,6 +553,8 @@ struct FasmBackend
                         if (us0pos != std::string::npos)
                             src_name.replace(us0pos, 2, "_1");
                     }
+                    // CLK and CLKB: with OCLK above, the only pips of the ILOGIC here that have bits
+                    boost::replace_first(dst_name, "ILOGIC0_CLK", "ILOGIC1_CLK");
                 }
             }
             if (boost::contains(tile_name, "IOI")) {
