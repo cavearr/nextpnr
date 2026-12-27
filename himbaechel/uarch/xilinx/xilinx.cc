@@ -542,7 +542,7 @@ void XilinxImpl::report_pcie_input_delay() const
         return;
     const IdString gnd_net = ctx->id("$PACKER_GND_NET"), vcc_net = ctx->id("$PACKER_VCC_NET");
     int delayed = 0, constant_undelayed = 0;
-    std::vector<std::string> undelayed;
+    std::vector<std::string> undelayed, delay_skipped;
     for (auto &net : ctx->nets) {
         const bool is_constant = net.first == gnd_net || net.first == vcc_net;
         for (auto &w : net.second->wires) {
@@ -557,12 +557,23 @@ void XilinxImpl::report_pcie_input_delay() const
             else if (mark == PCIE_DIRECT_UNDELAYABLE)
                 undelayed.push_back(
                         stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
+            else if (mark == PCIE_DIRECT_DELAYABLE)
+                delay_skipped.push_back(
+                        stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
         }
     }
-    if (delayed == 0 && constant_undelayed == 0 && undelayed.empty())
+    if (delayed == 0 && constant_undelayed == 0 && undelayed.empty() && delay_skipped.empty())
         return;
     log_info("PCIE_2_1: %d inputs routed through the PCIE_INT_INTERFACE input delay, %d constant inputs without it.\n",
              delayed, constant_undelayed);
+    if (!delay_skipped.empty()) {
+        // Only a route bound without the router's pip check gets here.
+        std::sort(delay_skipped.begin(), delay_skipped.end());
+        log_warning("PCIE_2_1: %d inputs routed without the input delay although it can be programmed for them:\n",
+                    int(delay_skipped.size()));
+        for (auto &u : delay_skipped)
+            log_warning("    %s\n", u.c_str());
+    }
     if (undelayed.empty())
         return;
     std::sort(undelayed.begin(), undelayed.end());
@@ -1537,7 +1548,7 @@ void XilinxImpl::apply_prerouted()
     std::ifstream in(path);
     if (!in)
         log_error("cannot read prerouted file '%s'\n", path.c_str());
-    int bound_nets = 0, missing = 0, collided = 0, pruned = 0;
+    int bound_nets = 0, missing = 0, collided = 0, pruned = 0, pcie_rerouted = 0;
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -1649,6 +1660,9 @@ void XilinxImpl::apply_prerouted()
         // Keep only what leads from the source to a sink this design has:
         // a reference route can end at a hold-fix buffer that does not exist
         // yet, and a dangling branch fails the router's tree check.
+        // A path through a direct PCIE_2_1 input pip that is refused now
+        // (a reference routed without the input delay) is dropped the same
+        // way, so the router gives that input its delayed route.
         pool<WireId> keep;
         for (auto &usr : ni->users) {
             for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
@@ -1660,14 +1674,24 @@ void XilinxImpl::apply_prerouted()
                     const bool wire_is_new_to_the_keep_set = keep.count(cur) == 0;
                     return wire_is_new_to_the_keep_set;
                 };
+                std::vector<WireId> path;
+                bool path_skips_the_pcie_input_delay = false;
                 while (wire_is_still_to_walk()) {
-                    keep.insert(cur);
+                    path.push_back(cur);
                     PipId p = ni->wires.at(cur).pip;
                     const bool wire_is_the_source = (p == PipId());
                     if (wire_is_the_source)
                         break;
+                    if (pcie_imux_mark(p) == PCIE_DIRECT_DELAYABLE)
+                        path_skips_the_pcie_input_delay = true;
                     cur = ctx->getPipSrcWire(p);
                 }
+                if (path_skips_the_pcie_input_delay) {
+                    pcie_rerouted++;
+                    continue;
+                }
+                for (WireId w : path)
+                    keep.insert(w);
             }
         }
         std::vector<WireId> drop;
@@ -1692,6 +1716,9 @@ void XilinxImpl::apply_prerouted()
     log_info("Pre-routed: %d net(s) given their reference route (%d dangling wire(s) pruned), %d not in this design, "
              "%d collided and left to the router.\n",
              bound_nets, pruned, missing, collided);
+    if (pcie_rerouted > 0)
+        log_info("Pre-routed: %d PCIE_2_1 input(s) left to the router, their reference route skips the input delay.\n",
+                 pcie_rerouted);
 }
 
 // The top-level port a clock net comes from, through clock buffers and IOB
