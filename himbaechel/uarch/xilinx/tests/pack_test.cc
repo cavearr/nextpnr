@@ -1812,6 +1812,21 @@ TEST_F(XilinxK325tIdelayctrlTest, two_groups_in_one_clock_region_are_an_error)
     EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
 }
 
+TEST_F(XilinxK325tIdelayctrlTest, two_groups_with_one_refclk_share_a_clock_region)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk", "a");
+    make_ctrl("ctrl_none", "refclk", nullptr);
+    make_delay("dly_a", io_bels[0], delay_bels[0], "a");
+    make_delay("dly_none", io_bels[0], delay_bels[1], nullptr);
+    make_delay("dly_none_2", io_bels[1], delay_bels[2], nullptr);
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk")).get());
+    EXPECT_EQ(refclk_serving(io_bels[1]), ctx->nets.at(ctx->id("refclk")).get());
+}
+
 TEST_F(XilinxK325tIdelayctrlTest, a_lone_idelayctrl_does_not_serve_a_delay_of_another_group)
 {
     pick_io_bels();

@@ -2073,10 +2073,18 @@ void XC7Packer::pack_idelayctrl()
         SiteIndex site = get_ioctrl_site(ctx->getBelByNameStr(ci->attrs.at(id_X_IO_BEL).as_string()));
         auto owner = group_of_site.find(site);
         const bool site_is_of_another_group = owner != group_of_site.end() && owner->second != group;
-        if (site_is_of_another_group)
-            log_error("%s '%s' of IODELAY_GROUP '%s' is in a clock region whose IDELAYCTRL serves IODELAY_GROUP "
-                      "'%s'\n",
-                      ci->type.c_str(ctx), ctx->nameOf(ci), group.c_str(), owner->second.c_str());
+        if (site_is_of_another_group) {
+            // A clock region has one IDELAYCTRL.  When both groups have the same
+            // REFCLK, the one already there serves this delay too, which is what
+            // Vivado does with a delay of no group.
+            const bool refclk_differs = idelayctrls_by_group.at(group).front()->getPort(id_REFCLK) !=
+                                        idelayctrls_by_group.at(owner->second).front()->getPort(id_REFCLK);
+            if (refclk_differs)
+                log_error("%s '%s' of IODELAY_GROUP '%s' is in a clock region whose IDELAYCTRL serves IODELAY_GROUP "
+                          "'%s', with another REFCLK\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), group.c_str(), owner->second.c_str());
+            group = owner->second;
+        }
         group_of_site[site] = group;
         sites_by_group[group].insert(site);
     }
