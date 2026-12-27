@@ -823,24 +823,43 @@ jobs:
 
       # The xc7vx485t .bba is ~345 MB and takes the bulk of a virtex7 job's
       # wall time to generate.  It depends only on the generator, the
-      # constids and the pinned database, so key the cache on exactly those.
+      # constids, the site metadata and the pinned database, so key the cache
+      # on exactly those.
       - name: Chipdb cache key
         id: chipdb-key
         run: |
-          # Hash EVERY generator file, not just the entry point: xilinx_gen.py
-          # imports xilinx_device, filters and parse_sdf, and xilinx_device
-          # imports tileconn.  Keying on xilinx_gen.py alone meant a change to
-          # any of the others restored a .bba built by the old generator, so
-          # the job ran a current binary against a stale chipdb.
-          h=$(cat nextpnr/himbaechel/uarch/xilinx/gen/*.py \
-                  nextpnr/himbaechel/uarch/xilinx/constids.inc | sha256sum | cut -c1-16)
+          # Hash EVERY file the generator reads, not just the entry point:
+          # xilinx_gen.py imports xilinx_device, filters, parse_sdf and
+          # xilinx_timing, xilinx_device imports tileconn, and the chip
+          # database and its .bba writer are himbaechel_dbgen's.  It also reads
+          # gen/speed-grades.json, constids.inc and the meta submodule
+          # (--metadata defaults to meta/<family>).  Keying on xilinx_gen.py
+          # alone meant a change to any of the others restored a .bba built by
+          # the old generator, so the job ran a current binary against a stale
+          # chipdb.  git ls-files -s lists the blob of each file and the commit
+          # of the submodule.
+          h=$(git -C nextpnr ls-files -s -- \
+                  himbaechel/uarch/xilinx/gen \
+                  himbaechel/uarch/xilinx/constids.inc \
+                  himbaechel/himbaechel_dbgen \
+                  himbaechel/uarch/xilinx/meta | sha256sum | cut -c1-16)
           echo "key=${{ matrix.die }}-bba-${{ env.PRJXRAY_DB_REV }}-$h" >> "$GITHUB_OUTPUT"
 
       - name: Cache chipdb .bba
+        id: chipdb-cache
         uses: actions/cache@v4
         with:
           path: build/himbaechel/uarch/xilinx/chipdb-${{ matrix.die }}.bba
           key: ${{ steps.chipdb-key.outputs.key }}
+
+      # A restored .bba keeps the time it was generated at, which is older
+      # than the generator files this job checked out, so make generated it
+      # again and the cache saved nothing: five to seven minutes of every
+      # virtex7 job.  The key covers every file the generator reads, so a
+      # restored .bba is current; make it newer than them.
+      - name: Keep a restored chipdb .bba newer than its generator
+        if: steps.chipdb-cache.outputs.cache-hit == 'true'
+        run: touch "build/himbaechel/uarch/xilinx/chipdb-${{ matrix.die }}.bba"
 
       - name: Build nextpnr-himbaechel from this PR
         run: |
