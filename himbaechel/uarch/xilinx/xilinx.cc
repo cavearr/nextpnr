@@ -286,8 +286,35 @@ void XilinxImpl::init(Context *ctx)
         auto extra_data = tile_extra_data(i);
         tile_status.at(i).site_variant.resize(extra_data->sites.ssize());
     }
+    index_fabric_to_io_clock();
     init_part_resources();
     init_pr_window();
+}
+
+void XilinxImpl::index_fabric_to_io_clock()
+{
+    fabric_to_io_clock.resize(ctx->chip_info->tile_types.ssize());
+    for (int type = 0; type < ctx->chip_info->tile_types.ssize(); type++) {
+        const auto &tile_type = ctx->chip_info->tile_types[type];
+        std::vector<bool> marks(tile_type.pips.ssize());
+        for (int i = 0; i < tile_type.pips.ssize(); i++) {
+            const auto &pip = tile_type.pips[i];
+            const std::string src = IdString(tile_type.wires[pip.src_wire].name).str(ctx);
+            const std::string dst = IdString(tile_type.wires[pip.dst_wire].name).str(ctx);
+            // The DYNCLK pins choose a clock, they do not carry one
+            marks.at(i) = pip.flags == PIP_TILE_ROUTING && src.find("IOI_IMUX") == 0 &&
+                          dst.find("CLK") != std::string::npos && dst.find("DYNCLK") == std::string::npos;
+        }
+        const bool has_some = std::find(marks.begin(), marks.end(), true) != marks.end();
+        if (has_some)
+            fabric_to_io_clock.at(type) = std::move(marks);
+    }
+}
+
+bool XilinxImpl::is_buffered_clock(const NetInfo *net)
+{
+    return net != nullptr && net->driver.cell != nullptr &&
+           net->driver.cell->type.in(id_BUFGCTRL, id_BUFHCE_BUFHCE, id_BUFR_BUFR);
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
