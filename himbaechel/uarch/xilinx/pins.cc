@@ -360,6 +360,10 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
     tied_pins[id_PLLE2_ADV][id_PWRDWN] = false;
     tied_pins[id_PLLE2_ADV][id_RST] = false;
 
+    // Vivado ties an open CE of a shift register to GND. Left open, the slice reads it as VCC and the register shifts
+    tied_pins[id_SRL16E][id_CE] = false;
+    tied_pins[id_SRLC32E][id_CE] = false;
+
     // Misc clock buffers
     tied_pins[id_BUFGCE_DIV][id_CE] = true;
     tied_pins[id_BUFGCE_DIV][id_CLR] = false;

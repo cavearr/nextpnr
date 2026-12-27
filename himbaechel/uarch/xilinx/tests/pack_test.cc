@@ -1201,6 +1201,37 @@ TEST_F(XilinxPackTest, open_dsp_enables_take_the_constant_vivado_gives_them)
         EXPECT_EQ(constant(open, ce), "GND") << ce.str(ctx);
 }
 
+// An open CE of a shift register reads GND, as Vivado ties it. One that the netlist ties high stays high, and the open
+// WE of a LUT RAM stays open: Vivado leaves it high too.
+TEST_F(XilinxPackTest, an_open_ce_of_a_shift_register_is_tied_low)
+{
+    CellInfo *vcc = ctx->createCell(ctx->id("vcc"), id_VCC);
+    vcc->addOutput(ctx->id("P"));
+    NetInfo *high = ctx->createNet(ctx->id("high"));
+    vcc->connectPort(ctx->id("P"), high);
+    const std::vector<std::string> srls = {"SRL16E", "SRLC16E", "SRLC32E"};
+    for (const std::string &type : srls) {
+        ctx->createCell(ctx->id(type + "_open"), ctx->id(type));
+        CellInfo *tied_high = ctx->createCell(ctx->id(type + "_high"), ctx->id(type));
+        tied_high->addInput(id_CE);
+        tied_high->connectPort(id_CE, high);
+    }
+    CellInfo *ram = ctx->createCell(ctx->id("ram"), id_RAM64X1S);
+    ram->addInput(id_WE);
+
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    for (const std::string &type : srls) {
+        const NetInfo *open = ctx->cells.at(ctx->id(type + "_open"))->getPort(id_CE);
+        const NetInfo *tied_high = ctx->cells.at(ctx->id(type + "_high"))->getPort(id_CE);
+        ASSERT_NE(open, nullptr) << type;
+        ASSERT_NE(tied_high, nullptr) << type;
+        EXPECT_EQ(open->name, ctx->id("$PACKER_GND_NET")) << type;
+        EXPECT_EQ(tied_high->name, ctx->id("$PACKER_VCC_NET")) << type;
+    }
+    EXPECT_EQ(ram->getPort(id_WE), nullptr);
+}
+
 // Two chained CARRY4s, as a netlist instantiates them: c0's CO[3] drives c1's CI.
 static void make_carry4_chain(Context *ctx, XC7Packer &p, int length = 2)
 {
