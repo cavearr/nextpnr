@@ -38,7 +38,7 @@ env:
   # carrying the cases.  Fixed revisions, because the chipdb decides what the
   # cases do.  The same revision as demos.yml.
   PRJXRAY_DB_REV: 61b0b32f79d3b6d71f5731429916bd8908c55812
-  DEMO_PROJECTS_REV: 730096d9c38ba3b95a106253b844376079c5b241
+  DEMO_PROJECTS_REV: 4e5847bb4929696ec7fd6491d1eb9d739fad3d9c
 
 jobs:
   regression:
