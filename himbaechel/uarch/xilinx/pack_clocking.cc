@@ -392,6 +392,37 @@ void XC7Packer::prepare_clocking()
     }
 }
 
+// With COMPENSATION "INTERNAL", which is what nextpnr takes when a design does not give it, CLKFBIN may be open or tied
+// to a constant: the PLL or the MMCM runs on the path from CLKFBOUT to CLKFBIN inside the tile, the same a design gets
+// by connecting the two itself, so connect them.  With any other COMPENSATION Vivado builds it with no feedback at all.
+void XC7Packer::connect_internal_feedback(CellInfo *ci)
+{
+    const NetInfo *feedback = ci->getPort(id_CLKFBIN);
+    const bool has_feedback = feedback != nullptr && feedback->name != ctx->id("$PACKER_GND_NET") &&
+                              feedback->name != ctx->id("$PACKER_VCC_NET");
+    if (has_feedback)
+        return;
+    const std::string compensation = str_or_default(ci->params, id_COMPENSATION, "INTERNAL");
+    const bool is_internal = compensation == "INTERNAL";
+    if (!is_internal)
+        log_error("PLL '%s' has no clock on CLKFBIN and COMPENSATION \"%s\", so it would run without feedback; connect "
+                  "CLKFBIN, or set COMPENSATION to \"INTERNAL\"\n",
+                  ctx->nameOf(ci), compensation.c_str());
+    const IdString clkfbout = ctx->id("CLKFBOUT");
+    ci->disconnectPort(id_CLKFBIN);
+    const bool input_is_missing = ci->ports.count(id_CLKFBIN) == 0;
+    if (input_is_missing)
+        ci->addInput(id_CLKFBIN);
+    const bool output_is_missing = ci->ports.count(clkfbout) == 0;
+    if (output_is_missing)
+        ci->addOutput(clkfbout);
+    const bool output_is_open = ci->getPort(clkfbout) == nullptr;
+    if (output_is_open)
+        ci->connectPort(clkfbout, ctx->createNet(ctx->id(ci->name.str(ctx) + "$internal_feedback")));
+    ci->connectPort(id_CLKFBIN, ci->getPort(clkfbout));
+    log_info("    PLL '%s' uses its internal feedback\n", ctx->nameOf(ci));
+}
+
 void XC7Packer::pack_plls()
 {
     log_info("Packing PLLs...\n");
@@ -407,6 +438,9 @@ void XC7Packer::pack_plls()
     generic_xform(pll_rules);
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
+        const bool is_7series_pll = ci->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV);
+        if (is_7series_pll)
+            connect_internal_feedback(ci);
         if (ci->type == id_MMCM_MMCM_TOP) {
             // Fixup parameters
             for (int i = 1; i <= 2; i++)
