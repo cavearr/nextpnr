@@ -541,7 +541,13 @@ struct FasmBackend
                 // Need to flip for top HCLK
                 // TODO
 
+                // The clock from the fabric crosses over in a two-pad tile, and the database names it so: pad 0 takes
+                // it from IMUX31_1 or IMUX8_1, and pad 1 from IMUX31_0 or IMUX8_0, its name in a SING tile.
                 bool is_top_sing = pip.tile < uarch->hclk_for_ioi(pip.tile);
+                const bool is_fabric_clock = src_name == "IOI_IMUX31_0" || src_name == "IOI_IMUX8_0";
+                const bool is_fabric_clock_of_pad_0 = is_fabric_clock && !is_top_sing;
+                if (is_fabric_clock_of_pad_0)
+                    src_name.back() = '1';
                 if (is_top_sing) {
                     auto us0pos = dst_name.find("_0");
                     if (us0pos != std::string::npos)
@@ -550,7 +556,8 @@ struct FasmBackend
                     if (ol0pos != std::string::npos) {
                         dst_name.replace(ol0pos, 7, "OLOGIC1");
                         us0pos = src_name.find("_0");
-                        if (us0pos != std::string::npos)
+                        const bool src_has_a_half = us0pos != std::string::npos && !is_fabric_clock;
+                        if (src_has_a_half)
                             src_name.replace(us0pos, 2, "_1");
                     }
                 }
