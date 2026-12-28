@@ -218,7 +218,8 @@ struct XilinxImpl : HimbaechelAPI
     void choose_pcie_delayed_inputs();
     uint8_t pcie_imux_mark(PipId pip) const
     {
-        if (pcie_imux_marks.empty())
+        const bool has_no_marks = pcie_imux_marks.empty();
+        if (has_no_marks)
             return PCIE_PIP_OTHER;
         const auto &marks = pcie_imux_marks.at(ctx->chip_info->tile_insts[pip.tile].type);
         return marks.empty() ? uint8_t(PCIE_PIP_OTHER) : marks.at(pip.index);
