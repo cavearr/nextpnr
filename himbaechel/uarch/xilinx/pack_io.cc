@@ -2058,14 +2058,16 @@ void XC7Packer::pack_idelayctrl()
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
         const bool is_io_delay = ci->type.in(id_IDELAYE2_IDELAYE2, id_ODELAYE2_ODELAYE2);
-        if (!is_io_delay || ci->bel == BelId())
+        const bool has_no_region_to_serve = !is_io_delay || ci->bel == BelId();
+        if (has_no_region_to_serve)
             continue;
         std::string group = iodelay_group(ctx, ci);
         const bool no_idelayctrl_has_the_group = idelayctrls_by_group.count(group) == 0;
         if (no_idelayctrl_has_the_group) {
             const bool only_one_group = idelayctrls_by_group.size() == 1;
             const bool a_group_is_unnamed = group.empty() || idelayctrls_by_group.begin()->first.empty();
-            if (!only_one_group || !a_group_is_unnamed)
+            const bool nothing_can_serve_it = !only_one_group || !a_group_is_unnamed;
+            if (nothing_can_serve_it)
                 log_error("%s '%s' is in IODELAY_GROUP '%s', which no IDELAYCTRL is in\n", ci->type.c_str(ctx),
                           ctx->nameOf(ci), group.c_str());
             group = idelayctrls_by_group.begin()->first;
