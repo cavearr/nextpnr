@@ -1850,3 +1850,15 @@ TEST_F(XilinxK325tIdelayctrlTest, a_delay_of_a_group_nothing_serves_is_an_error)
     make_delay("dly", io_bels[0], delay_bels[0], "c");
     EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
 }
+
+// The kintex7 site types came without BUFR and BUFMRCE, so a chipdb of the family had no bel for either.
+TEST_F(XilinxPackTestK325t, has_bufr_and_bufmrce_bels)
+{
+    int bufrs = 0, bufmrces = 0;
+    for (BelId bel : ctx->getBels()) {
+        bufrs += ctx->getBelType(bel) == id_BUFR_BUFR;
+        bufmrces += ctx->getBelType(bel) == id_BUFMRCE;
+    }
+    EXPECT_EQ(bufrs, 40);
+    EXPECT_EQ(bufmrces, 20);
+}
