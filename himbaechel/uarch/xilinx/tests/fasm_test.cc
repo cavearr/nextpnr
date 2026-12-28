@@ -328,6 +328,28 @@ TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alo
     }
 }
 
+// An ISERDESE2 that leaves OCLK open got ZINV_OCLK. Vivado writes neither polarity then.
+TEST_F(XilinxFasmTest, an_iserdes_without_oclk_writes_no_oclk_polarity)
+{
+    CellInfo *iserdes = ctx->createCell(ctx->id("iserdes"), id_ISERDESE2_ISERDESE2);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_iserdes = ctx->getBelType(bel) == id_ISERDESE2_ISERDESE2;
+        if (is_iserdes) {
+            ctx->bindBel(bel, iserdes, STRENGTH_LOCKED);
+            break;
+        }
+    }
+    ASSERT_NE(iserdes->bel, BelId());
+    EXPECT_EQ(write_fasm().find("INV_OCLK"), std::string::npos) << write_fasm();
+
+    // Any driver but a constant will do: an output of the same cell, since the writer wants every cell placed.
+    iserdes->addOutput(id_O);
+    iserdes->connectPort(id_O, ctx->createNet(ctx->id("oclk")));
+    iserdes->addInput(ctx->id("OCLK"));
+    iserdes->connectPort(ctx->id("OCLK"), iserdes->getPort(id_O));
+    EXPECT_NE(write_fasm().find("IFF.ZINV_OCLK\n"), std::string::npos) << write_fasm();
+}
+
 // A route-through that is in neither the writer's table nor the database is written as a plain pip line, and
 // fasm2frames refuses a line it does not have: the IDELAY's IDATAIN to DATAOUT, on the way from a pad to its ILOGIC. The
 // router must not be offered it. The route-through of the ILOGIC next to it, which the table knows, stays.
