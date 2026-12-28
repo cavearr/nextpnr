@@ -100,7 +100,7 @@ def include_pip(tile_type, p):
             return False
         if "_CLKDIV" in p.dst_wire().name() and "IMUX8_" in p.src_wire().name():
             return False
-        if "_SING" in tile_type and p.dst_wire().name() == "IOI_ILOGIC0_CLK" and p.src_wire().name() == "IOI_LEAF_GCLK0":
+        if "_SING" in tile_type and p.dst_wire().name() == "IOI_ILOGIC0_CLK" and p.src_wire().name() in ("IOI_LEAF_GCLK0", "IOI_SING_LEAF_GCLK0"):
             return False
     if "CMT_TOP_R" in tile_type:
         if "PLLOUT_CLK_FREQ_BB_REBUFOUT" in p.dst_wire().name():
