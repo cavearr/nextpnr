@@ -215,8 +215,24 @@ struct XilinxImpl : HimbaechelAPI
     {
         if (!checkPipAvail(pip))
             return false;
+        const bool leaves_the_clock_tree = is_fabric_to_io_clock(pip) && is_buffered_clock(net);
+        if (leaves_the_clock_tree)
+            return false;
         return !prw_active || net == nullptr || pr_window_pip_avail(pip, net);
     }
+
+    // The clock pins of the I/O logic can also be fed from the fabric: IOI_IMUX8 into OLOGIC.CLKDIV, IMUX20 and IMUX22
+    // into ILOGIC.CLK and CLKB, IMUX31 into OCLK.  That is the way in for a clock the fabric makes.  One on a clock
+    // buffer that took it would reach that pin later than the others of its net, by the delay of the interconnect, so
+    // it keeps to its tree.  Per tile type, one mark per pip; empty for the types that have none.
+    std::vector<std::vector<bool>> fabric_to_io_clock;
+    void index_fabric_to_io_clock();
+    bool is_fabric_to_io_clock(PipId pip) const
+    {
+        const auto &marks = fabric_to_io_clock[ctx->chip_info->tile_insts[pip.tile].type];
+        return !marks.empty() && marks[pip.index];
+    }
+    static bool is_buffered_clock(const NetInfo *net);
 
     // -o pr-window=x0,y0,x1,y1 with -o pr-cells=<prefix>: a reconfigurable
     // window of the tile grid (pr_window.cc).  The cells named by the prefix

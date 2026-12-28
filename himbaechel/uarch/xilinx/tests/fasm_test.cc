@@ -573,6 +573,55 @@ TEST_F(XilinxFasmTest, a_dsp_with_one_input_register_writes_areg_1_and_breg_1)
     }
 }
 
+// The clock pins of the I/O logic can come from the fabric, through an IMUX: a clock the fabric makes may, one on a
+// BUFG may not.  The pins that choose a clock (DYNCLKSEL and the like) are not clocks.
+TEST_F(XilinxFasmTest, a_buffered_clock_does_not_enter_an_io_clock_pin_from_the_fabric)
+{
+    auto clock_from = [&](const std::string &name, IdString type, IdString port) {
+        CellInfo *driver = ctx->createCell(ctx->id(name), type);
+        driver->addOutput(port);
+        NetInfo *net = ctx->createNet(ctx->id(name + "_net"));
+        driver->connectPort(port, net);
+        return net;
+    };
+    NetInfo *buffered = clock_from("bufg", id_BUFGCTRL, id_O), *divided = clock_from("divider", id_SLICE_FFX, id_Q);
+    dict<std::string, int> from_the_fabric, from_the_tree;
+    int selectors = 0;
+    for (int tile = 0; tile < ctx->chip_info->width * ctx->chip_info->height; tile++) {
+        const auto &tile_data = chip_tile_info(ctx->chip_info, tile);
+        const bool is_lioi3 = IdString(tile_data.type_name).str(ctx) == "LIOI3";
+        if (!is_lioi3)
+            continue;
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const std::string dst = IdString(tile_data.wires[tile_data.pips[i].dst_wire].name).str(ctx);
+            const std::string src = IdString(tile_data.wires[tile_data.pips[i].src_wire].name).str(ctx);
+            const PipId pip(tile, i);
+            const bool is_from_the_fabric = src.find("IOI_IMUX") == 0;
+            const bool is_from_the_tree = src.find("IOI_LEAF_GCLK") == 0;
+            const bool is_selector = dst.find("DYNCLK") != std::string::npos;
+            const bool is_clock = dst.find("CLK") != std::string::npos && !is_selector;
+            if (is_from_the_fabric && is_clock) {
+                from_the_fabric[dst]++;
+                EXPECT_FALSE(ctx->checkPipAvailForNet(pip, buffered)) << src << " -> " << dst;
+                EXPECT_EQ(ctx->checkPipAvailForNet(pip, divided), ctx->checkPipAvail(pip)) << src << " -> " << dst;
+            } else if (is_from_the_fabric && is_selector) {
+                selectors++;
+                EXPECT_EQ(ctx->checkPipAvailForNet(pip, buffered), ctx->checkPipAvail(pip)) << src << " -> " << dst;
+            } else if (is_from_the_tree) {
+                from_the_tree[dst]++;
+                EXPECT_EQ(ctx->checkPipAvailForNet(pip, buffered), ctx->checkPipAvail(pip)) << src << " -> " << dst;
+            }
+        }
+        break;
+    }
+    for (const char *pin : {"IOI_OLOGIC0_CLKDIV", "IOI_OLOGIC1_CLKDIV", "IOI_ILOGIC0_CLK", "IOI_ILOGIC1_CLK",
+                            "IOI_ILOGIC0_CLKB", "IOI_ILOGIC1_CLKB", "IOI_OCLK_0", "IOI_OCLK_1"}) {
+        EXPECT_GE(from_the_fabric[pin], 1) << pin;
+        EXPECT_EQ(from_the_tree[pin], 6) << pin;
+    }
+    EXPECT_GT(selectors, 0);
+}
+
 // The Virtex-7 database has rows for 0 and 2 only.
 TEST_F(XilinxFasmVirtex7Test, a_dsp_writes_only_the_input_register_rows_its_database_has)
 {
