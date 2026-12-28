@@ -920,6 +920,39 @@ struct Router2
     bool is_tmg_ripup_iter = false, is_tmg_fix_mode = false;
     int tmg_iters = 0;
 
+    // The price of a conflict grows in every iteration, much faster than the history of a wire. On a crowded device
+    // the conflicts can then keep moving to other wires, and even spread, instead of being solved. After this many
+    // iterations without a new minimum of overuse, start again from the initial price, with the history kept.
+    static constexpr int max_stalled_iters = 10;
+    int lowest_overuse = std::numeric_limits<int>::max(), stalled_iters = 0;
+
+    void restart_congestion_weight()
+    {
+        curr_cong_weight = cfg.init_curr_cong_weight;
+        lowest_overuse = std::numeric_limits<int>::max();
+        stalled_iters = 0;
+    }
+
+    void update_congestion_weight()
+    {
+        const int overuse = overused_wires + overused_resources;
+        const bool is_new_minimum = overuse < lowest_overuse;
+        if (is_new_minimum) {
+            lowest_overuse = overuse;
+            stalled_iters = 0;
+        } else {
+            ++stalled_iters;
+        }
+        const bool is_stalled = stalled_iters >= max_stalled_iters;
+        const bool can_grow = curr_cong_weight < 1e9;
+        if (is_stalled) {
+            log_info("        no progress in %d iterations, restarting the congestion weight\n", stalled_iters);
+            restart_congestion_weight();
+        } else if (can_grow) {
+            curr_cong_weight += cfg.curr_cong_mult;
+        }
+    }
+
     bool arc_failed_slack(NetInfo *net, store_index<PortRef> usr_idx)
     {
         return is_tmg_ripup_iter &&
@@ -2543,9 +2576,9 @@ struct Router2
                 log_info("        timing-driven ripup ripped up %d arcs, TNS=%.02fns, WNS=%.02fns\n", tmgfail, tns, wns);
             ++iter;
             if (is_tmg_ripup_iter)
-                curr_cong_weight = cfg.init_curr_cong_weight;
-            else if (curr_cong_weight < 1e9)
-                curr_cong_weight += cfg.curr_cong_mult;
+                restart_congestion_weight();
+            else
+                update_congestion_weight();
         } while (!failed_nets.empty());
 
         // Routing is legal here.  Only now is it meaningful to redistribute:
