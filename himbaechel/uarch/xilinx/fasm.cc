@@ -2047,8 +2047,10 @@ struct FasmBackend
                 continue;
             const CellInfo *drv = ci->getPort(id_D)->driver.cell;
             const bool comes_delayed = drv != nullptr && drv->type == id_IDELAYE2_IDELAYE2;
-            if (comes_delayed)
-                drv = drv->getPort(id_IDATAIN)->driver.cell;
+            if (comes_delayed) {
+                const NetInfo *delay_input = drv->getPort(id_IDATAIN); // none in a delay fed from the fabric
+                drv = delay_input != nullptr ? delay_input->driver.cell : nullptr;
+            }
             const NetInfo *pad_net = drv != nullptr ? drv->getPort(id_PAD) : nullptr;
             const bool comes_from_a_pad = pad_net != nullptr;
             if (comes_from_a_pad)

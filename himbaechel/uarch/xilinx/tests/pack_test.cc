@@ -557,6 +557,148 @@ TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_not_connected_is_accepted)
     EXPECT_NO_THROW(p.pack_iologic());
 }
 
+static CellInfo *create_output_pad(Context *ctx, const std::string &package_pin, NetInfo *o)
+{
+    NetInfo *pad = ctx->createNet(ctx->id("pad_" + package_pin));
+    CellInfo *io = ctx->createCell(ctx->id("io_" + package_pin), ctx->id("$nextpnr_obuf"));
+    io->addInput(id_I);
+    io->connectPort(id_I, pad);
+    io->attrs[id_PACKAGE_PIN] = package_pin;
+    io->attrs[id_IOSTANDARD] = std::string("LVCMOS33");
+    CellInfo *buf = ctx->createCell(ctx->id("obuf_" + package_pin), id_OBUF);
+    buf->addInput(id_I);
+    buf->connectPort(id_I, o);
+    buf->addOutput(id_O);
+    buf->connectPort(id_O, pad);
+    return buf;
+}
+
+// An IDELAYE2 with DELAY_SRC "DATAIN" whose input comes from a LUT, with a constant on the unused IDATAIN.
+static CellInfo *create_fabric_idelay(Context *ctx, const std::string &name)
+{
+    NetInfo *from = ctx->createNet(ctx->id(name + "_from"));
+    CellInfo *lut = ctx->createCell(ctx->id(name + "_lut"), id_LUT1);
+    lut->addOutput(id_O);
+    lut->connectPort(id_O, from);
+    CellInfo *idelay = ctx->createCell(ctx->id(name), id_IDELAYE2);
+    idelay->params[id_DELAY_SRC] = std::string("DATAIN");
+    idelay->addInput(ctx->id("DATAIN"));
+    idelay->connectPort(ctx->id("DATAIN"), from);
+    CellInfo *gnd = ctx->createCell(ctx->id(name + "_gnd"), id_GND);
+    gnd->addOutput(id_G);
+    gnd->connectPort(id_G, ctx->createNet(ctx->id(name + "_zero")));
+    idelay->addInput(id_IDATAIN);
+    idelay->connectPort(id_IDATAIN, gnd->getPort(id_G));
+    idelay->addOutput(id_DATAOUT);
+    idelay->connectPort(id_DATAOUT, ctx->createNet(ctx->id(name + "_out")));
+    return idelay;
+}
+
+static void add_lut_load(Context *ctx, NetInfo *net)
+{
+    CellInfo *lut = ctx->createCell(ctx->id(net->name.str(ctx) + "_load"), id_LUT1);
+    lut->addInput(id_I0);
+    lut->connectPort(id_I0, net);
+}
+
+// The clock of an ODDR that drives a pad: the delay goes next to that pad.
+TEST_F(XilinxPackTest, fabric_idelay_on_a_forwarded_clock_goes_next_to_its_pad)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    CellInfo *oddr = ctx->createCell(ctx->id("oddr"), id_ODDR);
+    oddr->addInput(id_C);
+    oddr->connectPort(id_C, idelay->getPort(id_DATAOUT));
+    oddr->addOutput(id_Q);
+    oddr->connectPort(id_Q, ctx->createNet(ctx->id("q")));
+    CellInfo *obuf = create_output_pad(ctx, "C17", oddr->getPort(id_Q));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    ASSERT_NE(idelay->bel, BelId());
+    ASSERT_NE(oddr->bel, BelId());
+    // the IDELAY and the OLOGIC of one pad share a tile and a place in it
+    EXPECT_EQ(idelay->bel.tile, oddr->bel.tile);
+    EXPECT_EQ(xil->rel_site_loc(xil->get_bel_site(idelay->bel)).y, xil->rel_site_loc(xil->get_bel_site(oddr->bel)).y);
+    EXPECT_EQ(idelay->getPort(id_IDATAIN), nullptr);
+    EXPECT_FALSE(bool_or_default(idelay->params, id_IS_IDATAIN_INVERTED, false));
+    (void)obuf;
+}
+
+// Any other load: a free pad, and in the region of a delay that a pad fixes when there is one.
+TEST_F(XilinxPackTest, fabric_idelay_to_the_fabric_takes_a_free_pad_in_a_region_with_delays)
+{
+    NetInfo *d = create_input(ctx, false);
+    CellInfo *pad_delay = ctx->createCell(ctx->id("pad_delay"), id_IDELAYE2);
+    pad_delay->addInput(id_IDATAIN);
+    pad_delay->connectPort(id_IDATAIN, d);
+    pad_delay->addOutput(id_DATAOUT);
+    pad_delay->connectPort(id_DATAOUT, ctx->createNet(ctx->id("pad_delay_out")));
+    add_lut_load(ctx, pad_delay->getPort(id_DATAOUT));
+    std::vector<CellInfo *> delays;
+    for (const char *name : {"idelay0", "idelay1"}) {
+        delays.push_back(create_fabric_idelay(ctx, name));
+        add_lut_load(ctx, delays.back()->getPort(id_DATAOUT));
+    }
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    auto region_of = [&](CellInfo *ci) {
+        return xil->hclk_for_iob(ctx->getBelByNameStr(ci->attrs.at(id_X_IO_BEL).as_string()));
+    };
+    for (CellInfo *delay : delays) {
+        ASSERT_NE(delay->bel, BelId());
+        EXPECT_NE(delay->bel, pad_delay->bel);
+        EXPECT_EQ(region_of(delay), region_of(pad_delay));
+    }
+    EXPECT_NE(delays[0]->bel, delays[1]->bel);
+}
+
+// The delay of a pad's own input keeps its site, whichever of the two the packer sees first.
+TEST_F(XilinxPackTest, fabric_idelay_leaves_a_used_pad_alone)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    add_lut_load(ctx, idelay->getPort(id_DATAOUT));
+    NetInfo *d = create_input(ctx, true);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    ASSERT_NE(idelay->bel, BelId());
+    CellInfo *inbuf = d->driver.cell;
+    ASSERT_NE(inbuf->bel, BelId());
+    EXPECT_NE(idelay->attrs.at(id_X_IO_BEL).as_string(), std::string(ctx->getBelName(inbuf->bel).str(ctx)));
+}
+
+TEST_F(XilinxPackTest, fabric_idelay_into_an_iddr_with_d_inverted_is_accepted)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    iddr->addInput(id_D);
+    iddr->connectPort(id_D, idelay->getPort(id_DATAOUT));
+    iddr->params[id_IS_D_INVERTED] = Property(1, 1);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_NO_THROW(p.pack_iologic());
+    EXPECT_EQ(idelay->bel.tile, iddr->bel.tile);
+}
+
+TEST_F(XilinxPackTest, fabric_idelay_without_an_input_is_an_error)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    idelay->disconnectPort(ctx->id("DATAIN"));
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_THROW(p.pack_iologic(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: IDELAYE2 'idelay' has DELAY_SRC DATAIN and a disconnected DATAIN input\n");
+}
+
 static CellInfo *create_srlc32e(Context *ctx, const char *name)
 {
     CellInfo *ci = ctx->createCell(ctx->id(name), id_SRLC32E);
