@@ -254,6 +254,7 @@ class SAPlacer
         wirelen_t avg_wirelen = curr_wirelen_cost;
         wirelen_t min_wirelen = curr_wirelen_cost;
 
+        const bool wanted_moves = refine && cfg.wantedMoves;
         int n_no_progress = 0;
         temp = refine ? 1e-7 : cfg.startTemp;
 
@@ -268,10 +269,11 @@ class SAPlacer
                          iter, temp, double(curr_timing_cost), double(curr_wirelen_cost));
 
             for (int m = 0; m < 15; ++m) {
+                const bool try_wanted = wanted_moves && (m % 2) == 1;
                 // Loop through all automatically placed cells
                 for (auto cell : autoplaced) {
                     // Find another random Bel for this cell
-                    BelId try_bel = random_bel_for_cell(cell);
+                    BelId try_bel = try_wanted ? wanted_bel_for_cell(cell) : random_bel_for_cell(cell);
                     // If valid, try and swap to a new position and see if
                     // the new position is valid/worthwhile
                     if (try_bel != BelId() && try_bel != cell->bel)
@@ -280,7 +282,8 @@ class SAPlacer
                 // Also try swapping chains, if applicable
                 for (auto cb : chain_basis) {
                     Loc chain_base_loc = ctx->getBelLocation(cb->bel);
-                    BelId try_base = random_bel_for_cell(cb, chain_base_loc.z);
+                    BelId try_base = try_wanted ? wanted_bel_for_cell(cb, chain_base_loc.z)
+                                                : random_bel_for_cell(cb, chain_base_loc.z);
                     if (try_base != BelId() && try_base != cb->bel)
                         try_swap_chain(cb, try_base);
                 }
@@ -784,6 +787,114 @@ class SAPlacer
         }
     }
 
+    // The box of a net without a cell and the rest of its cluster. False if nothing is left.
+    bool get_box_without(NetInfo *net, const CellInfo *cell, BoundingBox &box)
+    {
+        const bool is_single = cell->cluster == ClusterId();
+        if (is_single) {
+            // the box as it is, unless this cell alone holds one of its edges
+            const BoundingBox &full = net_bounds[net->udata];
+            const Loc loc = cell->getLocation();
+            const bool holds_x = (loc.x == full.x0 && full.nx0 == 1) || (loc.x == full.x1 && full.nx1 == 1);
+            const bool holds_y = (loc.y == full.y0 && full.ny0 == 1) || (loc.y == full.y1 && full.ny1 == 1);
+            const bool holds_an_edge = holds_x || holds_y;
+            if (!holds_an_edge) {
+                box = full;
+                return true;
+            }
+        }
+        bool found = false;
+        auto add_cell = [&](const CellInfo *other) {
+            const bool is_moved = other == cell || (!is_single && other->cluster == cell->cluster);
+            const bool has_no_place = !other->isPseudo() && other->bel == BelId();
+            if (is_moved || has_no_place)
+                return;
+            const Loc loc = other->getLocation();
+            if (!found) {
+                box.x0 = box.x1 = loc.x;
+                box.y0 = box.y1 = loc.y;
+                found = true;
+                return;
+            }
+            box.x0 = std::min(box.x0, loc.x);
+            box.x1 = std::max(box.x1, loc.x);
+            box.y0 = std::min(box.y0, loc.y);
+            box.y1 = std::max(box.y1, loc.y);
+        };
+        add_cell(net->driver.cell);
+        for (auto &usr : net->users)
+            add_cell(usr.cell);
+        return found;
+    }
+
+    // A random bel around the place where a cell, or the cluster it is the root of, needs least wire: between the two
+    // middle values of the edges of its nets' boxes, on each axis. BelId() if there is none.
+    BelId wanted_bel_for_cell(CellInfo *cell, int force_z = -1)
+    {
+        const int max_fanout = 64; // one cell hardly changes the box of a larger net
+        const bool has_region = cell->region != nullptr;
+        if (has_region)
+            return BelId();
+        wanted_x.clear();
+        wanted_y.clear();
+        const Loc root_loc = ctx->getBelLocation(cell->bel);
+        auto add_nets_of = [&](const CellInfo *ci) {
+            const Loc loc = ctx->getBelLocation(ci->bel);
+            for (auto &port : ci->ports) {
+                NetInfo *net = port.second.net;
+                const bool is_skipped = net == nullptr || ignore_net(net) || net->users.entries() > max_fanout;
+                if (is_skipped)
+                    continue;
+                BoundingBox box;
+                const bool has_box = get_box_without(net, ci, box);
+                if (!has_box)
+                    continue;
+                for (int x : {box.x0, box.x1})
+                    wanted_x.push_back(x - (loc.x - root_loc.x));
+                for (int y : {box.y0, box.y1})
+                    wanted_y.push_back(y - (loc.y - root_loc.y));
+            }
+        };
+        const bool is_single = cell->cluster == ClusterId();
+        if (is_single) {
+            add_nets_of(cell);
+        } else {
+            for (const CellInfo *ci : cluster2cell.at(cell->cluster))
+                add_nets_of(ci);
+        }
+        const bool has_no_nets = wanted_x.empty();
+        if (has_no_nets)
+            return BelId();
+        FastBels::FastBelsData *bel_data;
+        const int type_cnt = fast_bels.getBelsForCellType(cell->type, &bel_data);
+        const bool has_no_grid = cfg.minBelsForGridPick >= 0 && type_cnt < cfg.minBelsForGridPick;
+        if (has_no_grid)
+            return BelId();
+        std::sort(wanted_x.begin(), wanted_x.end());
+        std::sort(wanted_y.begin(), wanted_y.end());
+        const size_t mid = wanted_x.size() / 2; // there are two values per net
+        for (int tries = 0; tries < 40; tries++) {
+            const int margin = 1 + tries / 4;
+            const int x0 = wanted_x.at(mid - 1) - margin, x1 = wanted_x.at(mid) + margin;
+            const int y0 = wanted_y.at(mid - 1) - margin, y1 = wanted_y.at(mid) + margin;
+            const int x = x0 + ctx->rng(x1 - x0 + 1), y = y0 + ctx->rng(y1 - y0 + 1);
+            const bool is_outside = x < 0 || y < 0 || x >= int(bel_data->size()) || y >= int(bel_data->at(x).size());
+            if (is_outside)
+                continue;
+            const auto &bels = bel_data->at(x).at(y);
+            const bool is_empty = bels.empty();
+            if (is_empty)
+                continue;
+            const BelId bel = bels.at(ctx->rng(int(bels.size())));
+            const bool is_other_z = force_z != -1 && ctx->getBelLocation(bel).z != force_z;
+            const bool is_locked = locked_bels.count(bel) != 0;
+            if (is_other_z || is_locked)
+                continue;
+            return bel;
+        }
+        return BelId();
+    }
+
     // Return true if a net is to be entirely ignored
     inline bool ignore_net(NetInfo *net)
     {
@@ -1206,6 +1317,9 @@ class SAPlacer
     std::vector<BoundingBox> net_bounds;
     // Map net arcs to their timing cost (criticality * delay ns)
     std::vector<std::vector<double>> net_arc_tcost;
+
+    // Working space of wanted_bel_for_cell
+    std::vector<int> wanted_x, wanted_y;
 
     // Fast lookup for cell to clusters
     dict<ClusterId, std::vector<CellInfo *>> cluster2cell;

@@ -1513,6 +1513,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
+    cfg.wantedMoves = true;
 
     cfg.glbBufTypes.insert(id_PSEUDO_GND);
     cfg.glbBufTypes.insert(id_PSEUDO_VCC);
