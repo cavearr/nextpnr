@@ -75,6 +75,33 @@ class XilinxFasmTest : public ::testing::Test
         return out.str();
     }
 
+    // Route one pip of a tile, for the net its source already has or for a new one
+    void route_pip(const std::string &tile_name, const std::string &src, const std::string &dst)
+    {
+        const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+        int tile = 0;
+        while (tile < ntiles && xil->tile_name(tile) != tile_name)
+            tile++;
+        ASSERT_LT(tile, ntiles) << tile_name;
+        const WireId src_wire = xil->lookup_wire(tile, ctx->id(src)), dst_wire = xil->lookup_wire(tile, ctx->id(dst));
+        ASSERT_NE(src_wire, WireId()) << src;
+        ASSERT_NE(dst_wire, WireId()) << dst;
+        NetInfo *net = ctx->getBoundWireNet(src_wire);
+        const bool source_is_free = net == nullptr;
+        if (source_is_free) {
+            net = ctx->createNet(ctx->id(tile_name + "/" + src));
+            ctx->bindWire(src_wire, net, STRENGTH_STRONG);
+        }
+        for (PipId pip : ctx->getPipsUphill(dst_wire)) {
+            const bool is_the_pip = pip.tile == tile && ctx->getPipSrcWire(pip) == src_wire;
+            if (is_the_pip) {
+                ctx->bindPip(pip, net, STRENGTH_STRONG);
+                break;
+            }
+        }
+        ASSERT_EQ(ctx->getBoundWireNet(dst_wire), net) << tile_name << " " << src << " -> " << dst;
+    }
+
     ArchArgs chipArgs;
     Context *ctx;
     XilinxImpl *xil;
@@ -325,6 +352,23 @@ TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alo
         PseudoPipKey key{ctx->id(tile), ctx->id("IOI_ILOGIC0_O"), ctx->id(tile.substr(0, 4) + "_ILOGIC0_DDLY")};
         ASSERT_EQ(pp_config.count(key), 1) << tile;
         EXPECT_EQ(pp_config.at(key), std::vector<std::string>{"ILOGIC_Y0.IDELMUXE3.P0"}) << tile;
+    }
+}
+
+// The clocks of the input flip-flop on IO_25 and on IO_0 of a bank, whose tiles have one ILOGIC. In the database it is
+// the Y0 of a whole tile at the bottom of the bank and the Y1 at the top. There the clock went to Y0, and the flip-flop
+// had none.
+TEST_F(XilinxFasmTest, the_input_register_at_the_top_of_a_bank_gets_its_clock)
+{
+    for (std::string tile : {"LIOI3_SING_X0Y50", "LIOI3_SING_X0Y99", "RIOI3_SING_X43Y0", "RIOI3_SING_X43Y49"}) {
+        route_pip(tile, "IOI_SING_LEAF_GCLK0", "IOI_ILOGIC0_CLK");
+        route_pip(tile, "IOI_SING_IOCLK1", "IOI_ILOGIC0_CLKB");
+    }
+    const std::string fasm = "\n" + write_fasm();
+    for (std::string site : {"LIOI3_SING_X0Y50.IOI_ILOGIC0", "LIOI3_SING_X0Y99.IOI_ILOGIC1",
+                             "RIOI3_SING_X43Y0.IOI_ILOGIC0", "RIOI3_SING_X43Y49.IOI_ILOGIC1"}) {
+        EXPECT_NE(fasm.find("\n" + site + "_CLK.IOI_LEAF_GCLK0\n"), std::string::npos) << site << fasm;
+        EXPECT_NE(fasm.find("\n" + site + "_CLKB.IOI_IOCLK1\n"), std::string::npos) << site << fasm;
     }
 }
 
