@@ -1004,6 +1004,40 @@ TEST_F(XilinxFasmTristateTest, a_tristate_from_the_fabric_is_not_inverted)
         EXPECT_NE(fasm.find(std::string(site) + ".ZINV_T1\n"), std::string::npos) << site << "\n" << fasm;
 }
 
+// The clock from the fabric crosses over in a two-pad tile: pad 0 takes it from the IMUX of the other half, and the
+// database names it so in a SING tile too. The router had no way there.
+TEST_F(XilinxFasmTristateTest, a_fabric_clock_reaches_the_pad_of_a_sing_tile)
+{
+    for (const char *name : {"RIOI_SING_X73Y50", "RIOI_SING_X73Y99", "LIOI3_SING_X0Y50", "LIOI3_SING_X0Y99"}) {
+        const int tile = tile_named(name);
+        ASSERT_GE(tile, 0) << name;
+        for (auto way :
+             {std::make_pair("IOI_IMUX31_0", "IOI_OCLK_0"), std::make_pair("IOI_IMUX8_0", "IOI_OLOGIC0_CLKDIV")}) {
+            WireId from = xil->lookup_wire(tile, ctx->id(way.first));
+            WireId to = xil->lookup_wire(tile, ctx->id(way.second));
+            NetInfo *net = ctx->createNet(ctx->idf("%s_%s", name, way.second));
+            ctx->bindWire(from, net, STRENGTH_STRONG);
+            for (PipId pip : ctx->getPipsDownhill(from)) {
+                const bool is_the_clock = ctx->getPipDstWire(pip) == to;
+                if (is_the_clock) {
+                    EXPECT_TRUE(ctx->checkPipAvail(pip)) << ctx->nameOfPip(pip);
+                    ctx->bindPip(pip, net, STRENGTH_STRONG);
+                }
+            }
+            ASSERT_EQ(ctx->getBoundWireNet(to), net) << name;
+        }
+    }
+    const std::string fasm = write_fasm();
+    for (std::string bottom : {"RIOI_SING_X73Y50.", "LIOI3_SING_X0Y50."})
+        for (const char *line :
+             {"IOI_OCLK_0.IOI_IMUX31_1\n", "IOI_OCLKM_0.IOI_IMUX31_1\n", "IOI_OLOGIC0_CLKDIV.IOI_IMUX8_1\n"})
+            EXPECT_NE(fasm.find(bottom + line), std::string::npos) << bottom << line << fasm;
+    for (std::string top : {"RIOI_SING_X73Y99.", "LIOI3_SING_X0Y99."})
+        for (const char *line :
+             {"IOI_OCLK_1.IOI_IMUX31_0\n", "IOI_OCLKM_1.IOI_IMUX31_0\n", "IOI_OLOGIC1_CLKDIV.IOI_IMUX8_0\n"})
+            EXPECT_NE(fasm.find(top + line), std::string::npos) << top << line << fasm;
+}
+
 // IS_T1_INVERTED of an OSERDESE2 is ZINV_T1 left out. The HR banks had it all the same.
 TEST_F(XilinxFasmTristateTest, an_oserdes_can_invert_its_t1)
 {

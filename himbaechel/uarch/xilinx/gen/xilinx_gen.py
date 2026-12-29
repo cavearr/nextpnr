@@ -270,6 +270,17 @@ def dealias_wire_name(wire):
     carry is the stripped one and the classifier has to look that one up."""
     return wire.replace("_SING_", "_", 1)
 
+def cross_fabric_clock(wire):
+    """The name the base tile's bit database gives to the fabric clock of a
+    SING tile.
+
+    In a two-pad I/O tile the clock from the fabric crosses over: the OLOGIC
+    of pad 0 takes it from ``IOI_IMUX31_1`` or ``IOI_IMUX8_1``, and that of
+    pad 1 from ``..._0``.  A SING tile only has ``..._0`` and pad 0."""
+    if wire in ("IOI_IMUX31_0", "IOI_IMUX8_0"):
+        return wire[:-1] + "1"
+    return wire
+
 def tile_type_features(tile_type):
     """Set of fasm feature keys prjxray can express for this tile type.
     Returns None if the tile type has no bit database at all."""
@@ -325,6 +336,7 @@ def pip_has_bits(tile_type, dst_wire, src_wire):
         # top/bottom-of-column OLOGIC -- the "Failed to route ... OLOGIC ...
         # CLKDIVINV_OUT" abort on the LiteX Arty S7 demos.
         keys.append(f"{tile_type}.{dealias_wire_name(dst_wire)}.{dealias_wire_name(src_wire)}")
+        keys.append(f"{tile_type}.{dst_wire}.{cross_fabric_clock(src_wire)}")
     pip_has_a_feature = any(k in feats for k in keys)
     if pip_has_a_feature:
         bits_stats["known"] += 1
