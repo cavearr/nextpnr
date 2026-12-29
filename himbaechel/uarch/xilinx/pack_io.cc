@@ -1759,6 +1759,16 @@ void XC7Packer::pack_iologic()
         } else if (ci->type == id_IDDR) {
             fold_inverter(ci, "C");
 
+            // The SR wire has no default and reads as 1, so with R and S both open the IDDR would stay in reset.
+            // IDDR.IN_USE includes the bit that makes it use SR: tie SR low, as a design does with R and S at 0.
+            const bool sr_is_open = ci->getPort(id_R) == nullptr && ci->getPort(id_S) == nullptr;
+            if (sr_is_open) {
+                const bool has_no_r = ci->ports.count(id_R) == 0;
+                if (has_no_r)
+                    ci->addInput(id_R);
+                ci->connectPort(id_R, ctx->nets.at(ctx->id("$PACKER_GND_NET")).get());
+            }
+
             BelId io_bel;
             NetInfo *d = ci->getPort(id_D);
             if (!d || !d->driver.cell)

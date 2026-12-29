@@ -485,6 +485,35 @@ static void create_inverted_iserdes(Context *ctx, bool with_d)
     iserdes->params[id_IS_D_INVERTED] = Property(1, 1);
 }
 
+// The net on SR of a packed IDDR whose R goes to `reset`, or has both R and S open without one.
+static NetInfo *sr_of_a_packed_iddr(Context *ctx, XilinxImpl *xil, NetInfo *reset)
+{
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    for (IdString port : {id_D, id_R, id_S})
+        iddr->addInput(port);
+    iddr->connectPort(id_D, create_input(ctx, false));
+    iddr->connectPort(id_R, reset);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    return iddr->getPort(id_SR);
+}
+
+// Nothing else drives SR there, and it reads as 1: the IDDR stayed in reset
+TEST_F(XilinxPackTest, iddr_with_r_and_s_open_has_sr_tied_low)
+{
+    const NetInfo *sr = sr_of_a_packed_iddr(ctx, xil, nullptr);
+    ASSERT_NE(sr, nullptr);
+    EXPECT_EQ(sr->name, ctx->id("$PACKER_GND_NET"));
+}
+
+TEST_F(XilinxPackTest, iddr_with_r_in_use_keeps_it)
+{
+    NetInfo *reset = ctx->createNet(ctx->id("reset"));
+    EXPECT_EQ(sr_of_a_packed_iddr(ctx, xil, reset), reset);
+}
+
 TEST_F(XilinxPackTest, iddr_with_d_inverted_whose_input_goes_to_the_fabric_is_an_error)
 {
     create_inverted_iddr(ctx, true);
