@@ -39,6 +39,7 @@ set(TEST_SOURCES
     tests/json_frontend_test.cc
     tests/pack_test.cc
     tests/part_resources_test.cc
+    tests/pcie_input_delay_test.cc
     tests/pip_delay_test.cc
     tests/predict_delay_test.cc
     tests/site_pin_delay_test.cc
