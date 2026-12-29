@@ -426,6 +426,30 @@ TEST_F(XilinxFasmTest, a_route_through_nobody_can_write_is_not_offered_to_the_ro
     EXPECT_TRUE(ctx->checkPipAvail(through_ilogic));
 }
 
+// The way from a pad, or from its delay, through the site of an HP ILOGIC to the fabric: the tile has a pip for it, with
+// its bits, and the pips of the site write none.
+TEST_F(XilinxFasmTest, the_router_does_not_cross_the_input_mux_of_an_hp_ilogic)
+{
+    int pips_found = 0;
+    const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+    for (int t = 0; t < ntiles && pips_found == 0; t++) {
+        const auto &tile_data = chip_tile_info(ctx->chip_info, t);
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const PipId pip(t, i);
+            const bool is_the_mux =
+                    pip_type(pip) == PIP_SITE_INTERNAL && IdString(pip_extra(pip).bel_name).str(ctx) == "IDELMUX";
+            if (!is_the_mux)
+                continue;
+            // as if the site were an ILOGICE2, which is what an HP bank has
+            const BelSiteKey site = BelSiteKey::unpack(pip_extra(pip).site_key);
+            xil->tile_status.at(t).site_variant.at(site.site) = site.site_variant;
+            EXPECT_FALSE(ctx->checkPipAvail(pip));
+            pips_found++;
+        }
+    }
+    EXPECT_GT(pips_found, 0);
+}
+
 // An LVCMOS18 output at its default 12 mA on each side of a Virtex-7. The database of the right-hand banks has no
 // I12_I8 row, and fasm2frames refuses a line it does not have.
 class XilinxFasmVirtex7Test : public XilinxFasmTest
