@@ -238,6 +238,7 @@ struct XC7Packer : public XilinxPacker
     void bufgmux_to_bufgctrl(CellInfo *ci);
     void prepare_clocking();
     void pack_plls();
+    void connect_internal_feedback(CellInfo *ci);
     void pack_gbs();
     void preplace_clocking();
     // Bind the BUFIOs, BUFRs and BUFMRs a LOC or BEL places, before

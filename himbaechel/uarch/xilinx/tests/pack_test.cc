@@ -215,6 +215,64 @@ TEST_F(XilinxPackTest, pack_gt_neighbour_refclk_tied_to_constant_is_disconnected
     EXPECT_EQ(common->getPort(ctx->id("GTEASTREFCLK1")), nullptr);
 }
 
+// With CLKFBIN open or tied the PLL and the MMCM run on their internal feedback, which is the path from CLKFBOUT:
+// CLKFBIN used to get a constant from the fabric (PLL), or nothing (MMCM), and the loop stayed open. CLKFBOUT keeps its
+// net if it has one, and a CLKFBIN with a net of its own is left alone.
+TEST_F(XilinxPackTest, a_pll_with_clkfbin_open_or_tied_uses_its_internal_feedback)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    const IdString clkfbout = ctx->id("CLKFBOUT");
+    std::vector<CellInfo *> internal;
+    for (IdString type : {id_PLLE2_ADV, id_MMCME2_ADV, id_PLLE2_BASE, id_MMCME2_BASE}) {
+        CellInfo *open = ctx->createCell(ctx->idf("open_%s", type.c_str(ctx)), type);
+        CellInfo *tied = ctx->createCell(ctx->idf("tied_%s", type.c_str(ctx)), type);
+        tied->addInput(id_CLKFBIN);
+        tied->connectPort(id_CLKFBIN, gnd);
+        tied->params[id_COMPENSATION] = Property("INTERNAL");
+        internal.insert(internal.end(), {open, tied});
+    }
+    CellInfo *monitored = ctx->createCell(ctx->id("monitored"), id_PLLE2_ADV);
+    NetInfo *fbout = ctx->createNet(ctx->id("fbout"));
+    monitored->addOutput(clkfbout);
+    monitored->connectPort(clkfbout, fbout);
+    internal.push_back(monitored);
+    CellInfo *external = ctx->createCell(ctx->id("external"), id_PLLE2_ADV);
+    NetInfo *from_a_buffer = ctx->createNet(ctx->id("from_a_buffer"));
+    external->addInput(id_CLKFBIN);
+    external->connectPort(id_CLKFBIN, from_a_buffer);
+
+    p.prepare_clocking();
+    p.pack_constants();
+    p.pack_plls();
+
+    for (CellInfo *pll : internal) {
+        const NetInfo *feedback = pll->getPort(id_CLKFBIN);
+        ASSERT_NE(feedback, nullptr) << ctx->nameOf(pll);
+        EXPECT_EQ(feedback->driver.cell, pll) << ctx->nameOf(pll);
+        EXPECT_EQ(feedback->driver.port, clkfbout) << ctx->nameOf(pll);
+    }
+    EXPECT_EQ(monitored->getPort(id_CLKFBIN), fbout);
+    EXPECT_EQ(external->getPort(id_CLKFBIN), from_a_buffer);
+}
+
+// Vivado builds it, without any feedback
+TEST_F(XilinxPackTest, a_pll_with_clkfbin_open_and_another_compensation_is_an_error)
+{
+    CellInfo *pll = ctx->createCell(ctx->id("pll"), id_MMCME2_ADV);
+    pll->params[id_COMPENSATION] = Property("ZHOLD");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.prepare_clocking();
+    p.pack_constants();
+    EXPECT_THROW(p.pack_plls(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: PLL 'pll' has no clock on CLKFBIN and COMPENSATION \"ZHOLD\", so it would run "
+                            "without feedback; connect CLKFBIN, or set COMPENSATION to \"INTERNAL\"\n");
+}
+
 TEST_F(XilinxPackTest, clocking_bufr)
 {
     // BUFR packs to BUFR_BUFR (WP2.6)

@@ -3321,7 +3321,8 @@ struct FasmBackend
             // write_bit("INTERNAL");
             write_bit("Z_ZHOLD_OR_CLKIN_BUF");
         } else {
-            NPNR_ASSERT_FALSE("unsupported compensation type");
+            log_error("unsupported COMPENSATION type '%s' for PLL '%s' (supported compensation types: INTERNAL)\n",
+                      comp.c_str(), ci->name.c_str(ctx));
         }
         pop();
 
