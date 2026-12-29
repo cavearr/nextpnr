@@ -2381,6 +2381,22 @@ void XilinxImpl::assign_cell_tags()
             IdString variant = ctx->idf("%s_%s_%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP",
                                         read_sdp ? "RSDP" : "RTDP", write_mode_a, write_mode_b);
             ci->timing_index = ctx->get_cell_timing_idx(variant);
+            // A port with its output register on (DOA_REG, DOB_REG) has a much shorter clock to output. The packer
+            // ties each register clock to its port's clock. A chipdb without these variants keeps the plain one, and
+            // so does a read with ECC, whose delays X-Ray does not have.
+            const bool port_a_is_registered = int_or_default(ci->params, id_DOA_REG, 0) == 1;
+            const bool port_b_is_registered = int_or_default(ci->params, id_DOB_REG, 0) == 1;
+            const bool has_an_output_register = port_a_is_registered || port_b_is_registered;
+            if (has_an_output_register) {
+                const bool reads_with_ecc = str_or_default(ci->params, ctx->id("EN_ECC_READ"), "FALSE") == "TRUE";
+                const IdString registered_variant =
+                        ctx->idf("%s%s%s", variant.c_str(ctx), port_a_is_registered ? "_DOA1" : "",
+                                 port_b_is_registered ? "_DOB1" : "");
+                const int registered = reads_with_ecc ? -1 : ctx->get_cell_timing_idx(registered_variant);
+                const bool chipdb_has_the_variant = registered >= 0;
+                if (chipdb_has_the_variant)
+                    ci->timing_index = registered;
+            }
         } else if (ci->type == id_DSP48E1_DSP48E1 && chipdb_has_dsp_variants()) {
             // The multiplier or the adder alone, with the product combinational or in the P register (see
             // the chipdb generator: only a chipdb made with --timing-cal and a "dsp48e1" table has them).
