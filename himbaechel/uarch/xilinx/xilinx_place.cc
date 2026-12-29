@@ -528,6 +528,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // from gatecat/nextpnr-xilinx#98.)
             if (i == 0) {
                 NetInfo *we = nullptr;
+                bool we_seen = false;
                 for (int z = 4 * i; z < 4 * (i + 1); z++) {
                     for (int k = 0; k < 2; k++) {
                         auto lut = get_tags(lts.cells[z << 4 | (BEL_6LUT + k)]);
@@ -537,17 +538,15 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         bool lut_is_not_memory_or_srl = !lut->lut.is_memory && !lut->lut.is_srl;
                         if (lut_is_not_memory_or_srl)
                             continue;
-                        bool lut_has_no_we = lut->lut.we == nullptr;
-                        if (lut_has_no_we)
-                            continue;
-                        bool we_not_yet_recorded = we == nullptr;
-                        bool we_disagrees_with_recorded = we != lut->lut.we;
-                        if (we_not_yet_recorded) {
-                            we = lut->lut.we;
-                        } else if (we_disagrees_with_recorded) {
+                        // A WE that is not connected is a value of its own: beside
+                        // a cell that has one, it would obey that one.
+                        const bool we_disagrees_with_recorded = we_seen && lut->lut.we != we;
+                        if (we_disagrees_with_recorded) {
                             DBG();
                             return false;
                         }
+                        we = lut->lut.we;
+                        we_seen = true;
                     }
                 }
             }
