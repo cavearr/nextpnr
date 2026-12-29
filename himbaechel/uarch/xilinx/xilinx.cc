@@ -291,6 +291,7 @@ void XilinxImpl::init(Context *ctx)
         tile_status.at(i).site_variant.resize(extra_data->sites.ssize());
     }
     index_fabric_to_io_clock();
+    init_pip_unavail_flags();
     init_part_resources();
     init_pr_window();
     init_pcie_input_delay();
@@ -669,10 +670,147 @@ void XilinxImpl::report_pcie_input_delay() const
         log_warning("    %s\n", u.c_str());
 }
 
+void XilinxImpl::init_pip_unavail_flags()
+{
+    // Local copy of fasm.cc's pseudo-pip table, so we can tell "no bits, and no
+    // hand-written fasm either" (a trap) from "no bits, but fasm.cc emits it
+    // anyway" (fine).  Released once the per-tile-type flag table is built.
+    dict<PseudoPipKey, std::vector<std::string>> pseudo_pip_config;
+    xlnx_build_pseudo_pip_config(ctx, pseudo_pip_config);
+
+    const int32_t n_types = ctx->chip_info->tile_types.ssize();
+    tile_pip_unavail_flags.assign(n_types, {});
+    for (int32_t t = 0; t < n_types; t++) {
+        const auto &tile_data = ctx->chip_info->tile_types[t];
+        const IdString tt(tile_data.type_name);
+        const std::string tts = tt.str(ctx);
+        const bool tile_is_clk_bufg_r =
+                boost::starts_with(tts, "CLK_BUFG_TOP_R") || boost::starts_with(tts, "CLK_BUFG_BOT_R");
+        const bool is_dsp_tile = tts == "DSP_L" || tts == "DSP_R";
+        const bool is_sing_ioi3_tile = tts == "RIOI3_SING" || tts == "LIOI3_SING" || tts == "RIOI_SING";
+        std::vector<uint8_t> flags;
+        for (int32_t i = 0; i < tile_data.pips.ssize(); i++) {
+            const auto &pip_data = tile_data.pips[i];
+            if (pip_data.flags != PIP_TILE_ROUTING)
+                continue;
+            const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
+            const IdString src(tile_data.wires[pip_data.src_wire].name);
+            const IdString dst(tile_data.wires[pip_data.dst_wire].name);
+            const std::string &ss = src.str(ctx);
+            const std::string &ds = dst.str(ctx);
+            uint8_t f = 0;
+
+            // The regional-clock (BUFR) datapath is a BUFFER, not routing.
+            //
+            // CK_BUFRCLK* is a BUFR's OUTPUT and RCLK_BEFORE_DIV -> RCLK_OUT ->
+            // RCLK2RCLK is the path through its divider.  Connectivity-wise they look
+            // like ordinary arcs, so the router will thread a global clock through them
+            // -- and prefers to, because from a pin in the IO column the adjacent
+            // HCLK_IOI3 tile is nearer than the CMT column carrying the dedicated
+            // pad->BUFG route.
+            //
+            // Using that path obliges the design to place and enable a BUFR on the
+            // regional clock.  With nothing enforcing it, a clock-to-BUFG net comes out
+            // as
+            //     I2IOCLK_BOT1 -> IO_PLL_CLK3_DMUX -> RCLK3 -> RCLK_BEFORE_DIV1
+            //                  -> RCLK2RCLK1 -> CK_BUFRCLK1 -> CLK_HROW -> BUFGCTRL
+            // while the utilisation report says BUFR_BUFR: 0/20 -- a route whose buffer
+            // was never configured.  On hardware (Sonata, xc7a50tcsg324-1) that is a
+            // valid config with no clock: the bitstream loads and nothing runs.
+            //
+            // So when the design instantiates no BUFR, refuse the BUFR datapath.  The
+            // router then takes the direct pad->BUFG route (HCLK_CMT_CCIO* ->
+            // CLK_HROW_CK_IN_L* -> CK_BUFG_CASCO* -> BUFGCTRL), which is what Vivado
+            // does unprompted, and the same design then runs on the board.
+            //
+            // Conservative on purpose: when a BUFR IS present the path stays available,
+            // since deciding which regional clock a given BUFR serves needs placement
+            // context this predicate does not have.
+            const bool drives_bufr_clock_path =
+                    ds.find("CK_BUFRCLK") != std::string::npos || ds.find("RCLK_BEFORE_DIV") != std::string::npos ||
+                    ds.find("RCLK_OUT") != std::string::npos || ds.find("RCLK2RCLK") != std::string::npos;
+            if (drives_bufr_clock_path)
+                f |= PIP_NEEDS_BUFR;
+
+            if (tile_is_clk_bufg_r) {
+                // Never route THROUGH a BUFGCTRL (its I0/I1 -> O pseudo pip). A bound BUFGCTRL's nets end at
+                // I0/I1 and start at O, so they never need it; an unbound slot in a tile that has a bound
+                // BUFGCTRL passes the tile check above, but the FASM writer's per-slot phantom-BUFGCTRL guard
+                // drops that slot's IN_USE/ZINV_CE0/ZINV_S0, so the route-through comes out as a buffer that
+                // passes nothing: the net is a constant on hardware (seen as stuck register bits behind a
+                // data net that took the global clock spine).
+                const bool through_bufgctrl = boost::starts_with(ds, "CLK_BUFG_BUFGCTRL") &&
+                                              boost::ends_with(ds, "_O") &&
+                                              boost::starts_with(ss, "CLK_BUFG_BUFGCTRL") &&
+                                              (boost::ends_with(ss, "_I0") || boost::ends_with(ss, "_I1"));
+                f |= through_bufgctrl ? PIP_UNAVAIL_ALWAYS : PIP_NEEDS_BOUND_BUFGCTRL;
+            }
+
+            // A pip prjxray has no bits for cannot be programmed, so routing through it
+            // produces a bitstream that SILENTLY lacks the connection --
+            // XRAY_ALLOW_MISSING_FEATURES drops the fasm line and bitgen carries on.
+            // The chipdb generator flags these by checking every tile-routing pip
+            // against segbits_<tile>.db and ppips_<tile>.db; see PIP_CFG_NO_BITS.
+            //
+            // The IO-column clock inputs are such a case: nothing in the artix7
+            // database defines HCLK_IOI_I2IOCLK_*.  The router used it to carry a pad's
+            // clock to a BUFG -- I2IOCLK -> IO_PLL_CLK3_DMUX -> RCLK3 -> CK_BUFRCLK1 --
+            // where Vivado takes the dedicated clock-capable input path and never
+            // touches these wires.  The result was a board that configures and does
+            // nothing at all, because the ROOT clock never reached its buffer.
+            //
+            // The pseudo-pip table is the exception: those pips carry hand-written fasm
+            // in fasm.cc and are emittable despite having no database entry, so the
+            // router must still be allowed to use them.
+            if ((uint32_t(extra_data.pip_config) & PIP_CFG_NO_BITS) && !(f & PIP_UNAVAIL_ALWAYS)) {
+                // The rule is: reject a pip iff FasmBackend::write_pip would emit a
+                // feature that prjxray cannot resolve.  Anywhere write_pip
+                // deliberately emits NOTHING, the pip costs no bits and is fine to
+                // use, so the two exemption paths there must be mirrored here or we
+                // reject pips that were never a problem.  (Banning the DSP class broke
+                // VCC -> DSP48.OPMODE*INV_OUT routing outright.)
+                bool writer_emits_nothing = false;
+                if (is_dsp_tile) {
+                    // fasm.cc: "FIXME: PPIPs missing for DSPs" -- whole tile skipped
+                    writer_emits_nothing = true;
+                } else if (is_sing_ioi3_tile) {
+                    // fasm.cc: "FIXME: PPIPs missing for SING IOI3s"
+                    const bool from_imux_or_ctrl =
+                            ss.find("IMUX") != std::string::npos || ss.find("CTRL0") != std::string::npos;
+                    const bool to_clock_wire = ds.find("CLK") != std::string::npos;
+                    writer_emits_nothing = from_imux_or_ctrl && !to_clock_wire;
+                }
+                const bool has_pseudo_pip_fasm = pseudo_pip_config.count(PseudoPipKey{tt, dst, src});
+                if (!writer_emits_nothing && !has_pseudo_pip_fasm)
+                    f |= PIP_UNAVAIL_ALWAYS;
+            }
+
+            if (f != 0) {
+                if (flags.empty())
+                    flags.assign(tile_data.pips.ssize(), 0);
+                flags[i] = f;
+            }
+        }
+        if (!flags.empty())
+            tile_pip_unavail_flags[t] = std::move(flags);
+    }
+}
+
+bool XilinxImpl::refresh_design_has_bufr() const
+{
+    bool has_bufr = false;
+    for (auto &cell : ctx->cells)
+        if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
+            has_bufr = true;
+            break;
+        }
+    design_has_bufr_state.store(has_bufr ? 1 : 0, std::memory_order_release);
+    return has_bufr;
+}
+
 bool XilinxImpl::is_pip_unavail(PipId pip) const
 {
     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
-    const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
     unsigned pip_type = pip_data.flags;
 
     // A PCIE_2_1 input whose delayed leg can be programmed takes it (init_pcie_input_delay), but for the PIPE's
@@ -681,136 +819,37 @@ bool XilinxImpl::is_pip_unavail(PipId pip) const
     if (must_take_the_delay)
         return true;
 
-    // The regional-clock (BUFR) datapath is a BUFFER, not routing.
-    //
-    // CK_BUFRCLK* is a BUFR's OUTPUT and RCLK_BEFORE_DIV -> RCLK_OUT ->
-    // RCLK2RCLK is the path through its divider.  Connectivity-wise they look
-    // like ordinary arcs, so the router will thread a global clock through them
-    // -- and prefers to, because from a pin in the IO column the adjacent
-    // HCLK_IOI3 tile is nearer than the CMT column carrying the dedicated
-    // pad->BUFG route.
-    //
-    // Using that path obliges the design to place and enable a BUFR on the
-    // regional clock.  With nothing enforcing it, a clock-to-BUFG net comes out
-    // as
-    //     I2IOCLK_BOT1 -> IO_PLL_CLK3_DMUX -> RCLK3 -> RCLK_BEFORE_DIV1
-    //                  -> RCLK2RCLK1 -> CK_BUFRCLK1 -> CLK_HROW -> BUFGCTRL
-    // while the utilisation report says BUFR_BUFR: 0/20 -- a route whose buffer
-    // was never configured.  On hardware (Sonata, xc7a50tcsg324-1) that is a
-    // valid config with no clock: the bitstream loads and nothing runs.
-    //
-    // So when the design instantiates no BUFR, refuse the BUFR datapath.  The
-    // router then takes the direct pad->BUFG route (HCLK_CMT_CCIO* ->
-    // CLK_HROW_CK_IN_L* -> CK_BUFG_CASCO* -> BUFGCTRL), which is what Vivado
-    // does unprompted, and the same design then runs on the board.
-    //
-    // Conservative on purpose: when a BUFR IS present the path stays available,
-    // since deciding which regional clock a given BUFR serves needs placement
-    // context this predicate does not have.
     if (pip_type == PIP_TILE_ROUTING) {
-        if (!design_has_bufr_valid) {
-            design_has_bufr = false;
-            for (auto &cell : ctx->cells)
-if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
-                    design_has_bufr = true;
-                    break;
-                }
-            design_has_bufr_valid = true;
-        }
-        if (!design_has_bufr) {
-            IdString dst = IdString(chip_tile_info(ctx->chip_info, pip.tile).wires[pip_data.dst_wire].name);
-            const std::string &d = dst.str(ctx);
-            bool drives_bufr_clock_path =
-                    d.find("CK_BUFRCLK") != std::string::npos || d.find("RCLK_BEFORE_DIV") != std::string::npos ||
-                    d.find("RCLK_OUT") != std::string::npos || d.find("RCLK2RCLK") != std::string::npos;
-            if (drives_bufr_clock_path)
+        const auto &flags = tile_pip_unavail_flags[ctx->chip_info->tile_insts[pip.tile].type];
+        const uint8_t f = flags.empty() ? 0 : flags[pip.index];
+        if (f == 0)
+            return false;
+        if (f & PIP_UNAVAIL_ALWAYS)
+            return true;
+        if (f & PIP_NEEDS_BUFR) {
+            int8_t state = design_has_bufr_state.load(std::memory_order_acquire);
+            if (state < 0)
+                state = refresh_design_has_bufr() ? 1 : 0;
+            if (state == 0)
                 return true;
         }
-        IdString tt = IdString(chip_tile_info(ctx->chip_info, pip.tile).type_name);
-        std::string tts = tt.str(ctx);
-        bool tile_is_clk_bufg_r =
-                (boost::starts_with(tts, "CLK_BUFG_TOP_R") || boost::starts_with(tts, "CLK_BUFG_BOT_R"));
-        if (tile_is_clk_bufg_r) {
-            bool has_bound_bufgctrl = false;
+        if (f & PIP_NEEDS_BOUND_BUFGCTRL) {
             const auto &tile_data = chip_tile_info(ctx->chip_info, pip.tile);
+            bool has_bound_bufgctrl = false;
             for (int32_t i = 0; i < tile_data.bels.ssize(); ++i) {
                 CellInfo *bound = ctx->getBoundBelCell(BelId(pip.tile, i));
-                bool is_bound_bufgctrl = bound != nullptr && bound->type == id_BUFGCTRL;
-                if (is_bound_bufgctrl) {
+                if (bound != nullptr && bound->type == id_BUFGCTRL) {
                     has_bound_bufgctrl = true;
                     break;
                 }
             }
             if (!has_bound_bufgctrl)
                 return true;
-            // Never route THROUGH a BUFGCTRL (its I0/I1 -> O pseudo pip). A bound BUFGCTRL's nets end at
-            // I0/I1 and start at O, so they never need it; an unbound slot in a tile that has a bound
-            // BUFGCTRL passes the tile check above, but the FASM writer's per-slot phantom-BUFGCTRL guard
-            // drops that slot's IN_USE/ZINV_CE0/ZINV_S0, so the route-through comes out as a buffer that
-            // passes nothing: the net is a constant on hardware (seen as stuck register bits behind a
-            // data net that took the global clock spine).
-            IdString dst = IdString(tile_data.wires[pip_data.dst_wire].name);
-            IdString src = IdString(tile_data.wires[pip_data.src_wire].name);
-            const std::string &ds = dst.str(ctx), &ss = src.str(ctx);
-            bool through_bufgctrl = boost::starts_with(ds, "CLK_BUFG_BUFGCTRL") && boost::ends_with(ds, "_O") &&
-                                    boost::starts_with(ss, "CLK_BUFG_BUFGCTRL") &&
-                                    (boost::ends_with(ss, "_I0") || boost::ends_with(ss, "_I1"));
-            if (through_bufgctrl)
-                return true;
         }
+        return false;
     }
 
-    // A pip prjxray has no bits for cannot be programmed, so routing through it
-    // produces a bitstream that SILENTLY lacks the connection --
-    // XRAY_ALLOW_MISSING_FEATURES drops the fasm line and bitgen carries on.
-    // The chipdb generator flags these by checking every tile-routing pip
-    // against segbits_<tile>.db and ppips_<tile>.db; see PIP_CFG_NO_BITS.
-    //
-    // The IO-column clock inputs are such a case: nothing in the artix7
-    // database defines HCLK_IOI_I2IOCLK_*.  The router used it to carry a pad's
-    // clock to a BUFG -- I2IOCLK -> IO_PLL_CLK3_DMUX -> RCLK3 -> CK_BUFRCLK1 --
-    // where Vivado takes the dedicated clock-capable input path and never
-    // touches these wires.  The result was a board that configures and does
-    // nothing at all, because the ROOT clock never reached its buffer.
-    //
-    // The pseudo-pip table is the exception: those pips carry hand-written fasm
-    // in fasm.cc and are emittable despite having no database entry, so the
-    // router must still be allowed to use them.
-    bool routing_pip_without_bits =
-            pip_type == PIP_TILE_ROUTING && (uint32_t(extra_data.pip_config) & PIP_CFG_NO_BITS);
-    if (routing_pip_without_bits) {
-        if (!pseudo_pip_keys_valid) {
-            xlnx_build_pseudo_pip_config(ctx, pseudo_pip_config);
-            pseudo_pip_keys_valid = true;
-        }
-        IdString tt = IdString(chip_tile_info(ctx->chip_info, pip.tile).type_name);
-        IdString src = IdString(chip_tile_info(ctx->chip_info, pip.tile).wires[pip_data.src_wire].name);
-        IdString dst = IdString(chip_tile_info(ctx->chip_info, pip.tile).wires[pip_data.dst_wire].name);
-        // The rule is: reject a pip iff FasmBackend::write_pip would emit a
-        // feature that prjxray cannot resolve.  Anywhere write_pip
-        // deliberately emits NOTHING, the pip costs no bits and is fine to
-        // use, so the two exemption paths there must be mirrored here or we
-        // reject pips that were never a problem.  (Banning the DSP class broke
-        // VCC -> DSP48.OPMODE*INV_OUT routing outright.)
-        std::string tts = tt.str(ctx);
-        bool writer_emits_nothing = false;
-        bool is_dsp_tile = tts == "DSP_L" || tts == "DSP_R";
-        bool is_sing_ioi3_tile = tts == "RIOI3_SING" || tts == "LIOI3_SING" || tts == "RIOI_SING";
-        if (is_dsp_tile) {
-            // fasm.cc: "FIXME: PPIPs missing for DSPs" -- whole tile skipped
-            writer_emits_nothing = true;
-        } else if (is_sing_ioi3_tile) {
-            // fasm.cc: "FIXME: PPIPs missing for SING IOI3s"
-            std::string sn = src.str(ctx), dn = dst.str(ctx);
-            bool from_imux_or_ctrl = sn.find("IMUX") != std::string::npos || sn.find("CTRL0") != std::string::npos;
-            bool to_clock_wire = dn.find("CLK") != std::string::npos;
-            writer_emits_nothing = from_imux_or_ctrl && !to_clock_wire;
-        }
-        bool has_pseudo_pip_fasm = pseudo_pip_config.count(PseudoPipKey{tt, dst, src});
-        bool pip_is_unprogrammable = !writer_emits_nothing && !has_pseudo_pip_fasm;
-        if (pip_is_unprogrammable)
-            return true;
-    }
+    const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
     if (pip_type == PIP_SITE_ENTRY) {
         WireId dst = ctx->getPipDstWire(pip);
         if (ctx->getWireType(dst) == id_INTENT_SITE_GND) {
@@ -1597,6 +1636,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 void XilinxImpl::preRoute()
 {
     choose_pcie_delayed_inputs();
+    refresh_design_has_bufr();
     if (!cell_tags_set) {
         // We loaded a pre-placed design. Need to set tags and update bel-cell map
         assign_cell_tags();
