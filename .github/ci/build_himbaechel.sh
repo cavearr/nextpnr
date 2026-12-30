@@ -33,7 +33,7 @@ function build_nextpnr {
 # for (it builds the xc7a50t's).  A suite named after another die or family
 # is left out whole; the rest are on an xc7k160t, an xc7k325t or an xc7a100t.
 TESTS_WITHOUT_A_CHIPDB=(
-    '*K325t*' '*Vx485t*' '*Kintex7*' '*Virtex7*'
+    '*K325t*' '*Vx485t*' '*A200t*' '*Kintex7*' '*Virtex7*'
     'XilinxFasmDciTest.*' 'XilinxFasmHpSlewTest.*' 'XilinxFasmHpTest.*' 'XilinxFasmTristateTest.*'
     'XilinxFasmVrefTest.an_hp_bank_gets_the_vref_of_its_standard'
     'XilinxFasmVrefTest.hstl_and_hsul_inputs_get_their_vref'

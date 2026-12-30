@@ -423,6 +423,22 @@ struct XilinxImpl : HimbaechelAPI
     bool is_general_routing(WireId wire) const;
     void find_source_sink_locs();
 
+    // A rectangle of the grid with no interconnect tile in it: a transceiver quad, the configuration block, a PCIe
+    // block.  columns and rows are the interconnect columns and rows it takes.  west, east, north and south are the
+    // first column or row with interconnect beyond that side, or -1 where the hole reaches the edge of the fabric.
+    struct FabricHole
+    {
+        int x0, y0, x1, y1;
+        int columns, rows;
+        int west, east, north, south;
+    };
+    std::vector<FabricHole> fabric_holes;
+    void find_fabric_holes();
+    // The tiles of a strip of fabric between two holes that reach the same edge of the device: a dead end, with one
+    // way out.  The placer puts no logic there (isBelLocationValid); a cell the design places there stays, and so do
+    // the clock buffers of its rows, which the clock network reaches.  Empty on a device with no such strip.
+    std::vector<bool> dead_end_tile;
+
     // Measured interconnect delay by tile offset; see delay_matrix.cc.
     std::vector<delay_t> dm_delay;
     int dm_window = 24;
