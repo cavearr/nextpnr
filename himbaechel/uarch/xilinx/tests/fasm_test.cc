@@ -75,6 +75,33 @@ class XilinxFasmTest : public ::testing::Test
         return out.str();
     }
 
+    // Route one pip of a tile, for the net its source already has or for a new one
+    void route_pip(const std::string &tile_name, const std::string &src, const std::string &dst)
+    {
+        const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+        int tile = 0;
+        while (tile < ntiles && xil->tile_name(tile) != tile_name)
+            tile++;
+        ASSERT_LT(tile, ntiles) << tile_name;
+        const WireId src_wire = xil->lookup_wire(tile, ctx->id(src)), dst_wire = xil->lookup_wire(tile, ctx->id(dst));
+        ASSERT_NE(src_wire, WireId()) << src;
+        ASSERT_NE(dst_wire, WireId()) << dst;
+        NetInfo *net = ctx->getBoundWireNet(src_wire);
+        const bool source_is_free = net == nullptr;
+        if (source_is_free) {
+            net = ctx->createNet(ctx->id(tile_name + "/" + src));
+            ctx->bindWire(src_wire, net, STRENGTH_STRONG);
+        }
+        for (PipId pip : ctx->getPipsUphill(dst_wire)) {
+            const bool is_the_pip = pip.tile == tile && ctx->getPipSrcWire(pip) == src_wire;
+            if (is_the_pip) {
+                ctx->bindPip(pip, net, STRENGTH_STRONG);
+                break;
+            }
+        }
+        ASSERT_EQ(ctx->getBoundWireNet(dst_wire), net) << tile_name << " " << src << " -> " << dst;
+    }
+
     ArchArgs chipArgs;
     Context *ctx;
     XilinxImpl *xil;
@@ -328,6 +355,23 @@ TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alo
     }
 }
 
+// The clocks of the input flip-flop on IO_25 and on IO_0 of a bank, whose tiles have one ILOGIC. In the database it is
+// the Y0 of a whole tile at the bottom of the bank and the Y1 at the top. There the clock went to Y0, and the flip-flop
+// had none.
+TEST_F(XilinxFasmTest, the_input_register_at_the_top_of_a_bank_gets_its_clock)
+{
+    for (std::string tile : {"LIOI3_SING_X0Y50", "LIOI3_SING_X0Y99", "RIOI3_SING_X43Y0", "RIOI3_SING_X43Y49"}) {
+        route_pip(tile, "IOI_SING_LEAF_GCLK0", "IOI_ILOGIC0_CLK");
+        route_pip(tile, "IOI_SING_IOCLK1", "IOI_ILOGIC0_CLKB");
+    }
+    const std::string fasm = "\n" + write_fasm();
+    for (std::string site : {"LIOI3_SING_X0Y50.IOI_ILOGIC0", "LIOI3_SING_X0Y99.IOI_ILOGIC1",
+                             "RIOI3_SING_X43Y0.IOI_ILOGIC0", "RIOI3_SING_X43Y49.IOI_ILOGIC1"}) {
+        EXPECT_NE(fasm.find("\n" + site + "_CLK.IOI_LEAF_GCLK0\n"), std::string::npos) << site << fasm;
+        EXPECT_NE(fasm.find("\n" + site + "_CLKB.IOI_IOCLK1\n"), std::string::npos) << site << fasm;
+    }
+}
+
 // An ISERDESE2 that leaves OCLK open got ZINV_OCLK. Vivado writes neither polarity then.
 TEST_F(XilinxFasmTest, an_iserdes_without_oclk_writes_no_oclk_polarity)
 {
@@ -380,6 +424,30 @@ TEST_F(XilinxFasmTest, a_route_through_nobody_can_write_is_not_offered_to_the_ro
     ASSERT_NE(through_ilogic, PipId());
     EXPECT_FALSE(ctx->checkPipAvail(through_idelay));
     EXPECT_TRUE(ctx->checkPipAvail(through_ilogic));
+}
+
+// The way from a pad, or from its delay, through the site of an HP ILOGIC to the fabric: the tile has a pip for it, with
+// its bits, and the pips of the site write none.
+TEST_F(XilinxFasmTest, the_router_does_not_cross_the_input_mux_of_an_hp_ilogic)
+{
+    int pips_found = 0;
+    const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+    for (int t = 0; t < ntiles && pips_found == 0; t++) {
+        const auto &tile_data = chip_tile_info(ctx->chip_info, t);
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const PipId pip(t, i);
+            const bool is_the_mux =
+                    pip_type(pip) == PIP_SITE_INTERNAL && IdString(pip_extra(pip).bel_name).str(ctx) == "IDELMUX";
+            if (!is_the_mux)
+                continue;
+            // as if the site were an ILOGICE2, which is what an HP bank has
+            const BelSiteKey site = BelSiteKey::unpack(pip_extra(pip).site_key);
+            xil->tile_status.at(t).site_variant.at(site.site) = site.site_variant;
+            EXPECT_FALSE(ctx->checkPipAvail(pip));
+            pips_found++;
+        }
+    }
+    EXPECT_GT(pips_found, 0);
 }
 
 // An LVCMOS18 output at its default 12 mA on each side of a Virtex-7. The database of the right-hand banks has no
@@ -934,6 +1002,40 @@ TEST_F(XilinxFasmTristateTest, a_tristate_from_the_fabric_is_not_inverted)
          {"RIOI_X73Y61.OLOGIC_Y0", "RIOI_X73Y61.OLOGIC_Y1", "RIOI_TBYTESRC_X73Y81.OLOGIC_Y0",
           "RIOI_TBYTETERM_X73Y63.OLOGIC_Y1", "RIOI_SING_X73Y50.OLOGIC_Y0", "RIOI_SING_X73Y99.OLOGIC_Y1"})
         EXPECT_NE(fasm.find(std::string(site) + ".ZINV_T1\n"), std::string::npos) << site << "\n" << fasm;
+}
+
+// The clock from the fabric crosses over in a two-pad tile: pad 0 takes it from the IMUX of the other half, and the
+// database names it so in a SING tile too. The router had no way there.
+TEST_F(XilinxFasmTristateTest, a_fabric_clock_reaches_the_pad_of_a_sing_tile)
+{
+    for (const char *name : {"RIOI_SING_X73Y50", "RIOI_SING_X73Y99", "LIOI3_SING_X0Y50", "LIOI3_SING_X0Y99"}) {
+        const int tile = tile_named(name);
+        ASSERT_GE(tile, 0) << name;
+        for (auto way :
+             {std::make_pair("IOI_IMUX31_0", "IOI_OCLK_0"), std::make_pair("IOI_IMUX8_0", "IOI_OLOGIC0_CLKDIV")}) {
+            WireId from = xil->lookup_wire(tile, ctx->id(way.first));
+            WireId to = xil->lookup_wire(tile, ctx->id(way.second));
+            NetInfo *net = ctx->createNet(ctx->idf("%s_%s", name, way.second));
+            ctx->bindWire(from, net, STRENGTH_STRONG);
+            for (PipId pip : ctx->getPipsDownhill(from)) {
+                const bool is_the_clock = ctx->getPipDstWire(pip) == to;
+                if (is_the_clock) {
+                    EXPECT_TRUE(ctx->checkPipAvail(pip)) << ctx->nameOfPip(pip);
+                    ctx->bindPip(pip, net, STRENGTH_STRONG);
+                }
+            }
+            ASSERT_EQ(ctx->getBoundWireNet(to), net) << name;
+        }
+    }
+    const std::string fasm = write_fasm();
+    for (std::string bottom : {"RIOI_SING_X73Y50.", "LIOI3_SING_X0Y50."})
+        for (const char *line :
+             {"IOI_OCLK_0.IOI_IMUX31_1\n", "IOI_OCLKM_0.IOI_IMUX31_1\n", "IOI_OLOGIC0_CLKDIV.IOI_IMUX8_1\n"})
+            EXPECT_NE(fasm.find(bottom + line), std::string::npos) << bottom << line << fasm;
+    for (std::string top : {"RIOI_SING_X73Y99.", "LIOI3_SING_X0Y99."})
+        for (const char *line :
+             {"IOI_OCLK_1.IOI_IMUX31_0\n", "IOI_OCLKM_1.IOI_IMUX31_0\n", "IOI_OLOGIC1_CLKDIV.IOI_IMUX8_0\n"})
+            EXPECT_NE(fasm.find(top + line), std::string::npos) << top << line << fasm;
 }
 
 // IS_T1_INVERTED of an OSERDESE2 is ZINV_T1 left out. The HR banks had it all the same.

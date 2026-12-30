@@ -1026,8 +1026,8 @@ void XilinxPacker::pack_constants()
     // built would intern the name on a design that has no such cell and
     // shift every later id. The netlist has already interned the name
     // when a cell of this type is present, so a clock tied to zero folds
-    // the same way as on SRL16E and SRLC32E. pack_srls renames
-    // IS_CLK_INVERTED to IS_WCLK_INVERTED.
+    // the same way as on SRL16E and SRLC32E, and its open CE is tied like
+    // theirs. pack_srls renames IS_CLK_INVERTED to IS_WCLK_INVERTED.
     bool seen_srlc16e = false;
     IdString srlc16e_type;
     for (auto &cell : ctx->cells) {
@@ -1038,8 +1038,10 @@ void XilinxPacker::pack_constants()
         }
     }
     const bool any_srlc16e = seen_srlc16e;
-    if (any_srlc16e)
+    if (any_srlc16e) {
         invertible_pins[srlc16e_type].insert(id_CLK);
+        tied_pins[srlc16e_type][id_CE] = false;
+    }
     if (!ctx->cells.count(ctx->id("$PACKER_GND_DRV"))) {
         CellInfo *gnd_cell = ctx->createCell(ctx->id("$PACKER_GND_DRV"), id_PSEUDO_GND);
         gnd_cell->addOutput(id_Y);

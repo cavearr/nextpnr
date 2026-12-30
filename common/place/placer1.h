@@ -33,6 +33,9 @@ struct Placer1Cfg
     int timingFanoutThresh;
     bool timing_driven;
     int hpwl_scale_x, hpwl_scale_y;
+    // Refinement only: every other move goes where the nets of the cell want it, however far, and not to a random bel
+    // nearby
+    bool wantedMoves = false;
 };
 
 extern bool placer1(Context *ctx, Placer1Cfg cfg);

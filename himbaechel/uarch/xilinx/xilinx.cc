@@ -90,6 +90,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("pcie-input-delay", po::value<std::string>(),
+                           "0: route the PCIE_2_1 inputs directly, not through the PCIE_INT_INTERFACE input delay "
+                           "(default 1: through the delay wherever prjxray-db can program it, as Vivado does)");
     specific.add_options()("carry-both-slices", po::value<std::string>(),
                            "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
     specific.add_options()("arc-delays", po::value<std::string>(),
@@ -270,6 +273,7 @@ void XilinxImpl::init(Context *ctx)
     HimbaechelAPI::init(ctx);
     for (int i = 0; i < 6; i++)
         x_orig_port_ids[i] = ctx->id(stringf("X_ORIG_PORT_A%d", i + 1));
+    idelmux_name = ctx->id("IDELMUX");
 
     // Resolve the repeated-name bel types once (the placer looks buckets up per
     // cell); everything else buckets as its own type.
@@ -289,6 +293,7 @@ void XilinxImpl::init(Context *ctx)
     index_fabric_to_io_clock();
     init_part_resources();
     init_pr_window();
+    init_pcie_input_delay();
 }
 
 void XilinxImpl::index_fabric_to_io_clock()
@@ -494,11 +499,187 @@ void XilinxImpl::update_bram_bel(BelId bel, CellInfo *cell)
     tts.bts->cells[z] = cell;
 }
 
+// The inputs of the PCIe hard block (PCIE_2_1) enter it through the PCIE_INT_INTERFACE_L/R tiles.  There each
+// input wire IMUX<n> reaches the block's pin OUT<n> in one of two ways:
+//
+//     IMUX<n> -> OUT<n>                 direct: a pseudo pip, no bits (ppips_pcie_int_interface_[lr].db "always")
+//     IMUX<n> -> DELAY<n> -> OUT<n>     through a delay element: one bit, DELAY<n> -> OUT<n> in segbits_pcie_int_*
+//
+// Vivado routes these inputs through the delay.  The direct path is the shortest, so it is the one the router takes,
+// and the data then reaches the block early enough to break its hold time: a PCIe link that comes up, then wedges under
+// traffic (64-bit MSI behind a PCIe switch, regymm/pcie_7x on an xc7k480t).  PCIE_2_1 has no timing data in the chipdb,
+// so no hold check can see it either.  So the direct pip is refused wherever the delayed leg has a bit, and the router
+// has to go through DELAY<n>; the FASM writer emits DELAY<n> -> OUT<n> like any other pip with bits.
+//
+// prjxray-db does not have the bit of every delayed leg (prjxray #89: kintex7 L n = 19-31 and 40-47, R n = 26-31 and
+// 40-47).  Such a pip is already refused as PIP_CFG_NO_BITS, so the direct pip of that input stays usable, the input
+// is routed without the delay, and report_pcie_input_delay names it after routing.
+void XilinxImpl::init_pcie_input_delay()
+{
+    pcie_imux_marks.clear();
+    const auto &options = ctx->args.options;
+    const bool option_is_given = options.count("pcie-input-delay");
+    if (option_is_given) {
+        const std::string value = options.at("pcie-input-delay").as<std::string>();
+        const bool is_switched_off = value == "0" || value == "off";
+        if (is_switched_off)
+            return;
+    }
+    const auto &tile_types = ctx->chip_info->tile_types;
+    pcie_imux_marks.resize(tile_types.ssize());
+    for (int t = 0; t < tile_types.ssize(); t++) {
+        const auto &tt = tile_types[t];
+        const bool is_pcie_int_tile = boost::starts_with(IdString(tt.type_name).str(ctx), "PCIE_INT_INTERFACE");
+        if (!is_pcie_int_tile)
+            continue;
+        auto wire_name = [&](int32_t wire) { return IdString(tt.wires[wire].name).str(ctx); };
+        auto has = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
+        auto is_tile_routing = [&](const PipDataPOD &pd) { return pd.flags == unsigned(PIP_TILE_ROUTING); };
+        auto has_bits = [&](const PipDataPOD &pd) {
+            const auto &ed = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+            return !(uint32_t(ed.pip_config) & PIP_CFG_NO_BITS);
+        };
+        // The OUT<n> wires whose delayed leg DELAY<n> -> OUT<n> has a bit
+        pool<int32_t> delayable_outs;
+        auto &marks = pcie_imux_marks.at(t);
+        marks.assign(tt.pips.ssize(), PCIE_PIP_OTHER);
+        for (int i = 0; i < tt.pips.ssize(); i++) {
+            const auto &pd = tt.pips[i];
+            const std::string src = wire_name(pd.src_wire), dst = wire_name(pd.dst_wire);
+            const bool is_delay_leg = is_tile_routing(pd) && has(src, "_DELAY") && has(dst, "_OUT");
+            if (!is_delay_leg)
+                continue;
+            marks.at(i) = PCIE_DELAY_LEG;
+            const bool can_be_programmed = has_bits(pd);
+            if (can_be_programmed)
+                delayable_outs.insert(pd.dst_wire);
+        }
+        for (int i = 0; i < tt.pips.ssize(); i++) {
+            const auto &pd = tt.pips[i];
+            const std::string src = wire_name(pd.src_wire), dst = wire_name(pd.dst_wire);
+            const bool is_direct = is_tile_routing(pd) && has(src, "_IMUX") && !has(src, "_DELAY") &&
+                                   !has(src, "_OUT") && has(dst, "_OUT");
+            if (!is_direct)
+                continue;
+            marks.at(i) = delayable_outs.count(pd.dst_wire) ? PCIE_DIRECT_DELAYABLE : PCIE_DIRECT_UNDELAYABLE;
+        }
+    }
+}
+
+// Which direct pips stay open after all, once the PCIe block has its bel.  The receive side of the PIPE (PIPERX*) runs
+// at up to 250 MHz, and Vivado brings all of it in directly: the delay would take the setup of its slowest inputs.  A
+// design without a PCIe block has nothing to delay, and a pip less would only move its routes.
+void XilinxImpl::choose_pcie_delayed_inputs()
+{
+    pcie_direct_pips.clear();
+    const bool is_switched_off = pcie_imux_marks.empty();
+    if (is_switched_off)
+        return;
+    bool has_pcie_block = false;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_pcie_block = ci->type == id_PCIE_2_1_PCIE_2_1 && ci->bel != BelId();
+        if (!is_pcie_block)
+            continue;
+        has_pcie_block = true;
+        for (auto &port : ci->ports) {
+            const bool is_pipe_rx = boost::starts_with(port.first.str(ctx), "PIPERX");
+            if (!is_pipe_rx)
+                continue;
+            for (IdString pin : ctx->getBelPinsForCellPin(ci, port.first)) {
+                // From the pin of the bel back to the PCIE_INT_INTERFACE tile: one way in, a few wires long
+                WireId wire = ctx->getBelPinWire(ci->bel, pin);
+                for (int depth = 0; depth < 4 && wire != WireId(); depth++) {
+                    WireId source;
+                    for (PipId pip : ctx->getPipsUphill(wire)) {
+                        const uint8_t mark = pcie_imux_mark(pip);
+                        const bool is_direct = mark == PCIE_DIRECT_DELAYABLE;
+                        const bool is_inside_the_site = mark == PCIE_PIP_OTHER;
+                        if (is_direct)
+                            pcie_direct_pips.insert(pip);
+                        if (is_inside_the_site)
+                            source = ctx->getPipSrcWire(pip);
+                    }
+                    wire = source;
+                }
+            }
+        }
+    }
+    const bool has_nothing_to_delay = !has_pcie_block;
+    if (has_nothing_to_delay)
+        pcie_imux_marks.clear();
+}
+
+// After routing: how many PCIE_2_1 inputs went through the input delay, and which could not.  An input tied to a
+// constant has no hold time to meet, so it is only counted.
+void XilinxImpl::report_pcie_input_delay() const
+{
+    const bool has_no_marks = pcie_imux_marks.empty();
+    if (has_no_marks)
+        return;
+    const IdString gnd_net = ctx->id("$PACKER_GND_NET"), vcc_net = ctx->id("$PACKER_VCC_NET");
+    int delayed = 0, constant_undelayed = 0;
+    std::vector<std::string> undelayed, delay_skipped;
+    for (auto &net : ctx->nets) {
+        const bool is_constant = net.first == gnd_net || net.first == vcc_net;
+        for (auto &w : net.second->wires) {
+            PipId pip = w.second.pip;
+            const bool is_the_source = pip == PipId();
+            if (is_the_source)
+                continue;
+            uint8_t mark = pcie_imux_mark(pip);
+            const bool leaves_the_delay_out = pcie_skips_the_delay(pip);
+            const bool takes_the_delay = mark == PCIE_DELAY_LEG;
+            const bool has_no_delay_bit = mark == PCIE_DIRECT_UNDELAYABLE;
+            if (takes_the_delay)
+                delayed++;
+            else if (has_no_delay_bit && is_constant)
+                constant_undelayed++;
+            else if (has_no_delay_bit)
+                undelayed.push_back(
+                        stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
+            else if (leaves_the_delay_out)
+                delay_skipped.push_back(
+                        stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
+        }
+    }
+    const bool nothing_to_report =
+            delayed == 0 && constant_undelayed == 0 && undelayed.empty() && delay_skipped.empty();
+    if (nothing_to_report)
+        return;
+    log_info("PCIE_2_1: %d inputs routed through the PCIE_INT_INTERFACE input delay, %d constant inputs without it.\n",
+             delayed, constant_undelayed);
+    const bool some_skip_the_delay = !delay_skipped.empty();
+    if (some_skip_the_delay) {
+        // Only a route bound without the router's pip check gets here.
+        std::sort(delay_skipped.begin(), delay_skipped.end());
+        log_warning("PCIE_2_1: %d inputs routed without the input delay although it can be programmed for them:\n",
+                    int(delay_skipped.size()));
+        for (auto &u : delay_skipped)
+            log_warning("    %s\n", u.c_str());
+    }
+    const bool none_lacks_the_bit = undelayed.empty();
+    if (none_lacks_the_bit)
+        return;
+    std::sort(undelayed.begin(), undelayed.end());
+    log_warning("PCIE_2_1: %d inputs routed without the input delay, because prjxray-db has no bit for their "
+                "DELAY -> OUT pip (prjxray #89); their hold margin must come from the design:\n",
+                int(undelayed.size()));
+    for (auto &u : undelayed)
+        log_warning("    %s\n", u.c_str());
+}
+
 bool XilinxImpl::is_pip_unavail(PipId pip) const
 {
     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
     const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
     unsigned pip_type = pip_data.flags;
+
+    // A PCIE_2_1 input whose delayed leg can be programmed takes it (init_pcie_input_delay), but for the PIPE's
+    // (choose_pcie_delayed_inputs).
+    const bool must_take_the_delay = pcie_skips_the_delay(pip);
+    if (must_take_the_delay)
+        return true;
 
     // The regional-clock (BUFR) datapath is a BUFFER, not routing.
     //
@@ -653,6 +834,12 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
         // unused BUFR next to its pad (examples/cmoda7-bufr-bufg).
         const bool crosses_bufr_site = extra_data.bel_name == ID_BUFR;
         if (crosses_bufr_site)
+            return true;
+        // An ILOGIC gives its input to the fabric, delayed or not, by a pip of the tile, and that pip carries the bits
+        // (IDELMUXE3, ZINV_D). The way through the site is the same wires with no bits: a delayed input came out
+        // without its delay. The chipdb has no such way in an HR ILOGIC, whose mux is IDELMUXE3.
+        const bool crosses_idelmux = extra_data.bel_name == idelmux_name.index;
+        if (crosses_idelmux)
             return true;
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
@@ -1209,6 +1396,7 @@ void XilinxImpl::prePlace()
     apply_preplaced();
     close_routed_tiles();
     pr_window_constrain_cells();
+    init_output_mux_delays(); // before the delay matrix, which leaves them out of its figures
     // Before placement, so the measured table reaches the placer (through
     // predictDelay and criticality) as well as the router's A* guidance.  On by
     // default: the measured matrix converges the router (rocket goes from 672
@@ -1325,6 +1513,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
+    cfg.wantedMoves = true;
 
     cfg.glbBufTypes.insert(id_PSEUDO_GND);
     cfg.glbBufTypes.insert(id_PSEUDO_VCC);
@@ -1408,6 +1597,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 
 void XilinxImpl::preRoute()
 {
+    choose_pcie_delayed_inputs();
     if (!cell_tags_set) {
         // We loaded a pre-placed design. Need to set tags and update bel-cell map
         assign_cell_tags();
@@ -1454,7 +1644,7 @@ void XilinxImpl::apply_prerouted()
     std::ifstream in(path);
     if (!in)
         log_error("cannot read prerouted file '%s'\n", path.c_str());
-    int bound_nets = 0, missing = 0, collided = 0, pruned = 0;
+    int bound_nets = 0, missing = 0, collided = 0, pruned = 0, pcie_rerouted = 0;
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -1566,6 +1756,9 @@ void XilinxImpl::apply_prerouted()
         // Keep only what leads from the source to a sink this design has:
         // a reference route can end at a hold-fix buffer that does not exist
         // yet, and a dangling branch fails the router's tree check.
+        // A path through a direct PCIE_2_1 input pip that is refused now
+        // (a reference routed without the input delay) is dropped the same
+        // way, so the router gives that input its delayed route.
         pool<WireId> keep;
         for (auto &usr : ni->users) {
             for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
@@ -1577,14 +1770,25 @@ void XilinxImpl::apply_prerouted()
                     const bool wire_is_new_to_the_keep_set = keep.count(cur) == 0;
                     return wire_is_new_to_the_keep_set;
                 };
+                std::vector<WireId> path;
+                bool path_skips_the_pcie_input_delay = false;
                 while (wire_is_still_to_walk()) {
-                    keep.insert(cur);
+                    path.push_back(cur);
                     PipId p = ni->wires.at(cur).pip;
                     const bool wire_is_the_source = (p == PipId());
                     if (wire_is_the_source)
                         break;
+                    const bool pip_leaves_the_delay_out = pcie_skips_the_delay(p);
+                    if (pip_leaves_the_delay_out)
+                        path_skips_the_pcie_input_delay = true;
                     cur = ctx->getPipSrcWire(p);
                 }
+                if (path_skips_the_pcie_input_delay) {
+                    pcie_rerouted++;
+                    continue;
+                }
+                for (WireId w : path)
+                    keep.insert(w);
             }
         }
         std::vector<WireId> drop;
@@ -1609,6 +1813,10 @@ void XilinxImpl::apply_prerouted()
     log_info("Pre-routed: %d net(s) given their reference route (%d dangling wire(s) pruned), %d not in this design, "
              "%d collided and left to the router.\n",
              bound_nets, pruned, missing, collided);
+    const bool some_were_rerouted = pcie_rerouted > 0;
+    if (some_were_rerouted)
+        log_info("Pre-routed: %d PCIE_2_1 input(s) left to the router, their reference route skips the input delay.\n",
+                 pcie_rerouted);
 }
 
 // The top-level port a clock net comes from, through clock buffers and IOB
@@ -1810,6 +2018,7 @@ void XilinxImpl::postRoute()
     // After the last timing analysis: hold-fix runs one, and so does the re-bind above, and each keys the results by
     // net name again, while --report should carry the port names.
     name_clocks_after_ports();
+    report_pcie_input_delay();
     const ArchArgs &args = ctx->args;
     if (args.options.count("fasm")) {
         write_fasm(args.options["fasm"].as<std::string>());
@@ -2174,6 +2383,22 @@ void XilinxImpl::assign_cell_tags()
             IdString variant = ctx->idf("%s_%s_%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP",
                                         read_sdp ? "RSDP" : "RTDP", write_mode_a, write_mode_b);
             ci->timing_index = ctx->get_cell_timing_idx(variant);
+            // A port with its output register on (DOA_REG, DOB_REG) has a much shorter clock to output. The packer
+            // ties each register clock to its port's clock. A chipdb without these variants keeps the plain one, and
+            // so does a read with ECC, whose delays X-Ray does not have.
+            const bool port_a_is_registered = int_or_default(ci->params, id_DOA_REG, 0) == 1;
+            const bool port_b_is_registered = int_or_default(ci->params, id_DOB_REG, 0) == 1;
+            const bool has_an_output_register = port_a_is_registered || port_b_is_registered;
+            if (has_an_output_register) {
+                const bool reads_with_ecc = str_or_default(ci->params, ctx->id("EN_ECC_READ"), "FALSE") == "TRUE";
+                const IdString registered_variant =
+                        ctx->idf("%s%s%s", variant.c_str(ctx), port_a_is_registered ? "_DOA1" : "",
+                                 port_b_is_registered ? "_DOB1" : "");
+                const int registered = reads_with_ecc ? -1 : ctx->get_cell_timing_idx(registered_variant);
+                const bool chipdb_has_the_variant = registered >= 0;
+                if (chipdb_has_the_variant)
+                    ci->timing_index = registered;
+            }
         } else if (ci->type == id_DSP48E1_DSP48E1 && chipdb_has_dsp_variants()) {
             // The multiplier or the adder alone, with the product combinational or in the P register (see
             // the chipdb generator: only a chipdb made with --timing-cal and a "dsp48e1" table has them).
@@ -2405,25 +2630,26 @@ delay_t XilinxImpl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdS
     if (dst_pin == id_CIN && src_pin == id_CO3)
         return 0;
     // Tuned predict-delay ported from nextpnr-xilinx arch.cc
+    const delay_t output_mux = output_mux_delay(src_loc, src_pin, dst_loc, dst_pin);
     const bool same_tile = src_loc.x == dst_loc.x && src_loc.y == dst_loc.y;
     if (same_tile) {
         bool same_slice = (src_loc.z >> 4) == (dst_loc.z >> 4);
         bool source_is_ff2 = (src_loc.z & 0xF) == BEL_FF2;
         if (same_slice)
-            return 0;
+            return output_mux;
         else if (source_is_ff2)
             return 700; // penalize FF2 as it makes routing harder
         else
-            return 150;
+            return 150 + output_mux;
     }
     delay_t measured = delay_matrix_lookup(dst_loc.x - src_loc.x, dst_loc.y - src_loc.y);
     bool have_measured_delay = measured >= 0;
     if (have_measured_delay)
-        return measured; // in or out of window -- extrapolated when out
+        return measured + output_mux; // in or out of window -- extrapolated when out
     int dist_x = std::abs(dst_loc.x - src_loc.x), dist_y = std::abs(dst_loc.y - src_loc.y);
     delay_t base = 30 * std::min(dist_x, 18) + 10 * std::max(dist_x - 18, 0) + 60 * std::min(dist_y, 6) +
                    20 * std::max(dist_y - 6, 0) + 300;
-    return (base * 3) / 2; // xc7 (no measured matrix)
+    return (base * 3) / 2 + output_mux; // xc7 (no measured matrix)
 }
 
 BoundingBox XilinxImpl::getRouteBoundingBox(WireId src, WireId dst) const

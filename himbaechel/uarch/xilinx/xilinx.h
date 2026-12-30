@@ -197,12 +197,46 @@ struct XilinxImpl : HimbaechelAPI
     mutable dict<PseudoPipKey, std::vector<std::string>> pseudo_pip_config;
     mutable bool pseudo_pip_keys_valid = false;
     bool is_pip_unavail(PipId pip) const;
+    // The input delay of the PCIe hard block (xilinx.cc, init_pcie_input_delay).  Each PCIE_2_1 input
+    // reaches its pin in a PCIE_INT_INTERFACE tile either directly (IMUX -> OUT) or through a delay
+    // element (IMUX -> DELAY -> OUT), and Vivado takes the delay.  Per tile type, one mark per pip:
+    // PCIE_DIRECT_DELAYABLE on a direct pip whose delayed leg prjxray can program, which the router is
+    // then refused; PCIE_DIRECT_UNDELAYABLE on a direct pip whose delayed leg prjxray has no bit for
+    // (prjxray #89), left usable and reported after routing; PCIE_DELAY_LEG on a DELAY -> OUT pip.
+    // Empty with -o pcie-input-delay=0.
+    enum : uint8_t
+    {
+        PCIE_PIP_OTHER = 0,
+        PCIE_DIRECT_DELAYABLE = 1,
+        PCIE_DIRECT_UNDELAYABLE = 2,
+        PCIE_DELAY_LEG = 3,
+    };
+    std::vector<std::vector<uint8_t>> pcie_imux_marks;
+    // The direct pips of the PIPERX* inputs, which stay usable
+    pool<PipId> pcie_direct_pips;
+    void init_pcie_input_delay();
+    void choose_pcie_delayed_inputs();
+    uint8_t pcie_imux_mark(PipId pip) const
+    {
+        const bool has_no_marks = pcie_imux_marks.empty();
+        if (has_no_marks)
+            return PCIE_PIP_OTHER;
+        const auto &marks = pcie_imux_marks.at(ctx->chip_info->tile_insts[pip.tile].type);
+        return marks.empty() ? uint8_t(PCIE_PIP_OTHER) : marks.at(pip.index);
+    }
+    // A direct pip that would leave out a delay the input needs
+    bool pcie_skips_the_delay(PipId pip) const
+    {
+        return pcie_imux_mark(pip) == PCIE_DIRECT_DELAYABLE && !pcie_direct_pips.count(pip);
+    }
+    void report_pcie_input_delay() const;
     // Does this design instantiate a BUFR?  The regional-clock datapath
     // (RCLK_BEFORE_DIV -> RCLK_OUT -> RCLK2RCLK -> CK_BUFRCLK) runs through a
     // BUFR, so those wires are a buffer's output rather than general routing.
     // Cached: is_pip_unavail is on the router's hot path.
     mutable bool design_has_bufr = false;
     mutable bool design_has_bufr_valid = false;
+    IdString idelmux_name; // the mux of an HP ILOGIC between the pad and its delay
     // Both inline, as on main: the router asks for every pip it explores.  Without -o pr-reserve and -o pr-window
     // they are the one is_pip_unavail call; those options' rules are out of line (pr_window.cc).
     bool checkPipAvail(PipId pip) const override
@@ -411,6 +445,13 @@ struct XilinxImpl : HimbaechelAPI
     void compute_edge_rates();
     bool load_delay_matrix(const std::string &path);
     void save_delay_matrix(const std::string &path) const;
+
+    // What leaving a slice by an output mux adds; see output_mux.cc
+    std::vector<std::vector<delay_t>> om_delay; // by tile type, then position and source; empty for a tile without slices
+    int output_mux_index(int z, IdString pin) const;
+    delay_t site_exit_delay(BelId bel, IdString pin, const char *exit) const;
+    void init_output_mux_delays();
+    delay_t output_mux_delay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const;
 
     // The global clock tree's insertion delay; see clock_tree.cc
     struct ClockTreeRates

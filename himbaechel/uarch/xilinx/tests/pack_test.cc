@@ -215,6 +215,64 @@ TEST_F(XilinxPackTest, pack_gt_neighbour_refclk_tied_to_constant_is_disconnected
     EXPECT_EQ(common->getPort(ctx->id("GTEASTREFCLK1")), nullptr);
 }
 
+// With CLKFBIN open or tied the PLL and the MMCM run on their internal feedback, which is the path from CLKFBOUT:
+// CLKFBIN used to get a constant from the fabric (PLL), or nothing (MMCM), and the loop stayed open. CLKFBOUT keeps its
+// net if it has one, and a CLKFBIN with a net of its own is left alone.
+TEST_F(XilinxPackTest, a_pll_with_clkfbin_open_or_tied_uses_its_internal_feedback)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    const IdString clkfbout = ctx->id("CLKFBOUT");
+    std::vector<CellInfo *> internal;
+    for (IdString type : {id_PLLE2_ADV, id_MMCME2_ADV, id_PLLE2_BASE, id_MMCME2_BASE}) {
+        CellInfo *open = ctx->createCell(ctx->idf("open_%s", type.c_str(ctx)), type);
+        CellInfo *tied = ctx->createCell(ctx->idf("tied_%s", type.c_str(ctx)), type);
+        tied->addInput(id_CLKFBIN);
+        tied->connectPort(id_CLKFBIN, gnd);
+        tied->params[id_COMPENSATION] = Property("INTERNAL");
+        internal.insert(internal.end(), {open, tied});
+    }
+    CellInfo *monitored = ctx->createCell(ctx->id("monitored"), id_PLLE2_ADV);
+    NetInfo *fbout = ctx->createNet(ctx->id("fbout"));
+    monitored->addOutput(clkfbout);
+    monitored->connectPort(clkfbout, fbout);
+    internal.push_back(monitored);
+    CellInfo *external = ctx->createCell(ctx->id("external"), id_PLLE2_ADV);
+    NetInfo *from_a_buffer = ctx->createNet(ctx->id("from_a_buffer"));
+    external->addInput(id_CLKFBIN);
+    external->connectPort(id_CLKFBIN, from_a_buffer);
+
+    p.prepare_clocking();
+    p.pack_constants();
+    p.pack_plls();
+
+    for (CellInfo *pll : internal) {
+        const NetInfo *feedback = pll->getPort(id_CLKFBIN);
+        ASSERT_NE(feedback, nullptr) << ctx->nameOf(pll);
+        EXPECT_EQ(feedback->driver.cell, pll) << ctx->nameOf(pll);
+        EXPECT_EQ(feedback->driver.port, clkfbout) << ctx->nameOf(pll);
+    }
+    EXPECT_EQ(monitored->getPort(id_CLKFBIN), fbout);
+    EXPECT_EQ(external->getPort(id_CLKFBIN), from_a_buffer);
+}
+
+// Vivado builds it, without any feedback
+TEST_F(XilinxPackTest, a_pll_with_clkfbin_open_and_another_compensation_is_an_error)
+{
+    CellInfo *pll = ctx->createCell(ctx->id("pll"), id_MMCME2_ADV);
+    pll->params[id_COMPENSATION] = Property("ZHOLD");
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.prepare_clocking();
+    p.pack_constants();
+    EXPECT_THROW(p.pack_plls(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: PLL 'pll' has no clock on CLKFBIN and COMPENSATION \"ZHOLD\", so it would run "
+                            "without feedback; connect CLKFBIN, or set COMPENSATION to \"INTERNAL\"\n");
+}
+
 TEST_F(XilinxPackTest, clocking_bufr)
 {
     // BUFR packs to BUFR_BUFR (WP2.6)
@@ -485,6 +543,35 @@ static void create_inverted_iserdes(Context *ctx, bool with_d)
     iserdes->params[id_IS_D_INVERTED] = Property(1, 1);
 }
 
+// The net on SR of a packed IDDR whose R goes to `reset`, or has both R and S open without one.
+static NetInfo *sr_of_a_packed_iddr(Context *ctx, XilinxImpl *xil, NetInfo *reset)
+{
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    for (IdString port : {id_D, id_R, id_S})
+        iddr->addInput(port);
+    iddr->connectPort(id_D, create_input(ctx, false));
+    iddr->connectPort(id_R, reset);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    return iddr->getPort(id_SR);
+}
+
+// Nothing else drives SR there, and it reads as 1: the IDDR stayed in reset
+TEST_F(XilinxPackTest, iddr_with_r_and_s_open_has_sr_tied_low)
+{
+    const NetInfo *sr = sr_of_a_packed_iddr(ctx, xil, nullptr);
+    ASSERT_NE(sr, nullptr);
+    EXPECT_EQ(sr->name, ctx->id("$PACKER_GND_NET"));
+}
+
+TEST_F(XilinxPackTest, iddr_with_r_in_use_keeps_it)
+{
+    NetInfo *reset = ctx->createNet(ctx->id("reset"));
+    EXPECT_EQ(sr_of_a_packed_iddr(ctx, xil, reset), reset);
+}
+
 TEST_F(XilinxPackTest, iddr_with_d_inverted_whose_input_goes_to_the_fabric_is_an_error)
 {
     create_inverted_iddr(ctx, true);
@@ -506,6 +593,31 @@ TEST_F(XilinxPackTest, iddr_with_d_inverted_alone_is_accepted)
     p.pack_constants();
     p.pack_io();
     EXPECT_NO_THROW(p.pack_iologic());
+}
+
+// The site has one set/reset pin, SR. An IDDR with S tied low and R driven stopped the packer.
+TEST_F(XilinxPackTest, an_iddr_with_s_tied_low_keeps_its_r_as_the_one_set_reset)
+{
+    NetInfo *d = create_input(ctx, false);
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    iddr->addInput(id_D);
+    iddr->connectPort(id_D, d);
+    CellInfo *gnd = ctx->createCell(ctx->id("gnd"), id_GND);
+    gnd->addOutput(id_G);
+    gnd->connectPort(id_G, ctx->createNet(ctx->id("low")));
+    iddr->addInput(id_S);
+    iddr->connectPort(id_S, gnd->getPort(id_G));
+    CellInfo *lut = ctx->createCell(ctx->id("rstlut"), id_LUT1);
+    lut->addOutput(id_O);
+    NetInfo *rst = ctx->createNet(ctx->id("rst"));
+    lut->connectPort(id_O, rst);
+    iddr->addInput(id_R);
+    iddr->connectPort(id_R, rst);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    EXPECT_EQ(iddr->getPort(id_SR), rst);
 }
 
 TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_connected_whose_input_goes_to_the_fabric_is_an_error)
@@ -530,6 +642,148 @@ TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_not_connected_is_accepted)
     p.pack_constants();
     p.pack_io();
     EXPECT_NO_THROW(p.pack_iologic());
+}
+
+static CellInfo *create_output_pad(Context *ctx, const std::string &package_pin, NetInfo *o)
+{
+    NetInfo *pad = ctx->createNet(ctx->id("pad_" + package_pin));
+    CellInfo *io = ctx->createCell(ctx->id("io_" + package_pin), ctx->id("$nextpnr_obuf"));
+    io->addInput(id_I);
+    io->connectPort(id_I, pad);
+    io->attrs[id_PACKAGE_PIN] = package_pin;
+    io->attrs[id_IOSTANDARD] = std::string("LVCMOS33");
+    CellInfo *buf = ctx->createCell(ctx->id("obuf_" + package_pin), id_OBUF);
+    buf->addInput(id_I);
+    buf->connectPort(id_I, o);
+    buf->addOutput(id_O);
+    buf->connectPort(id_O, pad);
+    return buf;
+}
+
+// An IDELAYE2 with DELAY_SRC "DATAIN" whose input comes from a LUT, with a constant on the unused IDATAIN.
+static CellInfo *create_fabric_idelay(Context *ctx, const std::string &name)
+{
+    NetInfo *from = ctx->createNet(ctx->id(name + "_from"));
+    CellInfo *lut = ctx->createCell(ctx->id(name + "_lut"), id_LUT1);
+    lut->addOutput(id_O);
+    lut->connectPort(id_O, from);
+    CellInfo *idelay = ctx->createCell(ctx->id(name), id_IDELAYE2);
+    idelay->params[id_DELAY_SRC] = std::string("DATAIN");
+    idelay->addInput(ctx->id("DATAIN"));
+    idelay->connectPort(ctx->id("DATAIN"), from);
+    CellInfo *gnd = ctx->createCell(ctx->id(name + "_gnd"), id_GND);
+    gnd->addOutput(id_G);
+    gnd->connectPort(id_G, ctx->createNet(ctx->id(name + "_zero")));
+    idelay->addInput(id_IDATAIN);
+    idelay->connectPort(id_IDATAIN, gnd->getPort(id_G));
+    idelay->addOutput(id_DATAOUT);
+    idelay->connectPort(id_DATAOUT, ctx->createNet(ctx->id(name + "_out")));
+    return idelay;
+}
+
+static void add_lut_load(Context *ctx, NetInfo *net)
+{
+    CellInfo *lut = ctx->createCell(ctx->id(net->name.str(ctx) + "_load"), id_LUT1);
+    lut->addInput(id_I0);
+    lut->connectPort(id_I0, net);
+}
+
+// The clock of an ODDR that drives a pad: the delay goes next to that pad.
+TEST_F(XilinxPackTest, fabric_idelay_on_a_forwarded_clock_goes_next_to_its_pad)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    CellInfo *oddr = ctx->createCell(ctx->id("oddr"), id_ODDR);
+    oddr->addInput(id_C);
+    oddr->connectPort(id_C, idelay->getPort(id_DATAOUT));
+    oddr->addOutput(id_Q);
+    oddr->connectPort(id_Q, ctx->createNet(ctx->id("q")));
+    CellInfo *obuf = create_output_pad(ctx, "C17", oddr->getPort(id_Q));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    ASSERT_NE(idelay->bel, BelId());
+    ASSERT_NE(oddr->bel, BelId());
+    // the IDELAY and the OLOGIC of one pad share a tile and a place in it
+    EXPECT_EQ(idelay->bel.tile, oddr->bel.tile);
+    EXPECT_EQ(xil->rel_site_loc(xil->get_bel_site(idelay->bel)).y, xil->rel_site_loc(xil->get_bel_site(oddr->bel)).y);
+    EXPECT_EQ(idelay->getPort(id_IDATAIN), nullptr);
+    EXPECT_FALSE(bool_or_default(idelay->params, id_IS_IDATAIN_INVERTED, false));
+    (void)obuf;
+}
+
+// Any other load: a free pad, and in the region of a delay that a pad fixes when there is one.
+TEST_F(XilinxPackTest, fabric_idelay_to_the_fabric_takes_a_free_pad_in_a_region_with_delays)
+{
+    NetInfo *d = create_input(ctx, false);
+    CellInfo *pad_delay = ctx->createCell(ctx->id("pad_delay"), id_IDELAYE2);
+    pad_delay->addInput(id_IDATAIN);
+    pad_delay->connectPort(id_IDATAIN, d);
+    pad_delay->addOutput(id_DATAOUT);
+    pad_delay->connectPort(id_DATAOUT, ctx->createNet(ctx->id("pad_delay_out")));
+    add_lut_load(ctx, pad_delay->getPort(id_DATAOUT));
+    std::vector<CellInfo *> delays;
+    for (const char *name : {"idelay0", "idelay1"}) {
+        delays.push_back(create_fabric_idelay(ctx, name));
+        add_lut_load(ctx, delays.back()->getPort(id_DATAOUT));
+    }
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    auto region_of = [&](CellInfo *ci) {
+        return xil->hclk_for_iob(ctx->getBelByNameStr(ci->attrs.at(id_X_IO_BEL).as_string()));
+    };
+    for (CellInfo *delay : delays) {
+        ASSERT_NE(delay->bel, BelId());
+        EXPECT_NE(delay->bel, pad_delay->bel);
+        EXPECT_EQ(region_of(delay), region_of(pad_delay));
+    }
+    EXPECT_NE(delays[0]->bel, delays[1]->bel);
+}
+
+// The delay of a pad's own input keeps its site, whichever of the two the packer sees first.
+TEST_F(XilinxPackTest, fabric_idelay_leaves_a_used_pad_alone)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    add_lut_load(ctx, idelay->getPort(id_DATAOUT));
+    NetInfo *d = create_input(ctx, true);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    ASSERT_NE(idelay->bel, BelId());
+    CellInfo *inbuf = d->driver.cell;
+    ASSERT_NE(inbuf->bel, BelId());
+    EXPECT_NE(idelay->attrs.at(id_X_IO_BEL).as_string(), std::string(ctx->getBelName(inbuf->bel).str(ctx)));
+}
+
+TEST_F(XilinxPackTest, fabric_idelay_into_an_iddr_with_d_inverted_is_accepted)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    iddr->addInput(id_D);
+    iddr->connectPort(id_D, idelay->getPort(id_DATAOUT));
+    iddr->params[id_IS_D_INVERTED] = Property(1, 1);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_NO_THROW(p.pack_iologic());
+    EXPECT_EQ(idelay->bel.tile, iddr->bel.tile);
+}
+
+TEST_F(XilinxPackTest, fabric_idelay_without_an_input_is_an_error)
+{
+    CellInfo *idelay = create_fabric_idelay(ctx, "idelay");
+    idelay->disconnectPort(ctx->id("DATAIN"));
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    EXPECT_THROW(p.pack_iologic(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_EQ(errors.str(), "ERROR: IDELAYE2 'idelay' has DELAY_SRC DATAIN and a disconnected DATAIN input\n");
 }
 
 static CellInfo *create_srlc32e(Context *ctx, const char *name)
@@ -1201,6 +1455,37 @@ TEST_F(XilinxPackTest, open_dsp_enables_take_the_constant_vivado_gives_them)
         EXPECT_EQ(constant(open, ce), "GND") << ce.str(ctx);
 }
 
+// An open CE of a shift register reads GND, as Vivado ties it. One that the netlist ties high stays high, and the open
+// WE of a LUT RAM stays open: Vivado leaves it high too.
+TEST_F(XilinxPackTest, an_open_ce_of_a_shift_register_is_tied_low)
+{
+    CellInfo *vcc = ctx->createCell(ctx->id("vcc"), id_VCC);
+    vcc->addOutput(ctx->id("P"));
+    NetInfo *high = ctx->createNet(ctx->id("high"));
+    vcc->connectPort(ctx->id("P"), high);
+    const std::vector<std::string> srls = {"SRL16E", "SRLC16E", "SRLC32E"};
+    for (const std::string &type : srls) {
+        ctx->createCell(ctx->id(type + "_open"), ctx->id(type));
+        CellInfo *tied_high = ctx->createCell(ctx->id(type + "_high"), ctx->id(type));
+        tied_high->addInput(id_CE);
+        tied_high->connectPort(id_CE, high);
+    }
+    CellInfo *ram = ctx->createCell(ctx->id("ram"), id_RAM64X1S);
+    ram->addInput(id_WE);
+
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    for (const std::string &type : srls) {
+        const NetInfo *open = ctx->cells.at(ctx->id(type + "_open"))->getPort(id_CE);
+        const NetInfo *tied_high = ctx->cells.at(ctx->id(type + "_high"))->getPort(id_CE);
+        ASSERT_NE(open, nullptr) << type;
+        ASSERT_NE(tied_high, nullptr) << type;
+        EXPECT_EQ(open->name, ctx->id("$PACKER_GND_NET")) << type;
+        EXPECT_EQ(tied_high->name, ctx->id("$PACKER_VCC_NET")) << type;
+    }
+    EXPECT_EQ(ram->getPort(id_WE), nullptr);
+}
+
 // Two chained CARRY4s, as a netlist instantiates them: c0's CO[3] drives c1's CI.
 static void make_carry4_chain(Context *ctx, XC7Packer &p, int length = 2)
 {
@@ -1684,4 +1969,196 @@ TEST(XilinxIoStandardTest, a_standard_a_high_performance_bank_cannot_write_is_an
               "ERROR: unsupported IO standard LVDCI_18 for port q, an output on a high performance bank\n");
     EXPECT_EQ(pack_port(hp, "U2", "HSTL_I", 'I'), "");
     EXPECT_EQ(pack_port(hp, "U2", "SSTL15_T_DCI", 'B'), "");
+}
+
+// An IDELAYCTRL serves the I/ODELAYs of its IODELAY_GROUP, and one with another REFCLK serves another group. The
+// two groups each get a copy in every clock region that holds a delay of theirs.
+class XilinxK325tIdelayctrlTest : public XilinxPackTestK325t
+{
+  protected:
+    // The input buffer bels of two different clock regions
+    void pick_io_bels()
+    {
+        for (BelId bel : ctx->getBels()) {
+            if (ctx->getBelType(bel) != id_IOB33_INBUF_EN)
+                continue;
+            SiteIndex site = pack().get_ioctrl_site(bel);
+            bool is_new = true;
+            for (BelId seen : io_bels)
+                is_new = is_new && !(pack().get_ioctrl_site(seen) == site);
+            if (is_new)
+                io_bels.push_back(bel);
+            if (io_bels.size() == 2)
+                break;
+        }
+        ASSERT_EQ(io_bels.size(), 2u);
+        for (BelId bel : ctx->getBels())
+            if (ctx->getBelType(bel) == id_IDELAYE2_IDELAYE2)
+                delay_bels.push_back(bel);
+        ASSERT_GE(delay_bels.size(), 4u);
+    }
+
+    XC7Packer &pack()
+    {
+        if (!packer)
+            packer = std::make_unique<XC7Packer>(ctx, xil);
+        return *packer;
+    }
+
+    CellInfo *make_ctrl(const std::string &name, const std::string &refclk, const char *group)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_IDELAYCTRL);
+        ci->addInput(id_REFCLK);
+        ci->addInput(id_RST);
+        ci->addOutput(id_RDY);
+        NetInfo *net = ctx->nets.count(ctx->id(refclk)) ? ctx->nets.at(ctx->id(refclk)).get()
+                                                         : ctx->createNet(ctx->id(refclk));
+        ci->connectPort(id_REFCLK, net);
+        if (group != nullptr)
+            ci->attrs[ctx->id("IODELAY_GROUP")] = std::string(group);
+        return ci;
+    }
+
+    CellInfo *make_delay(const std::string &name, BelId io_bel, BelId delay_bel, const char *group)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_IDELAYE2_IDELAYE2);
+        ci->attrs[id_X_IO_BEL] = ctx->getBelName(io_bel).str(ctx);
+        if (group != nullptr)
+            ci->attrs[ctx->id("IODELAY_GROUP")] = std::string(group);
+        ctx->bindBel(delay_bel, ci, STRENGTH_LOCKED);
+        return ci;
+    }
+
+    // The REFCLK net of the IDELAYCTRL that ended up in the clock region of io_bel
+    NetInfo *refclk_serving(BelId io_bel)
+    {
+        BelId idelayctrl_bel = xil->get_site_bel(pack().get_ioctrl_site(io_bel), id_IDELAYCTRL);
+        CellInfo *ci = ctx->getBoundBelCell(idelayctrl_bel);
+        return ci == nullptr ? nullptr : ci->getPort(id_REFCLK);
+    }
+
+    std::vector<BelId> io_bels, delay_bels;
+    std::unique_ptr<XC7Packer> packer;
+};
+
+TEST_F(XilinxK325tIdelayctrlTest, groups_with_different_refclks_each_serve_their_own_delays)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_ddr", "refclk_ddr", "ddr");
+    make_ctrl("ctrl_eth", "refclk_eth", nullptr);
+    make_delay("dly_ddr", io_bels[0], delay_bels[0], "ddr");
+    make_delay("dly_eth", io_bels[1], delay_bels[1], nullptr);
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk_ddr")).get());
+    EXPECT_EQ(refclk_serving(io_bels[1]), ctx->nets.at(ctx->id("refclk_eth")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, one_group_keeps_a_copy_in_every_region_with_a_delay)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "g");
+    make_ctrl("ctrl_b", "refclk_a", "g");
+    make_delay("dly_0", io_bels[0], delay_bels[0], "g");
+    make_delay("dly_1", io_bels[1], delay_bels[1], "g");
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk_a")).get());
+    EXPECT_EQ(refclk_serving(io_bels[1]), ctx->nets.at(ctx->id("refclk_a")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, two_refclks_in_one_group_are_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "g");
+    make_ctrl("ctrl_b", "refclk_b", "g");
+    make_delay("dly_0", io_bels[0], delay_bels[0], "g");
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, two_refclks_without_a_group_are_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", nullptr);
+    make_ctrl("ctrl_b", "refclk_b", nullptr);
+    make_delay("dly_0", io_bels[0], delay_bels[0], nullptr);
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, two_groups_in_one_clock_region_are_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "a");
+    make_ctrl("ctrl_b", "refclk_b", "b");
+    make_delay("dly_a", io_bels[0], delay_bels[0], "a");
+    make_delay("dly_b", io_bels[0], delay_bels[1], "b");
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, two_groups_with_one_refclk_share_a_clock_region)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk", "a");
+    make_ctrl("ctrl_none", "refclk", nullptr);
+    make_delay("dly_a", io_bels[0], delay_bels[0], "a");
+    make_delay("dly_none", io_bels[0], delay_bels[1], nullptr);
+    make_delay("dly_none_2", io_bels[1], delay_bels[2], nullptr);
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk")).get());
+    EXPECT_EQ(refclk_serving(io_bels[1]), ctx->nets.at(ctx->id("refclk")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, a_lone_idelayctrl_does_not_serve_a_delay_of_another_group)
+{
+    pick_io_bels();
+    make_ctrl("ctrl", "refclk", "a");
+    make_delay("dly", io_bels[0], delay_bels[0], "b");
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, a_lone_idelayctrl_serves_a_delay_without_a_group)
+{
+    pick_io_bels();
+    make_ctrl("ctrl", "refclk", "a");
+    make_delay("dly", io_bels[0], delay_bels[0], nullptr);
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, a_lone_idelayctrl_without_a_group_serves_a_delay_of_a_group)
+{
+    pick_io_bels();
+    make_ctrl("ctrl", "refclk", nullptr);
+    make_delay("dly", io_bels[0], delay_bels[0], "b");
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, a_delay_of_a_group_nothing_serves_is_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "a");
+    make_ctrl("ctrl_b", "refclk_b", "b");
+    make_delay("dly", io_bels[0], delay_bels[0], "c");
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+// The kintex7 site types came without BUFR and BUFMRCE, so a chipdb of the family had no bel for either.
+TEST_F(XilinxPackTestK325t, has_bufr_and_bufmrce_bels)
+{
+    int bufrs = 0, bufmrces = 0;
+    for (BelId bel : ctx->getBels()) {
+        bufrs += ctx->getBelType(bel) == id_BUFR_BUFR;
+        bufmrces += ctx->getBelType(bel) == id_BUFMRCE;
+    }
+    EXPECT_EQ(bufrs, 40);
+    EXPECT_EQ(bufmrces, 20);
 }

@@ -209,12 +209,15 @@ struct XC7Packer : public XilinxPacker
     SiteIndex get_ioctrl_site(BelId io_bel);
     SiteIndex get_odelay_site(BelId io_bel, const CellInfo *cell);
     SiteIndex get_idelay_site(BelId io_bel, const CellInfo *cell);
+    bool pad_can_lend_its_idelay(BelId input_bel, const CellInfo *cell);
+    void place_fabric_idelay(CellInfo *ci, dict<IdString, BelId> &iodelay_to_io);
     // OSERDESE2 masters whose OFB feeds an ISERDESE2 (loopback, no IOB anchor)
     std::unordered_set<CellInfo *> unconstrained_oserdes;
     // Call before packing constants
     void prepare_iologic();
 
     void pack_iologic();
+    void replicate_idelayctrl(CellInfo *idelayctrl, const std::set<SiteIndex> &ioctrl_sites);
     void pack_idelayctrl();
     void pack_cfg();
     // JTAG chain number -> the BSCAN bel of the site that serves it.  USER<n>
@@ -235,6 +238,7 @@ struct XC7Packer : public XilinxPacker
     void bufgmux_to_bufgctrl(CellInfo *ci);
     void prepare_clocking();
     void pack_plls();
+    void connect_internal_feedback(CellInfo *ci);
     void pack_gbs();
     void preplace_clocking();
     // Bind the BUFIOs, BUFRs and BUFMRs a LOC or BEL places, before

@@ -541,7 +541,13 @@ struct FasmBackend
                 // Need to flip for top HCLK
                 // TODO
 
+                // The clock from the fabric crosses over in a two-pad tile, and the database names it so: pad 0 takes
+                // it from IMUX31_1 or IMUX8_1, and pad 1 from IMUX31_0 or IMUX8_0, its name in a SING tile.
                 bool is_top_sing = pip.tile < uarch->hclk_for_ioi(pip.tile);
+                const bool is_fabric_clock = src_name == "IOI_IMUX31_0" || src_name == "IOI_IMUX8_0";
+                const bool is_fabric_clock_of_pad_0 = is_fabric_clock && !is_top_sing;
+                if (is_fabric_clock_of_pad_0)
+                    src_name.back() = '1';
                 if (is_top_sing) {
                     auto us0pos = dst_name.find("_0");
                     if (us0pos != std::string::npos)
@@ -550,9 +556,12 @@ struct FasmBackend
                     if (ol0pos != std::string::npos) {
                         dst_name.replace(ol0pos, 7, "OLOGIC1");
                         us0pos = src_name.find("_0");
-                        if (us0pos != std::string::npos)
+                        const bool src_has_a_half = us0pos != std::string::npos && !is_fabric_clock;
+                        if (src_has_a_half)
                             src_name.replace(us0pos, 2, "_1");
                     }
+                    // CLK and CLKB: with OCLK above, the only pips of the ILOGIC here that have bits
+                    boost::replace_first(dst_name, "ILOGIC0_CLK", "ILOGIC1_CLK");
                 }
             }
             if (boost::contains(tile_name, "IOI")) {
@@ -2045,8 +2054,10 @@ struct FasmBackend
                 continue;
             const CellInfo *drv = ci->getPort(id_D)->driver.cell;
             const bool comes_delayed = drv != nullptr && drv->type == id_IDELAYE2_IDELAYE2;
-            if (comes_delayed)
-                drv = drv->getPort(id_IDATAIN)->driver.cell;
+            if (comes_delayed) {
+                const NetInfo *delay_input = drv->getPort(id_IDATAIN); // none in a delay fed from the fabric
+                drv = delay_input != nullptr ? delay_input->driver.cell : nullptr;
+            }
             const NetInfo *pad_net = drv != nullptr ? drv->getPort(id_PAD) : nullptr;
             const bool comes_from_a_pad = pad_net != nullptr;
             if (comes_from_a_pad)
@@ -3317,7 +3328,8 @@ struct FasmBackend
             // write_bit("INTERNAL");
             write_bit("Z_ZHOLD_OR_CLKIN_BUF");
         } else {
-            NPNR_ASSERT_FALSE("unsupported compensation type");
+            log_error("unsupported COMPENSATION type '%s' for PLL '%s' (supported compensation types: INTERNAL)\n",
+                      comp.c_str(), ci->name.c_str(ctx));
         }
         pop();
 

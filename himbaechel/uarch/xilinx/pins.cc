@@ -345,8 +345,7 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
     for (int i = 0; i < 4; i++)
         tied_pins[id_IOBUFDSE3][ctx->id("OSC[" + std::to_string(i) + "]")] = false;
 
-    // PLL
-    tied_pins[id_PLLE2_ADV][id_CLKFBIN] = false;
+    // PLL. CLKFBIN is not here: an open one is the internal feedback (pack_plls).
     tied_pins[id_PLLE2_ADV][id_CLKIN1] = false;
     tied_pins[id_PLLE2_ADV][id_CLKIN2] = false;
     tied_pins[id_PLLE2_ADV][id_CLKINSEL] = true;
@@ -359,6 +358,10 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
     tied_pins[id_PLLE2_ADV][id_DWE] = false;
     tied_pins[id_PLLE2_ADV][id_PWRDWN] = false;
     tied_pins[id_PLLE2_ADV][id_RST] = false;
+
+    // Vivado ties an open CE of a shift register to GND. Left open, the slice reads it as VCC and the register shifts
+    tied_pins[id_SRL16E][id_CE] = false;
+    tied_pins[id_SRLC32E][id_CE] = false;
 
     // Misc clock buffers
     tied_pins[id_BUFGCE_DIV][id_CE] = true;

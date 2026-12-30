@@ -1368,10 +1368,126 @@ void XC7Packer::fold_inverter(CellInfo *cell, std::string port)
     }
 }
 
+// Can this pad lend its IDELAYE2 to a delay fed from the fabric? The delayed signal leaves the I/O column through the
+// ILOGIC of the pad, so the pad's own input must be unused too.
+bool XC7Packer::pad_can_lend_its_idelay(BelId input_bel, const CellInfo *cell)
+{
+    SiteIndex site = uarch->get_bel_site(input_bel);
+    // A site has one input buffer bel for each kind of pad: alone, or either half of a pair
+    for (const char *name : {"IOB33.INBUF_EN", "IOB33M.INBUF_EN", "IOB33S.INBUF_EN", "IOB18.INBUF_DCIEN",
+                             "IOB18M.INBUF_DCIEN", "IOB18S.INBUF_DCIEN"}) {
+        BelId bel = uarch->get_site_bel(site, ctx->id(name));
+        const bool pad_input_is_used = bel != BelId() && !ctx->checkBelAvail(bel);
+        if (pad_input_is_used)
+            return false;
+    }
+    BelId idelay_bel = uarch->get_site_bel(get_idelay_site(input_bel, cell), id_IDELAYE2);
+    return idelay_bel != BelId() && ctx->checkBelAvail(idelay_bel);
+}
+
+// An IDELAYE2 with DELAY_SRC "DATAIN" takes its input from the fabric, so no pad fixes its place. When it delays the
+// clock of an ODDR (a forwarded clock) it goes next to the pad that ODDR drives. Any other goes to the first free pad,
+// in a clock region that already has a delay if there is one: each region with delays needs an IDELAYCTRL.
+void XC7Packer::place_fabric_idelay(CellInfo *ci, dict<IdString, BelId> &iodelay_to_io)
+{
+    NetInfo *datain = ci->getPort(ctx->id("DATAIN"));
+    const bool has_no_input = datain == nullptr || datain->driver.cell == nullptr;
+    if (has_no_input)
+        log_error("%s '%s' has DELAY_SRC DATAIN and a disconnected DATAIN input\n", ci->type.c_str(ctx),
+                  ctx->nameOf(ci));
+    // The pad input is not used. A constant on it has no route, and a 0 has become a 1 and an inverter by now
+    ci->disconnectPort(id_IDATAIN);
+    ci->params.erase(id_IS_IDATAIN_INVERTED);
+
+    auto input_bel_of = [&](BelId io_bel) {
+        const bool is_hp = boost::contains(uarch->bel_name_in_site(io_bel).str(ctx), "IOB18");
+        return uarch->get_site_bel(uarch->get_bel_site(io_bel), ctx->id(is_hp ? "IOB18.INBUF_DCIEN" : "IOB33.INBUF_EN"));
+    };
+
+    BelId io_bel;
+    NetInfo *dataout = ci->getPort(id_DATAOUT);
+    const bool has_dataout = dataout != nullptr;
+    if (has_dataout) {
+        for (auto &usr : dataout->users) {
+            const bool clocks_an_oddr = usr.cell->type == id_ODDR && usr.port == id_C;
+            NetInfo *q = clocks_an_oddr ? usr.cell->getPort(id_Q) : nullptr;
+            const bool drives_nothing = q == nullptr;
+            if (drives_nothing)
+                continue;
+            for (auto &q_usr : q->users) {
+                const bool is_a_pad_output =
+                        boost::contains(q_usr.cell->type.str(ctx), "OUTBUF") && q_usr.cell->bel != BelId();
+                if (!is_a_pad_output)
+                    continue;
+                BelId input_bel = input_bel_of(q_usr.cell->bel);
+                const bool pad_is_free = pad_can_lend_its_idelay(input_bel, ci);
+                if (pad_is_free)
+                    io_bel = input_bel;
+            }
+        }
+    }
+    const bool no_pad_chosen = io_bel == BelId();
+    if (no_pad_chosen) {
+        pool<int> regions_with_delays;
+        for (auto &delay : iodelay_to_io)
+            regions_with_delays.insert(uarch->hclk_for_iob(delay.second));
+        for (BelId bel : ctx->getBels()) {
+            const bool is_pad_input = ctx->getBelType(bel).in(id_IOB33_INBUF_EN, id_IOB18_INBUF_DCIEN);
+            if (!is_pad_input)
+                continue;
+            const bool in_a_region_with_delays = regions_with_delays.count(uarch->hclk_for_iob(bel)) > 0;
+            const bool is_no_better = io_bel != BelId() && !in_a_region_with_delays;
+            if (is_no_better)
+                continue;
+            const bool pad_is_free = pad_can_lend_its_idelay(bel, ci);
+            if (!pad_is_free)
+                continue;
+            io_bel = bel;
+            const bool nothing_better_to_find = in_a_region_with_delays || regions_with_delays.empty();
+            if (nothing_better_to_find)
+                break;
+        }
+    }
+    const bool no_free_pad = io_bel == BelId();
+    if (no_free_pad)
+        log_error("%s '%s' has DELAY_SRC DATAIN, and no pad with an unused input has a free IDELAYE2 for it\n",
+                  ci->type.c_str(ctx), ctx->nameOf(ci));
+
+    BelId idelay_bel = uarch->get_site_bel(get_idelay_site(io_bel, ci), id_IDELAYE2);
+    log_info("   binding fabric delay cell '%s' to bel '%s'\n", ctx->nameOf(ci), ctx->nameOfBel(idelay_bel));
+    ctx->bindBel(idelay_bel, ci, STRENGTH_LOCKED);
+    ci->attrs[id_X_IO_BEL] = ctx->getBelName(io_bel).str(ctx);
+    iodelay_to_io[ci->name] = io_bel;
+}
+
 void XC7Packer::pack_iologic()
 {
     log_info("Packing IOLOGIC...\n");
     dict<IdString, BelId> iodelay_to_io;
+    // The I/O logic's flip-flop has one set/reset pin, SR, which both an IDDR's or ODDR's S and R become: one of them
+    // tied low is no set or reset at all (Xilinx's DDR3 PHY ties S of its DQS phase detector so) and is dropped, so
+    // the other is the one SR carries.  Both driven is a cell the site cannot be.
+    {
+        const IdString gnd = ctx->id("$PACKER_GND_NET");
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            const bool not_a_ddr_register = !ci->type.in(id_IDDR, id_ODDR);
+            if (not_a_ddr_register)
+                continue;
+            NetInfo *set = ci->getPort(id_S), *reset = ci->getPort(id_R);
+            const bool has_one_at_most = set == nullptr || reset == nullptr;
+            if (has_one_at_most)
+                continue;
+            const bool set_idle = set->name == gnd, reset_idle = reset->name == gnd;
+            const bool drives_both = !set_idle && !reset_idle;
+            if (drives_both)
+                log_error("%s '%s' drives both S and R; its site's flip-flop has one set/reset pin.\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci));
+            const IdString drop = set_idle ? id_S : id_R;
+            ci->disconnectPort(drop);
+            ci->ports.erase(drop);
+        }
+    }
     dict<IdString, XFormRule> iologic_rules;
 
     // IDDR
@@ -1420,9 +1536,15 @@ void XC7Packer::pack_iologic()
         return outbuf;
     };
 
+    std::vector<CellInfo *> fabric_idelays;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type == id_IDELAYE2) {
+        const bool is_idelay = ci->type == id_IDELAYE2;
+        const bool is_fed_from_the_fabric =
+                is_idelay && str_or_default(ci->params, id_DELAY_SRC, "IDATAIN") == "DATAIN";
+        if (is_fed_from_the_fabric) {
+            fabric_idelays.push_back(ci);
+        } else if (is_idelay) {
             NetInfo *d = ci->getPort(id_IDATAIN);
             if (!d || !d->driver.cell)
                 log_error("%s '%s' has disconnected IDATAIN input\n", ci->type.c_str(ctx), ctx->nameOf(ci));
@@ -1477,6 +1599,10 @@ void XC7Packer::pack_iologic()
         }
     }
 
+    // After the delays that a pad fixes, so that none of these takes a site one of them needs
+    for (CellInfo *ci : fabric_idelays)
+        place_fabric_idelay(ci, iodelay_to_io);
+
     // An ILOGIC has one inverter for the pad's undelayed input, on its way to the
     // IDDR or ISERDESE2 and to the fabric alike.  Vivado stops on the two at once
     // too (DRC PDRC-158, "DINV uses more than one arc").
@@ -1487,6 +1613,9 @@ void XC7Packer::pack_iologic()
         CellInfo *drv = d->driver.cell;
         const bool comes_delayed = drv->type == id_IDELAYE2;
         NetInfo *input = comes_delayed ? drv->getPort(id_IDATAIN) : d;
+        const bool has_no_pad_input = input == nullptr; // a delay fed from the fabric
+        if (has_no_pad_input)
+            return;
         for (auto &usr : input->users) {
             const bool needs_it_as_it_is = usr.cell != ci && usr.cell->type != id_IDELAYE2;
             if (needs_it_as_it_is)
@@ -1629,6 +1758,16 @@ void XC7Packer::pack_iologic()
 
         } else if (ci->type == id_IDDR) {
             fold_inverter(ci, "C");
+
+            // The SR wire has no default and reads as 1, so with R and S both open the IDDR would stay in reset.
+            // IDDR.IN_USE includes the bit that makes it use SR: tie SR low, as a design does with R and S at 0.
+            const bool sr_is_open = ci->getPort(id_R) == nullptr && ci->getPort(id_S) == nullptr;
+            if (sr_is_open) {
+                const bool has_no_r = ci->ports.count(id_R) == 0;
+                if (has_no_r)
+                    ci->addInput(id_R);
+                ci->connectPort(id_R, ctx->nets.at(ctx->id("$PACKER_GND_NET")).get());
+            }
 
             BelId io_bel;
             NetInfo *d = ci->getPort(id_D);
@@ -1902,13 +2041,20 @@ SiteIndex XC7Packer::get_ologic_site_for_ilogic(SiteIndex ilogic_site)
     NPNR_ASSERT_FALSE("failed to find sibling OLOGIC site for ISERDESE2");
 }
 
-// Several IDELAYCTRLs, as when two interfaces each bring their own, become
-// one: the per-region copies made below serve every I/ODELAY anyway.  They
-// must share a REFCLK (telling them apart would need IODELAY_GROUP, which is
-// not supported); differing resets are ORed, so any of them resets the
-// copies, and every RDY is the AND of all the copies.  The first cell stands
-// for the others, whose names are kept in X_MERGED_IDELAYCTRLS for the
-// placement dump.
+// The IODELAY_GROUP of an IDELAYCTRL or of an I/ODELAY, empty when it has none.
+static std::string iodelay_group(Context *ctx, const CellInfo *ci)
+{
+    auto group = ci->attrs.find(ctx->id("IODELAY_GROUP"));
+    const bool has_a_group = group != ci->attrs.end() && group->second.is_string;
+    return has_a_group ? group->second.as_string() : std::string();
+}
+
+// Several IDELAYCTRLs of one IODELAY_GROUP, as when two interfaces each bring
+// their own, become one: the per-region copies made below serve every I/ODELAY
+// of the group anyway.  They must share a REFCLK; differing resets are ORed,
+// so any of them resets the copies, and every RDY is the AND of all the
+// copies.  The first cell stands for the others, whose names are kept in
+// X_MERGED_IDELAYCTRLS for the placement dump.
 void XC7Packer::merge_idelayctrls(const std::vector<CellInfo *> &idelayctrls)
 {
     CellInfo *keep = idelayctrls.front();
@@ -1916,9 +2062,9 @@ void XC7Packer::merge_idelayctrls(const std::vector<CellInfo *> &idelayctrls)
     for (CellInfo *other : idelayctrls) {
         const bool refclk_differs = other->getPort(id_REFCLK) != refclk;
         if (refclk_differs)
-            log_error("IDELAYCTRL cells '%s' and '%s' have different REFCLK nets; several IDELAYCTRLs are only "
-                      "supported on a shared REFCLK (IODELAY_GROUP is not supported)\n",
-                      ctx->nameOf(keep), ctx->nameOf(other));
+            log_error("IDELAYCTRL cells '%s' and '%s' are in the same IODELAY_GROUP '%s' and have different REFCLK "
+                      "nets\n",
+                      ctx->nameOf(keep), ctx->nameOf(other), iodelay_group(ctx, keep).c_str());
     }
 
     // A reset tied low resets nothing, so it does not take part in the OR.
@@ -1978,49 +2124,10 @@ void XC7Packer::merge_idelayctrls(const std::vector<CellInfo *> &idelayctrls)
     log_info("Merged %d IDELAYCTRL cells into '%s'\n", int(idelayctrls.size()), ctx->nameOf(keep));
 }
 
-void XC7Packer::pack_idelayctrl()
+// Gives every clock region with an I/ODELAY of the group its own copy of the
+// IDELAYCTRL, and ANDs the RDY of the copies.
+void XC7Packer::replicate_idelayctrl(CellInfo *idelayctrl, const std::set<SiteIndex> &ioctrl_sites)
 {
-    std::vector<CellInfo *> idelayctrls;
-    for (auto &cell : ctx->cells) {
-        CellInfo *ci = cell.second.get();
-        const bool is_idelayctrl = ci->type == id_IDELAYCTRL;
-        if (is_idelayctrl)
-            idelayctrls.push_back(ci);
-    }
-    const bool no_idelayctrl = idelayctrls.empty();
-    if (no_idelayctrl)
-        return;
-    const bool several_idelayctrls = idelayctrls.size() > 1;
-    if (several_idelayctrls) {
-        merge_idelayctrls(idelayctrls);
-        flush_cells();
-    }
-    CellInfo *idelayctrl = idelayctrls.front();
-    std::set<SiteIndex> ioctrl_sites;
-    for (auto &cell : ctx->cells) {
-        CellInfo *ci = cell.second.get();
-        if (ci->type.in(id_IDELAYE2_IDELAYE2, id_ODELAYE2_ODELAYE2)) {
-            if (ci->bel == BelId())
-                continue;
-            ioctrl_sites.insert(get_ioctrl_site(ctx->getBelByNameStr(ci->attrs.at(id_X_IO_BEL).as_string())));
-        }
-    }
-    const bool design_has_no_iodelays = ioctrl_sites.empty();
-    if (design_has_no_iodelays) {
-        // An IDELAYCTRL in a design with no I/ODELAYs is useless but legal --
-        // Vivado places it and drives RDY rather than rejecting the design, and a
-        // design can legitimately arrive in that state after optimisation removed
-        // the last delay element. Warn, rename the cell so it still gets placed,
-        // and stop here. (port of nextpnr-xilinx 06769c05)
-        //
-        // The early return is load-bearing, not tidiness: falling through would
-        // leave dup_rdys empty, and the RDY-AND tree below calls dup_rdys.front().
-        log_warning("Found IDELAYCTRL '%s' but no I/ODELAYs; leaving it unreplicated\n",
-                    ctx->nameOf(idelayctrl));
-        ioctrl_rules[id_IDELAYCTRL].new_type = id_IDELAYCTRL_IDELAYCTRL;
-        generic_xform(ioctrl_rules);
-        return;
-    }
     NetInfo *rdy = idelayctrl->getPort(id_RDY);
     idelayctrl->disconnectPort(id_RDY);
     std::vector<NetInfo *> dup_rdys;
@@ -2065,6 +2172,86 @@ void XC7Packer::pack_idelayctrl()
     }
 
     packed_cells.insert(idelayctrl->name);
+}
+
+void XC7Packer::pack_idelayctrl()
+{
+    std::map<std::string, std::vector<CellInfo *>> idelayctrls_by_group;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_idelayctrl = ci->type == id_IDELAYCTRL;
+        if (is_idelayctrl)
+            idelayctrls_by_group[iodelay_group(ctx, ci)].push_back(ci);
+    }
+    const bool no_idelayctrl = idelayctrls_by_group.empty();
+    if (no_idelayctrl)
+        return;
+
+    // The clock regions each group has to serve.  A delay of a group no
+    // IDELAYCTRL has is served by the only one there is when one of the two
+    // names no group, as a flow that dropped the attribute leaves it.  Two
+    // different names are an error: the delay would be calibrated from the
+    // REFCLK of another group.
+    std::map<std::string, std::set<SiteIndex>> sites_by_group;
+    std::map<SiteIndex, std::string> group_of_site;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_io_delay = ci->type.in(id_IDELAYE2_IDELAYE2, id_ODELAYE2_ODELAYE2);
+        const bool has_no_region_to_serve = !is_io_delay || ci->bel == BelId();
+        if (has_no_region_to_serve)
+            continue;
+        std::string group = iodelay_group(ctx, ci);
+        const bool no_idelayctrl_has_the_group = idelayctrls_by_group.count(group) == 0;
+        if (no_idelayctrl_has_the_group) {
+            const bool only_one_group = idelayctrls_by_group.size() == 1;
+            const bool a_group_is_unnamed = group.empty() || idelayctrls_by_group.begin()->first.empty();
+            const bool nothing_can_serve_it = !only_one_group || !a_group_is_unnamed;
+            if (nothing_can_serve_it)
+                log_error("%s '%s' is in IODELAY_GROUP '%s', which no IDELAYCTRL is in\n", ci->type.c_str(ctx),
+                          ctx->nameOf(ci), group.c_str());
+            group = idelayctrls_by_group.begin()->first;
+        }
+        SiteIndex site = get_ioctrl_site(ctx->getBelByNameStr(ci->attrs.at(id_X_IO_BEL).as_string()));
+        auto owner = group_of_site.find(site);
+        const bool site_is_of_another_group = owner != group_of_site.end() && owner->second != group;
+        if (site_is_of_another_group) {
+            // A clock region has one IDELAYCTRL.  When both groups have the same
+            // REFCLK, the one already there serves this delay too, which is what
+            // Vivado does with a delay of no group.
+            const bool refclk_differs = idelayctrls_by_group.at(group).front()->getPort(id_REFCLK) !=
+                                        idelayctrls_by_group.at(owner->second).front()->getPort(id_REFCLK);
+            if (refclk_differs)
+                log_error("%s '%s' of IODELAY_GROUP '%s' is in a clock region whose IDELAYCTRL serves IODELAY_GROUP "
+                          "'%s', with another REFCLK\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), group.c_str(), owner->second.c_str());
+            group = owner->second;
+        }
+        group_of_site[site] = group;
+        sites_by_group[group].insert(site);
+    }
+
+    for (auto &group_entry : idelayctrls_by_group) {
+        std::vector<CellInfo *> &idelayctrls = group_entry.second;
+        const bool several_idelayctrls = idelayctrls.size() > 1;
+        if (several_idelayctrls)
+            merge_idelayctrls(idelayctrls);
+        CellInfo *idelayctrl = idelayctrls.front();
+        auto sites = sites_by_group.find(group_entry.first);
+        const bool group_has_no_iodelays = sites == sites_by_group.end();
+        if (group_has_no_iodelays) {
+            // An IDELAYCTRL with no I/ODELAYs is useless but legal -- Vivado
+            // places it and drives RDY rather than rejecting the design, and a
+            // design can legitimately arrive in that state after optimisation
+            // removed the last delay element. Warn and leave it as it is, so it
+            // still gets placed. (port of nextpnr-xilinx 06769c05)
+            //
+            // Replicating it would leave dup_rdys empty, and the RDY-AND tree
+            // calls dup_rdys.front().
+            log_warning("Found IDELAYCTRL '%s' but no I/ODELAYs; leaving it unreplicated\n", ctx->nameOf(idelayctrl));
+            continue;
+        }
+        replicate_idelayctrl(idelayctrl, sites->second);
+    }
     flush_cells();
 
     ioctrl_rules[id_IDELAYCTRL].new_type = id_IDELAYCTRL_IDELAYCTRL;
