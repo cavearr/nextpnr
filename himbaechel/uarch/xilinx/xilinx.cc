@@ -316,7 +316,9 @@ void XilinxImpl::init(Context *ctx)
     // -o ff-routethru=off: the slice model no longer counts on feeding a main flip-flop through an idle LUT
     // beside a bypass-fed 5FF.  The route-through pips stay in the graph (fabric buffering), so the router may
     // still reach a flip-flop mux through a LUT nothing occupies, which is a legal configuration.
-    if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off") {
+    const bool ff_routethru_off =
+            ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off";
+    if (ff_routethru_off) {
         ff_routethru_pips = false;
         ff_routethru_tile_types.clear();
     }
@@ -890,10 +892,9 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
             return true;
     } else if (pip_type == PIP_LUT_ROUTETHRU) {
         int eight = (extra_data.pip_config >> 8) & 0xF;
-        int dest = (extra_data.pip_config & 0x1);
+        // Bit 0 of pip_config: the pip ends at the flip-flop mux rather than the slice output pin; same LUT either way
         if (eight == 0)
             return true; // FIXME: conflict with ground
-        (void)dest; // bit 0: the pip ends at the flip-flop mux rather than the slice output pin; same LUT either way
         const auto &lts = tile_status[pip.tile].lts;
         if (!lts)
             return false;
@@ -2397,9 +2398,11 @@ void XilinxImpl::assign_cell_tags()
             // net's for the whole position
             const IdString id_di_bypass = existing_id(ctx, "DI_BYPASS");
             const int di_bypass = id_di_bypass == IdString() ? 0 : int_or_default(ci->params, id_di_bypass, 0);
-            for (int i = 0; i < 4; i++)
-                if (di_bypass & (1 << i))
+            for (int i = 0; i < 4; i++) {
+                const bool di_on_bypass_pin = di_bypass & (1 << i);
+                if (di_on_bypass_pin)
                     ct.carry.x_sigs[i] = ci->getPort(ctx->idf("DI%d", i)); // the bel pin name by now
+            }
         } else if (ci->type == id_RAMB18E1_RAMB18E1 || ci->type == id_RAMB36E1_RAMB36E1) {
             bool read_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
                               int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 36) ||

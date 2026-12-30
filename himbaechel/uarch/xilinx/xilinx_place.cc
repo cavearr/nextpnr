@@ -407,7 +407,8 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 }
             }
             if (ff1_indirect) {
-                if (x_net == nullptr || x_net == ff1->ff.d) {
+                const bool x_can_feed_ff1 = x_net == nullptr || x_net == ff1->ff.d;
+                if (x_can_feed_ff1) {
                     x_net = ff1->ff.d;
                     ff1_uses_x = true;
                 } else if (!route_through_available) {

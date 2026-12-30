@@ -541,12 +541,17 @@ void XC7Packer::pack_carries()
             int lut_inp_count = int(unique_lut_inputs.size());
             if (!s_lut)
                 ++lut_inp_count; // for feedthrough
-            if (!di_lut && !di_takes_bypass)
-                ++lut_inp_count; // for feedthrough
+            const bool di_has_no_lut = !di_lut;
+            if (di_has_no_lut) {
+                const bool di_needs_feedthrough = !di_takes_bypass;
+                if (di_needs_feedthrough)
+                    ++lut_inp_count; // for feedthrough
+            }
             if (lut_inp_count > 5) {
                 // Must use feedthrough (or the bypass pin) for at least one LUT
                 di_lut = nullptr;
-                if (s_inputs > 4 && !di_takes_bypass)
+                const bool s_needs_feedthrough = s_inputs > 4 && !di_takes_bypass;
+                if (s_needs_feedthrough)
                     s_lut = nullptr;
             }
             // If LUTs are nullptr, that means we need a feedthrough lut
@@ -602,7 +607,8 @@ void XC7Packer::pack_carries()
         log_info("   Moved %d shared LUTs driving carry S inputs into the carry site.\n", moved);
     if (duplicated > 0)
         log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
-    if (bypassed > 0)
+    const bool some_di_bypassed = bypassed > 0;
+    if (some_di_bypassed)
         log_info("   %d carry DI inputs take the bypass pin instead of a buffer LUT.\n", bypassed);
 
     for (auto net : folded_nets)
