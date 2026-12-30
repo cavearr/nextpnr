@@ -691,7 +691,8 @@ void XilinxImpl::init_pip_unavail_flags()
         std::vector<uint8_t> flags;
         for (int32_t i = 0; i < tile_data.pips.ssize(); i++) {
             const auto &pip_data = tile_data.pips[i];
-            if (pip_data.flags != PIP_TILE_ROUTING)
+            const bool is_other_pip_kind = pip_data.flags != PIP_TILE_ROUTING;
+            if (is_other_pip_kind)
                 continue;
             const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
             const IdString src(tile_data.wires[pip_data.src_wire].name);
@@ -762,7 +763,9 @@ void XilinxImpl::init_pip_unavail_flags()
             // The pseudo-pip table is the exception: those pips carry hand-written fasm
             // in fasm.cc and are emittable despite having no database entry, so the
             // router must still be allowed to use them.
-            if ((uint32_t(extra_data.pip_config) & PIP_CFG_NO_BITS) && !(f & PIP_UNAVAIL_ALWAYS)) {
+            const bool has_no_bits =
+                    (uint32_t(extra_data.pip_config) & PIP_CFG_NO_BITS) && !(f & PIP_UNAVAIL_ALWAYS);
+            if (has_no_bits) {
                 // The rule is: reject a pip iff FasmBackend::write_pip would emit a
                 // feature that prjxray cannot resolve.  Anywhere write_pip
                 // deliberately emits NOTHING, the pip costs no bits and is fine to
@@ -781,17 +784,21 @@ void XilinxImpl::init_pip_unavail_flags()
                     writer_emits_nothing = from_imux_or_ctrl && !to_clock_wire;
                 }
                 const bool has_pseudo_pip_fasm = pseudo_pip_config.count(PseudoPipKey{tt, dst, src});
-                if (!writer_emits_nothing && !has_pseudo_pip_fasm)
+                const bool pip_is_unprogrammable = !writer_emits_nothing && !has_pseudo_pip_fasm;
+                if (pip_is_unprogrammable)
                     f |= PIP_UNAVAIL_ALWAYS;
             }
 
-            if (f != 0) {
-                if (flags.empty())
+            const bool pip_has_flags = f != 0;
+            if (pip_has_flags) {
+                const bool first_flagged_pip = flags.empty();
+                if (first_flagged_pip)
                     flags.assign(tile_data.pips.ssize(), 0);
                 flags[i] = f;
             }
         }
-        if (!flags.empty())
+        const bool type_has_flags = !flags.empty();
+        if (type_has_flags)
             tile_pip_unavail_flags[t] = std::move(flags);
     }
 }
@@ -799,11 +806,13 @@ void XilinxImpl::init_pip_unavail_flags()
 bool XilinxImpl::refresh_design_has_bufr() const
 {
     bool has_bufr = false;
-    for (auto &cell : ctx->cells)
-        if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
+    for (auto &cell : ctx->cells) {
+        const bool is_bufr = cell.second->type.in(id_BUFR, id_BUFR_BUFR);
+        if (is_bufr) {
             has_bufr = true;
             break;
         }
+    }
     design_has_bufr_state.store(has_bufr ? 1 : 0, std::memory_order_release);
     return has_bufr;
 }
@@ -822,23 +831,30 @@ bool XilinxImpl::is_pip_unavail(PipId pip) const
     if (pip_type == PIP_TILE_ROUTING) {
         const auto &flags = tile_pip_unavail_flags[ctx->chip_info->tile_insts[pip.tile].type];
         const uint8_t f = flags.empty() ? 0 : flags[pip.index];
-        if (f == 0)
+        const bool pip_has_no_flags = f == 0;
+        if (pip_has_no_flags)
             return false;
-        if (f & PIP_UNAVAIL_ALWAYS)
+        const bool always_unavail = f & PIP_UNAVAIL_ALWAYS;
+        if (always_unavail)
             return true;
-        if (f & PIP_NEEDS_BUFR) {
+        const bool needs_bufr = f & PIP_NEEDS_BUFR;
+        if (needs_bufr) {
             int8_t state = design_has_bufr_state.load(std::memory_order_acquire);
-            if (state < 0)
+            const bool state_is_unknown = state < 0;
+            if (state_is_unknown)
                 state = refresh_design_has_bufr() ? 1 : 0;
-            if (state == 0)
+            const bool design_has_no_bufr = state == 0;
+            if (design_has_no_bufr)
                 return true;
         }
-        if (f & PIP_NEEDS_BOUND_BUFGCTRL) {
+        const bool needs_bound_bufgctrl = f & PIP_NEEDS_BOUND_BUFGCTRL;
+        if (needs_bound_bufgctrl) {
             const auto &tile_data = chip_tile_info(ctx->chip_info, pip.tile);
             bool has_bound_bufgctrl = false;
             for (int32_t i = 0; i < tile_data.bels.ssize(); ++i) {
                 CellInfo *bound = ctx->getBoundBelCell(BelId(pip.tile, i));
-                if (bound != nullptr && bound->type == id_BUFGCTRL) {
+                const bool is_bound_bufgctrl = bound != nullptr && bound->type == id_BUFGCTRL;
+                if (is_bound_bufgctrl) {
                     has_bound_bufgctrl = true;
                     break;
                 }
