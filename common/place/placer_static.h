@@ -77,6 +77,10 @@ struct PlacerStaticCfg
     dict<IdString, int> radius_override;
 
     bool parallelRefine;
+
+    // Refine also with moves to where the nets of a cell want it (Placer1Cfg::wantedMoves): legalisation takes cells
+    // far from there on a full device
+    bool wantedMoves = false;
 };
 
 extern bool placer_static(Context *ctx, PlacerStaticCfg cfg);

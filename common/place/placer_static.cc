@@ -1840,6 +1840,7 @@ class StaticPlacer
                 auto placer1_cfg = Placer1Cfg(ctx);
                 placer1_cfg.hpwl_scale_x = cfg.hpwl_scale_x;
                 placer1_cfg.hpwl_scale_y = cfg.hpwl_scale_y;
+                placer1_cfg.wantedMoves = cfg.wantedMoves;
                 placer1_refine(ctx, placer1_cfg);
             }
         }
