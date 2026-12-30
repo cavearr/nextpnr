@@ -108,6 +108,16 @@ struct PseudoPipKey
 
 void xlnx_build_pseudo_pip_config(Context *ctx, dict<PseudoPipKey, std::vector<std::string>> &pp_config);
 
+// Arch::place and Arch::route call the uarch's pre- and post- hooks with the context locked (for the GUI).  A placer or
+// a router run from such a hook takes that lock itself, so the hook lets go of it for the call, and takes it back on
+// the way out, an error included.
+struct ContextUnlocked
+{
+    Context *ctx;
+    explicit ContextUnlocked(Context *ctx) : ctx(ctx) { ctx->unlock(); }
+    ~ContextUnlocked() { ctx->lock(); }
+};
+
 struct XilinxImpl : HimbaechelAPI
 {
 
@@ -174,11 +184,20 @@ struct XilinxImpl : HimbaechelAPI
     mutable pool<int> explained_tiles;
 
     // Clusters: a RAMB36E1 cascade chain is placed bel by bel along the
-    // chipdb's CASCADEOUT -> CASCADEIN wires; everything else is BaseArch's.
+    // chipdb's CASCADEOUT -> CASCADEIN wires; with carry_chains_in_both_slices(),
+    // a carry chain CARRY4 by CARRY4 up its column (carry4_next()); everything
+    // else is BaseArch's.
     bool getClusterPlacement(ClusterId cluster, BelId root_bel,
                              std::vector<std::pair<CellInfo *, BelId>> &placement) const override;
     Loc getClusterOffset(const CellInfo *cell) const override;
     BelId bram_cascade_next(BelId bel) const;
+    bool carry_chains_in_both_slices() const;
+    BelId carry4_next(BelId bel, bool up) const;
+    // With carry chains in both slices, filled before placement for getClusterOffset(): each CARRY4 site's
+    // run of CARRY4s up its column and its place in it, and the row of each place of each run
+    dict<BelId, std::pair<int, int>> carry4_run_of;
+    std::vector<std::vector<int>> carry4_run_rows;
+    void index_carry4_runs();
 
     // Pips
     // Lazily-built copy of fasm.cc's pseudo-pip table, so is_pip_unavail can
@@ -187,12 +206,46 @@ struct XilinxImpl : HimbaechelAPI
     mutable dict<PseudoPipKey, std::vector<std::string>> pseudo_pip_config;
     mutable bool pseudo_pip_keys_valid = false;
     bool is_pip_unavail(PipId pip) const;
+    // The input delay of the PCIe hard block (xilinx.cc, init_pcie_input_delay).  Each PCIE_2_1 input
+    // reaches its pin in a PCIE_INT_INTERFACE tile either directly (IMUX -> OUT) or through a delay
+    // element (IMUX -> DELAY -> OUT), and Vivado takes the delay.  Per tile type, one mark per pip:
+    // PCIE_DIRECT_DELAYABLE on a direct pip whose delayed leg prjxray can program, which the router is
+    // then refused; PCIE_DIRECT_UNDELAYABLE on a direct pip whose delayed leg prjxray has no bit for
+    // (prjxray #89), left usable and reported after routing; PCIE_DELAY_LEG on a DELAY -> OUT pip.
+    // Empty with -o pcie-input-delay=0.
+    enum : uint8_t
+    {
+        PCIE_PIP_OTHER = 0,
+        PCIE_DIRECT_DELAYABLE = 1,
+        PCIE_DIRECT_UNDELAYABLE = 2,
+        PCIE_DELAY_LEG = 3,
+    };
+    std::vector<std::vector<uint8_t>> pcie_imux_marks;
+    // The direct pips of the PIPERX* inputs, which stay usable
+    pool<PipId> pcie_direct_pips;
+    void init_pcie_input_delay();
+    void choose_pcie_delayed_inputs();
+    uint8_t pcie_imux_mark(PipId pip) const
+    {
+        const bool has_no_marks = pcie_imux_marks.empty();
+        if (has_no_marks)
+            return PCIE_PIP_OTHER;
+        const auto &marks = pcie_imux_marks.at(ctx->chip_info->tile_insts[pip.tile].type);
+        return marks.empty() ? uint8_t(PCIE_PIP_OTHER) : marks.at(pip.index);
+    }
+    // A direct pip that would leave out a delay the input needs
+    bool pcie_skips_the_delay(PipId pip) const
+    {
+        return pcie_imux_mark(pip) == PCIE_DIRECT_DELAYABLE && !pcie_direct_pips.count(pip);
+    }
+    void report_pcie_input_delay() const;
     // Does this design instantiate a BUFR?  The regional-clock datapath
     // (RCLK_BEFORE_DIV -> RCLK_OUT -> RCLK2RCLK -> CK_BUFRCLK) runs through a
     // BUFR, so those wires are a buffer's output rather than general routing.
     // Cached: is_pip_unavail is on the router's hot path.
     mutable bool design_has_bufr = false;
     mutable bool design_has_bufr_valid = false;
+    IdString idelmux_name; // the mux of an HP ILOGIC between the pad and its delay
     // Both inline, as on main: the router asks for every pip it explores.  Without -o pr-reserve and -o pr-window
     // they are the one is_pip_unavail call; those options' rules are out of line (pr_window.cc).
     bool checkPipAvail(PipId pip) const override
@@ -205,8 +258,24 @@ struct XilinxImpl : HimbaechelAPI
     {
         if (!checkPipAvail(pip))
             return false;
+        const bool leaves_the_clock_tree = is_fabric_to_io_clock(pip) && is_buffered_clock(net);
+        if (leaves_the_clock_tree)
+            return false;
         return !prw_active || net == nullptr || pr_window_pip_avail(pip, net);
     }
+
+    // The clock pins of the I/O logic can also be fed from the fabric: IOI_IMUX8 into OLOGIC.CLKDIV, IMUX20 and IMUX22
+    // into ILOGIC.CLK and CLKB, IMUX31 into OCLK.  That is the way in for a clock the fabric makes.  One on a clock
+    // buffer that took it would reach that pin later than the others of its net, by the delay of the interconnect, so
+    // it keeps to its tree.  Per tile type, one mark per pip; empty for the types that have none.
+    std::vector<std::vector<bool>> fabric_to_io_clock;
+    void index_fabric_to_io_clock();
+    bool is_fabric_to_io_clock(PipId pip) const
+    {
+        const auto &marks = fabric_to_io_clock[ctx->chip_info->tile_insts[pip.tile].type];
+        return !marks.empty() && marks[pip.index];
+    }
+    static bool is_buffered_clock(const NetInfo *net);
 
     // -o pr-window=x0,y0,x1,y1 with -o pr-cells=<prefix>: a reconfigurable
     // window of the tile grid (pr_window.cc).  The cells named by the prefix
@@ -295,6 +364,15 @@ struct XilinxImpl : HimbaechelAPI
     // X_ORIG_PORT_A1 to A6 as this context's ids: getCellDelay looks a LUT's inputs up by them.
     IdString x_orig_port_ids[6];
     void fixup_hold();
+    BelId place_hold_buffer(CellInfo *buf, Loc origin); // a bel for a hold-fix buffer near origin (tests call it directly)
+    // Lengthen the routing to one sink of a net by extra_delay, by at most max_overshoot more, with no cell (tests call
+    // it directly)
+    bool detour_hold_arc(NetInfo *net, const PortRef &sink, delay_t extra_delay, delay_t max_overshoot);
+    // After hold-fix has changed the design: the hold violations left fail the run, or warn with --timing-allow-fail
+    void report_hold_left();
+    // Set by hold-fix when it clears the verdict of the timing report after routing: postRoute then judges the hold
+    // violations left, after its last timing analysis
+    bool hold_left_to_judge = false;
     void route_clocks();
     IdString clock_source_port(const NetInfo *net) const;
     void name_clocks_after_ports();
@@ -383,6 +461,13 @@ struct XilinxImpl : HimbaechelAPI
     bool load_delay_matrix(const std::string &path);
     void save_delay_matrix(const std::string &path) const;
 
+    // What leaving a slice by an output mux adds; see output_mux.cc
+    std::vector<std::vector<delay_t>> om_delay; // by tile type, then position and source; empty for a tile without slices
+    int output_mux_index(int z, IdString pin) const;
+    delay_t site_exit_delay(BelId bel, IdString pin, const char *exit) const;
+    void init_output_mux_delays();
+    delay_t output_mux_delay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const;
+
     // The global clock tree's insertion delay; see clock_tree.cc
     struct ClockTreeRates
     {
@@ -395,12 +480,14 @@ struct XilinxImpl : HimbaechelAPI
     float ct_centre_y = 0;
     std::vector<int> ct_region_rows; // the centre (HROW) row of each clock region row
     pool<IdString> ct_bufg_bel_types;
+    pool<int> ct_bufg_tiles; // the tiles with a bel of those types
     void init_clock_tree();
     bool clock_rates_measured() const;
     bool is_global_clock_bel(BelId bel) const;
+    bool is_global_clock_at(Loc loc) const;
     delay_t clock_tree_delay_at(int x, int y, bool bram_clock_pin) const;
     delay_t clock_tree_delay(BelId sink) const;
-    delay_t predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const;
+    delay_t predict_clock_tree_delay(Loc src_loc, Loc dst_loc) const;
     bool getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const override;
 
     // Block RAMs placed by read-mux group, then everything else around them;
@@ -411,7 +498,7 @@ struct XilinxImpl : HimbaechelAPI
     void replicate_merged_ffs(); // replicate.cc
     void refine_sparse_bels(); // sparse_refine.cc
 
-    delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
+    delay_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;
     BoundingBox getRouteBoundingBox(WireId src, WireId dst) const override;
 

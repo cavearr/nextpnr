@@ -392,6 +392,37 @@ void XC7Packer::prepare_clocking()
     }
 }
 
+// With COMPENSATION "INTERNAL", which is what nextpnr takes when a design does not give it, CLKFBIN may be open or tied
+// to a constant: the PLL or the MMCM runs on the path from CLKFBOUT to CLKFBIN inside the tile, the same a design gets
+// by connecting the two itself, so connect them.  With any other COMPENSATION Vivado builds it with no feedback at all.
+void XC7Packer::connect_internal_feedback(CellInfo *ci)
+{
+    const NetInfo *feedback = ci->getPort(id_CLKFBIN);
+    const bool has_feedback = feedback != nullptr && feedback->name != ctx->id("$PACKER_GND_NET") &&
+                              feedback->name != ctx->id("$PACKER_VCC_NET");
+    if (has_feedback)
+        return;
+    const std::string compensation = str_or_default(ci->params, id_COMPENSATION, "INTERNAL");
+    const bool is_internal = compensation == "INTERNAL";
+    if (!is_internal)
+        log_error("PLL '%s' has no clock on CLKFBIN and COMPENSATION \"%s\", so it would run without feedback; connect "
+                  "CLKFBIN, or set COMPENSATION to \"INTERNAL\"\n",
+                  ctx->nameOf(ci), compensation.c_str());
+    const IdString clkfbout = ctx->id("CLKFBOUT");
+    ci->disconnectPort(id_CLKFBIN);
+    const bool input_is_missing = ci->ports.count(id_CLKFBIN) == 0;
+    if (input_is_missing)
+        ci->addInput(id_CLKFBIN);
+    const bool output_is_missing = ci->ports.count(clkfbout) == 0;
+    if (output_is_missing)
+        ci->addOutput(clkfbout);
+    const bool output_is_open = ci->getPort(clkfbout) == nullptr;
+    if (output_is_open)
+        ci->connectPort(clkfbout, ctx->createNet(ctx->id(ci->name.str(ctx) + "$internal_feedback")));
+    ci->connectPort(id_CLKFBIN, ci->getPort(clkfbout));
+    log_info("    PLL '%s' uses its internal feedback\n", ctx->nameOf(ci));
+}
+
 void XC7Packer::pack_plls()
 {
     log_info("Packing PLLs...\n");
@@ -407,6 +438,9 @@ void XC7Packer::pack_plls()
     generic_xform(pll_rules);
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
+        const bool is_7series_pll = ci->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV);
+        if (is_7series_pll)
+            connect_internal_feedback(ci);
         if (ci->type == id_MMCM_MMCM_TOP) {
             // Fixup parameters
             for (int i = 1; i <= 2; i++)
@@ -525,7 +559,8 @@ void XC7Packer::bind_constrained_regional_buffers()
         const bool is_regional_buffer = regional_types.count(ci->type) > 0;
         auto attr = ci->attrs.find(id_BEL);
         const bool has_a_bel_attribute = attr != ci->attrs.end();
-        if (!is_regional_buffer || !has_a_bel_attribute)
+        const bool nothing_to_bind = !is_regional_buffer || !has_a_bel_attribute;
+        if (nothing_to_bind)
             continue;
         // A bel that does not exist, is of another type or is taken is
         // reported by the placer, which checks every BEL attribute.
@@ -539,7 +574,8 @@ void XC7Packer::bind_constrained_regional_buffers()
             log_error("%s '%s' has LOC '%s' and BEL '%s', which name different bels\n", ci->type.c_str(ctx),
                       ctx->nameOf(ci), ci->attrs.count(id_LOC) ? ci->attrs.at(id_LOC).as_string().c_str() : "?",
                       attr->second.as_string().c_str());
-        if (is_bound)
+        const bool its_loc_already_bound_it = is_bound;
+        if (its_loc_already_bound_it)
             continue;
         const bool bel_can_take_the_cell =
                 bel != BelId() && ctx->isValidBelForCellType(ci->type, bel) && ctx->checkBelAvail(bel);
@@ -1166,6 +1202,67 @@ double float_or_default(CellInfo *ci, IdString p, double def)
     else
         return prop.as_int64();
 }
+
+// The clocks that have no frequency on purpose (a ring oscillator, say): the nets with the attribute untimed_clock,
+// and what they drive through the clock buffers a constraint is copied through, never a PLL or an MMCM. The name of
+// the attribute is looked up, not interned: a design without it keeps its IdString table.
+pool<IdString> untimed_clock_nets(Context *ctx)
+{
+    pool<IdString> untimed;
+    auto known = ctx->idstring_str_to_idx->find("untimed_clock");
+    const bool design_has_the_attribute = known != ctx->idstring_str_to_idx->end();
+    if (!design_has_the_attribute)
+        return untimed;
+    const IdString attribute(known->second);
+    for (auto &net : ctx->nets) {
+        NetInfo *ni = net.second.get();
+        auto found = ni->attrs.find(attribute);
+        const bool has_attribute = found != ni->attrs.end();
+        if (!has_attribute)
+            continue;
+        const bool is_text = found->second.is_string;
+        const std::string text = is_text ? found->second.as_string() : "";
+        const bool is_bool_text =
+                text == "0" || text == "1" || boost::iequals(text, "false") || boost::iequals(text, "true");
+        const bool is_another_text = is_text && !is_bool_text;
+        if (is_another_text)
+            log_error("Net '%s': the attribute untimed_clock is '%s'; it takes 1, 0, \"true\" or \"false\".\n",
+                      ni->name.c_str(ctx), text.c_str());
+        const bool is_marked = boolstr_or_default(ni->attrs, attribute);
+        if (is_marked)
+            untimed.insert(ni->name);
+    }
+    // A BUFGCTRL passes the mark on only when every input it has connected carries it: with a forgotten clock on the
+    // other input, the warning stays.
+    auto marked = [&](const NetInfo *net) { return net != nullptr && untimed.count(net->name) != 0; };
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            const bool is_bufgctrl = ci->type == id_BUFGCTRL;
+            const bool is_clock_buffer = ci->type.in(id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE, id_BUFR_BUFR);
+            const bool is_input_buffer = ci->type.in(id_IOB33M_INBUF_EN, id_IOB33S_INBUF_EN, id_IOB33_INBUF_EN,
+                                                     id_IOB18_INBUF_DCIEN, id_IOB18M_INBUF_DCIEN);
+            const bool is_buffer = is_bufgctrl || is_clock_buffer || is_input_buffer;
+            if (!is_buffer)
+                continue;
+            const NetInfo *i0 = ci->getPort(id_I0), *i1 = ci->getPort(id_I1);
+            const bool no_other_clock = (i0 == nullptr || marked(i0)) && (i1 == nullptr || marked(i1));
+            const bool bufgctrl_passes = is_bufgctrl && (marked(i0) || marked(i1)) && no_other_clock;
+            const bool clock_buffer_passes = is_clock_buffer && marked(ci->getPort(id_I));
+            const bool input_buffer_passes = is_input_buffer && marked(ci->getPort(id_PAD));
+            const NetInfo *out = ci->getPort(is_input_buffer ? id_OUT : id_O);
+            const bool marks_its_output =
+                    (bufgctrl_passes || clock_buffer_passes || input_buffer_passes) && out != nullptr && !marked(out);
+            if (marks_its_output) {
+                untimed.insert(out->name);
+                grew = true;
+            }
+        }
+    }
+    return untimed;
+}
 } // namespace
 
 void XilinxPacker::generate_constraints()
@@ -1406,7 +1503,10 @@ void XilinxPacker::generate_constraints()
     // A clock with no constraint is timed at the default target and the
     // report says PASS at that frequency. Say so, once per net, while the
     // flip-flops still carry their clock on port C (pack_ffs runs later).
+    // A clock marked untimed_clock is left out of the warning, and one line names them all.
     const float target_mhz = ctx->setting<float>("target_freq") / 1e6f;
+    const pool<IdString> untimed = untimed_clock_nets(ctx);
+    std::vector<std::string> untimed_names;
     pool<IdString> warned;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
@@ -1425,8 +1525,18 @@ void XilinxPacker::generate_constraints()
         if (already_warned)
             continue;
         warned.insert(clk->name);
+        const bool untimed_on_purpose = untimed.count(clk->name) != 0;
+        if (untimed_on_purpose) {
+            untimed_names.push_back(clk->name.str(ctx));
+            continue;
+        }
         log_warning("Clock net '%s' has no timing constraint and will be timed at the default %.2f MHz.\n",
                     clk->name.c_str(ctx), target_mhz);
     }
+    std::sort(untimed_names.begin(), untimed_names.end());
+    const bool some_are_untimed = !untimed_names.empty();
+    if (some_are_untimed)
+        log_info("Clock nets marked untimed_clock, not constrained on purpose and timed at the default %.2f MHz: %s\n",
+                 target_mhz, boost::algorithm::join(untimed_names, ", ").c_str());
 }
 NEXTPNR_NAMESPACE_END

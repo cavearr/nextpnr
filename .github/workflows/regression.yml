@@ -38,13 +38,16 @@ env:
   # carrying the cases.  Fixed revisions, because the chipdb decides what the
   # cases do.  The same revision as demos.yml.
   PRJXRAY_DB_REV: 61b0b32f79d3b6d71f5731429916bd8908c55812
-  DEMO_PROJECTS_REV: 730096d9c38ba3b95a106253b844376079c5b241
+  DEMO_PROJECTS_REV: 4e5847bb4929696ec7fd6491d1eb9d739fad3d9c
 
 jobs:
   regression:
     name: xc7 FASM regression cases
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # The dies whose chipdbs the cases need (see "Assemble the chipdb directory").
+      XILINX_DEVICES: xc7a50t;xc7a200t;xc7z010;xc7z030
     steps:
       - name: Check out this tree
         uses: actions/checkout@v4
@@ -90,20 +93,73 @@ jobs:
         timeout-minutes: 35
         run: nextpnr/.github/ci/apt-install.sh install nextpnr/.github/ci/apt-regression.list "${{ runner.temp }}/apt-regression"
 
+      # Generating the four .bba takes the generator two and a half to three
+      # minutes, and the C++ build of nextpnr-himbaechel starts only once they
+      # are done.  They depend only on the generator and the rule that runs
+      # it, the constids, the site metadata, the pinned database and the dies,
+      # so cache them keyed on exactly those, as demos.yml does: every file the
+      # generator reads (git ls-files -s lists the blob of each file and the
+      # commit of the meta submodule), BBAsm.cmake, and the xilinx
+      # CMakeLists.txt without the lines that only name a source file.
+      - name: Chipdb cache key
+        id: chipdb-key
+        run: |
+          files=$(git -C nextpnr ls-files -s -- \
+                  himbaechel/uarch/xilinx/gen \
+                  himbaechel/uarch/xilinx/constids.inc \
+                  himbaechel/himbaechel_dbgen \
+                  himbaechel/uarch/xilinx/meta \
+                  cmake/BBAsm.cmake)
+          rule=$(grep -v -E '^[[:space:]]+(tests/)?[A-Za-z0-9_]+\.(cc|h|inc)$' \
+                  nextpnr/himbaechel/uarch/xilinx/CMakeLists.txt)
+          h=$(printf '%s\n%s\n' "$files" "$rule" | sha256sum | cut -c1-16)
+          echo "key=regression-bba-${XILINX_DEVICES//;/-}-${PRJXRAY_DB_REV}-$h" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the chipdb .bba files
+        id: chipdb-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/chipdb-bba
+          key: ${{ steps.chipdb-key.outputs.key }}
+
       # xc7a35t is deliberately absent: the openXC7 prjxray-db has Artix-35T
       # part directories but no xc7a35t die directory, so the part is served by
       # the xc7a50t die it aliases to (docs/xilinx-porting/04-gap-assessment.md),
       # and the case's part.txt resolves to a chipdb we name for the part.
+      #
+      # Ninja would generate a .bba restored into the build directory again,
+      # because its build log has no entry for it, so the .bba files stay in
+      # a directory of their own: BBAsm.cmake copies them into the build with
+      # IMPORT_BBA_FILES, and with EXPORT_BBA_FILES copies the ones it
+      # generates there, for the cache.
       - name: Configure
+        env:
+          BBA_DIR: ${{ runner.temp }}/chipdb-bba
+          BBA_HIT: ${{ steps.chipdb-cache.outputs.cache-hit }}
         run: |
+          if [ "$BBA_HIT" = true ]; then
+            bba="-DIMPORT_BBA_FILES=$BBA_DIR"
+          else
+            mkdir -p "$BBA_DIR"
+            bba="-DEXPORT_BBA_FILES=$BBA_DIR"
+          fi
           cmake -S nextpnr -B build -G Ninja \
             -DARCH=himbaechel -DHIMBAECHEL_UARCH=xilinx \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_GUI=OFF -DBUILD_PYTHON=ON \
             -DHIMBAECHEL_PRJXRAY_DB="$PWD/prjxray-db" \
-            -DHIMBAECHEL_XILINX_DEVICES="xc7a50t;xc7a200t;xc7z010;xc7z030"
+            -DHIMBAECHEL_XILINX_DEVICES="$XILINX_DEVICES" \
+            "$bba"
 
       - name: Build nextpnr-himbaechel and the chipdbs
         run: cmake --build build --target nextpnr-himbaechel -j"$(nproc)"
+
+      # Saved right after the build, so that a failing case does not lose it.
+      - name: Save the chipdb .bba files
+        if: steps.chipdb-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/chipdb-bba
+          key: ${{ steps.chipdb-key.outputs.key }}
 
       - name: Assemble the chipdb directory and the shim
         run: |

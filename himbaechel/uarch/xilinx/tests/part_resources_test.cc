@@ -495,6 +495,54 @@ class XilinxLutUtilisationTest : public ::testing::Test
     std::vector<NetInfo *> nets;
 };
 
+// The WE of a slice is one for its LUT RAMs and shift registers. A cell with its CE or WE open obeys the one of the
+// cell it shares the slice with, so the placer keeps them apart, whichever of the two comes first.
+TEST_F(XilinxLutUtilisationTest, a_shift_register_with_its_ce_open_does_not_share_a_slice_with_one_that_has_it)
+{
+    NetInfo *clk = ctx->createNet(ctx->id("clk")), *ce = ctx->createNet(ctx->id("ce"));
+    auto srl = [&](const char *name, NetInfo *we) {
+        CellInfo *ci = lut(name, 4);
+        ci->attrs[id_X_LUT_AS_SRL] = std::string("1");
+        for (IdString port : {id_CLK, id_WE})
+            ci->addInput(port);
+        ci->connectPort(id_CLK, clk);
+        const bool we_is_connected = we != nullptr;
+        if (we_is_connected)
+            ci->connectPort(id_WE, we);
+        return ci;
+    };
+    CellInfo *open = srl("open", nullptr), *open2 = srl("open2", nullptr), *with_ce = srl("with_ce", ce);
+    tag_cells();
+    // A slice with shift registers: X0Y0 of a CLBLM
+    BelId a6, b6;
+    for (BelId bel : ctx->getBels()) {
+        const bool is_lower_half = xil->is_logic_tile(bel) && xil->tile_name(bel.tile).find("CLBLM") == 0;
+        if (!is_lower_half)
+            continue;
+        const std::string name = ctx->getBelName(bel)[1].str(ctx);
+        const bool is_a6 = name == "SLICE_X0Y0.A6LUT", is_b6 = name == "SLICE_X0Y0.B6LUT";
+        const bool is_first_tile = a6 == BelId() || bel.tile == a6.tile;
+        if (is_a6 && is_first_tile)
+            a6 = bel;
+        if (is_b6 && is_first_tile)
+            b6 = bel;
+    }
+    ASSERT_NE(a6, BelId());
+    ASSERT_NE(b6, BelId());
+    ASSERT_EQ(a6.tile, b6.tile);
+    auto fits = [&](CellInfo *in_a, CellInfo *in_b) {
+        ctx->bindBel(a6, in_a, STRENGTH_LOCKED);
+        ctx->bindBel(b6, in_b, STRENGTH_LOCKED);
+        const bool valid = ctx->isBelLocationValid(a6);
+        ctx->unbindBel(a6);
+        ctx->unbindBel(b6);
+        return valid;
+    };
+    EXPECT_FALSE(fits(open, with_ce));
+    EXPECT_FALSE(fits(with_ce, open));
+    EXPECT_TRUE(fits(open, open2));
+}
+
 TEST_F(XilinxLutUtilisationTest, a_lut6_and_a_lut5_in_one_lut_count_once)
 {
     CellInfo *six = lut("six", 5);

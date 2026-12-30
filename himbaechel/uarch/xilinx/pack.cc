@@ -418,7 +418,8 @@ bool XilinxPacker::can_add_ff_to_cluster(const CellInfo *lut, const CellInfo *ff
     auto process_cell = [&](const CellInfo *cell) {
         if (cell->constr_x != lut->constr_x || cell->constr_y != lut->constr_y)
             return;
-        if (cell->type == id_SLICE_LUTX && (bool_or_default(cell->attrs, id_X_LUT_AS_SRL) || bool_or_default(cell->attrs, id_X_LUT_AS_DRAM))) {
+        if (cell->type == id_SLICE_LUTX &&
+            (bool_or_default(cell->attrs, id_X_LUT_AS_SRL) || bool_or_default(cell->attrs, id_X_LUT_AS_DRAM))) {
             found_wclk = true;
             clk = cell->getPort(id_CLK);
             wclk_inv = bool_or_default(cell->params, id_IS_WCLK_INVERTED, false);
@@ -1025,8 +1026,8 @@ void XilinxPacker::pack_constants()
     // built would intern the name on a design that has no such cell and
     // shift every later id. The netlist has already interned the name
     // when a cell of this type is present, so a clock tied to zero folds
-    // the same way as on SRL16E and SRLC32E. pack_srls renames
-    // IS_CLK_INVERTED to IS_WCLK_INVERTED.
+    // the same way as on SRL16E and SRLC32E, and its open CE is tied like
+    // theirs. pack_srls renames IS_CLK_INVERTED to IS_WCLK_INVERTED.
     bool seen_srlc16e = false;
     IdString srlc16e_type;
     for (auto &cell : ctx->cells) {
@@ -1037,8 +1038,10 @@ void XilinxPacker::pack_constants()
         }
     }
     const bool any_srlc16e = seen_srlc16e;
-    if (any_srlc16e)
+    if (any_srlc16e) {
         invertible_pins[srlc16e_type].insert(id_CLK);
+        tied_pins[srlc16e_type][id_CE] = false;
+    }
     if (!ctx->cells.count(ctx->id("$PACKER_GND_DRV"))) {
         CellInfo *gnd_cell = ctx->createCell(ctx->id("$PACKER_GND_DRV"), id_PSEUDO_GND);
         gnd_cell->addOutput(id_Y);
@@ -1555,7 +1558,8 @@ void XilinxPacker::pack_inverters()
             if (!net || !net->driver.cell || net->driver.cell->type != id_INV)
                 continue;
             CellInfo *inv = net->driver.cell;
-            bool already_inverted = bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
+            bool already_inverted =
+                    bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
             ci->disconnectPort(port.first);
             ci->connectPort(port.first, inv->getPort(id_I));
             ci->params[ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx))] = Property(already_inverted ? 0 : 1);

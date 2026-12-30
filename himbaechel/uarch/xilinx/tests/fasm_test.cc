@@ -75,6 +75,33 @@ class XilinxFasmTest : public ::testing::Test
         return out.str();
     }
 
+    // Route one pip of a tile, for the net its source already has or for a new one
+    void route_pip(const std::string &tile_name, const std::string &src, const std::string &dst)
+    {
+        const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+        int tile = 0;
+        while (tile < ntiles && xil->tile_name(tile) != tile_name)
+            tile++;
+        ASSERT_LT(tile, ntiles) << tile_name;
+        const WireId src_wire = xil->lookup_wire(tile, ctx->id(src)), dst_wire = xil->lookup_wire(tile, ctx->id(dst));
+        ASSERT_NE(src_wire, WireId()) << src;
+        ASSERT_NE(dst_wire, WireId()) << dst;
+        NetInfo *net = ctx->getBoundWireNet(src_wire);
+        const bool source_is_free = net == nullptr;
+        if (source_is_free) {
+            net = ctx->createNet(ctx->id(tile_name + "/" + src));
+            ctx->bindWire(src_wire, net, STRENGTH_STRONG);
+        }
+        for (PipId pip : ctx->getPipsUphill(dst_wire)) {
+            const bool is_the_pip = pip.tile == tile && ctx->getPipSrcWire(pip) == src_wire;
+            if (is_the_pip) {
+                ctx->bindPip(pip, net, STRENGTH_STRONG);
+                break;
+            }
+        }
+        ASSERT_EQ(ctx->getBoundWireNet(dst_wire), net) << tile_name << " " << src << " -> " << dst;
+    }
+
     ArchArgs chipArgs;
     Context *ctx;
     XilinxImpl *xil;
@@ -158,6 +185,61 @@ TEST_F(XilinxFasmTest, route_through_in_a_tile_with_no_cells_writes_its_outmux)
     const std::string prefix = xil->tile_name(tile) + ".SLICEL_X0.";
     EXPECT_NE(fasm.find(prefix + "BLUT.INIT[63:0]"), std::string::npos) << fasm;
     EXPECT_NE(fasm.find(prefix + "BOUTMUX.O6"), std::string::npos) << fasm;
+}
+
+// A global clock enabled every rebuffer of the clock column. Vivado enables the ones between its BUFG and the clock
+// rows that tap it.
+TEST_F(XilinxFasmTest, a_global_clock_enables_only_the_rebuffers_on_its_way)
+{
+    CellInfo *bufg = ctx->createCell(ctx->id("bufg"), id_BUFGCTRL);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_bufg = ctx->getBelType(bel) == id_BUFGCTRL;
+        if (is_bufg) {
+            ctx->bindBel(bel, bufg, STRENGTH_LOCKED);
+            break;
+        }
+    }
+    ASSERT_NE(bufg->bel, BelId());
+    bufg->addOutput(id_O);
+    NetInfo *net = ctx->createNet(ctx->id("gclk"));
+    bufg->connectPort(id_O, net);
+
+    // Route the BUFG, by hand, to the nearest wire of a clock row that taps a lane.
+    const WireId source = ctx->getBelPinWire(bufg->bel, id_O);
+    dict<WireId, PipId> came_from;
+    std::vector<WireId> queue{source};
+    came_from[source] = PipId();
+    WireId target;
+    for (size_t head = 0; head < queue.size() && target == WireId(); head++) {
+        for (PipId pip : ctx->getPipsDownhill(queue.at(head))) {
+            const WireId dst = ctx->getPipDstWire(pip);
+            const bool skip_pip = came_from.count(dst) || !ctx->checkPipAvail(pip);
+            if (skip_pip)
+                continue;
+            came_from[dst] = pip;
+            queue.push_back(dst);
+            const bool is_row_tap = ctx->get_tile_type(pip.tile).str(ctx).rfind("CLK_HROW", 0) == 0;
+            if (is_row_tap) {
+                target = dst;
+                break;
+            }
+        }
+    }
+    ASSERT_NE(target, WireId());
+    for (WireId w = target; w != source; w = ctx->getPipSrcWire(came_from.at(w)))
+        ctx->bindPip(came_from.at(w), net, STRENGTH_STRONG);
+    ctx->bindWire(source, net, STRENGTH_STRONG);
+
+    int rebuffers = 0;
+    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++)
+        rebuffers += ctx->get_tile_type(tile) == ctx->id("CLK_BUFG_REBUF");
+    const std::string fasm = write_fasm();
+    int enables = 0;
+    std::stringstream lines(fasm);
+    for (std::string line; std::getline(lines, line);)
+        enables += line.rfind("CLK_BUFG_REBUF_", 0) == 0 && line.find("_ENABLE_") != std::string::npos;
+    EXPECT_GT(enables, 0) << fasm;
+    EXPECT_LT(enables, 2 * rebuffers) << fasm;
 }
 
 // An output on a right-hand HP bank of a Kintex-7, with the slew the XDC leaves unset: SLOW
@@ -244,6 +326,22 @@ TEST_F(XilinxFasmTest, a_tile_with_nothing_bound_writes_no_outmux)
     EXPECT_EQ(fasm.find(xil->tile_name(tile) + ".SLICEL_X0."), std::string::npos) << fasm;
 }
 
+// A 5LUT alone in its position reads INIT[31:0] only. INIT[63:32] was a copy of it, and Vivado leaves it clear.
+TEST_F(XilinxFasmTest, a_lone_5lut_leaves_the_upper_half_of_init_clear)
+{
+    CellInfo *lut = ctx->createCell(ctx->id("lut"), id_SLICE_LUTX);
+    lut->attrs[id_X_ORIG_TYPE] = Property("LUT1");
+    lut->params[id_INIT] = Property(3, 2);
+    const int tile = find_tile("CLBLL_L");
+    const int x = tile % ctx->chip_info->width, y = tile / ctx->chip_info->width;
+    ctx->assignArchInfo();
+    xil->assign_cell_tags();
+    xil->cell_tags_set = true;
+    ctx->bindBel(ctx->getBelByLocation(Loc(x, y, BEL_5LUT)), lut, STRENGTH_LOCKED);
+    const std::string init = ".ALUT.INIT[63:0] = 64'b" + std::string(32, '0') + std::string(32, '1') + "\n";
+    EXPECT_NE(write_fasm().find(init), std::string::npos) << write_fasm();
+}
+
 // A delayed input on its way to the fabric doesn't pass the D inverter of its ILOGIC, and an IDDR in the same site may
 // have asked for it: the route must not write ZINV_D, which turns it off.
 TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alone)
@@ -255,6 +353,101 @@ TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alo
         ASSERT_EQ(pp_config.count(key), 1) << tile;
         EXPECT_EQ(pp_config.at(key), std::vector<std::string>{"ILOGIC_Y0.IDELMUXE3.P0"}) << tile;
     }
+}
+
+// The clocks of the input flip-flop on IO_25 and on IO_0 of a bank, whose tiles have one ILOGIC. In the database it is
+// the Y0 of a whole tile at the bottom of the bank and the Y1 at the top. There the clock went to Y0, and the flip-flop
+// had none.
+TEST_F(XilinxFasmTest, the_input_register_at_the_top_of_a_bank_gets_its_clock)
+{
+    for (std::string tile : {"LIOI3_SING_X0Y50", "LIOI3_SING_X0Y99", "RIOI3_SING_X43Y0", "RIOI3_SING_X43Y49"}) {
+        route_pip(tile, "IOI_SING_LEAF_GCLK0", "IOI_ILOGIC0_CLK");
+        route_pip(tile, "IOI_SING_IOCLK1", "IOI_ILOGIC0_CLKB");
+    }
+    const std::string fasm = "\n" + write_fasm();
+    for (std::string site : {"LIOI3_SING_X0Y50.IOI_ILOGIC0", "LIOI3_SING_X0Y99.IOI_ILOGIC1",
+                             "RIOI3_SING_X43Y0.IOI_ILOGIC0", "RIOI3_SING_X43Y49.IOI_ILOGIC1"}) {
+        EXPECT_NE(fasm.find("\n" + site + "_CLK.IOI_LEAF_GCLK0\n"), std::string::npos) << site << fasm;
+        EXPECT_NE(fasm.find("\n" + site + "_CLKB.IOI_IOCLK1\n"), std::string::npos) << site << fasm;
+    }
+}
+
+// An ISERDESE2 that leaves OCLK open got ZINV_OCLK. Vivado writes neither polarity then.
+TEST_F(XilinxFasmTest, an_iserdes_without_oclk_writes_no_oclk_polarity)
+{
+    CellInfo *iserdes = ctx->createCell(ctx->id("iserdes"), id_ISERDESE2_ISERDESE2);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_iserdes = ctx->getBelType(bel) == id_ISERDESE2_ISERDESE2;
+        if (is_iserdes) {
+            ctx->bindBel(bel, iserdes, STRENGTH_LOCKED);
+            break;
+        }
+    }
+    ASSERT_NE(iserdes->bel, BelId());
+    EXPECT_EQ(write_fasm().find("INV_OCLK"), std::string::npos) << write_fasm();
+
+    // Any driver but a constant will do: an output of the same cell, since the writer wants every cell placed.
+    iserdes->addOutput(id_O);
+    iserdes->connectPort(id_O, ctx->createNet(ctx->id("oclk")));
+    iserdes->addInput(ctx->id("OCLK"));
+    iserdes->connectPort(ctx->id("OCLK"), iserdes->getPort(id_O));
+    EXPECT_NE(write_fasm().find("IFF.ZINV_OCLK\n"), std::string::npos) << write_fasm();
+}
+
+// A route-through that is in neither the writer's table nor the database is written as a plain pip line, and
+// fasm2frames refuses a line it does not have: the IDELAY's IDATAIN to DATAOUT, on the way from a pad to its ILOGIC. The
+// router must not be offered it. The route-through of the ILOGIC next to it, which the table knows, stays.
+TEST_F(XilinxFasmTest, a_route_through_nobody_can_write_is_not_offered_to_the_router)
+{
+    int tile = -1;
+    const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+    for (int t = 0; t < ntiles && tile < 0; t++) {
+        const bool is_lioi3 = IdString(chip_tile_info(ctx->chip_info, t).type_name).str(ctx) == "LIOI3";
+        if (is_lioi3)
+            tile = t;
+    }
+    ASSERT_GE(tile, 0);
+    const auto &tile_data = chip_tile_info(ctx->chip_info, tile);
+    auto pip_between = [&](const std::string &src, const std::string &dst) {
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const auto &pip_data = tile_data.pips[i];
+            const bool is_the_pip = IdString(tile_data.wires[pip_data.src_wire].name).str(ctx) == src &&
+                                    IdString(tile_data.wires[pip_data.dst_wire].name).str(ctx) == dst;
+            if (is_the_pip)
+                return PipId(tile, i);
+        }
+        return PipId();
+    };
+    const PipId through_idelay = pip_between("LIOI_IDELAY0_IDATAIN", "LIOI_IDELAY0_DATAOUT");
+    const PipId through_ilogic = pip_between("LIOI_ILOGIC0_D", "IOI_ILOGIC0_O");
+    ASSERT_NE(through_idelay, PipId());
+    ASSERT_NE(through_ilogic, PipId());
+    EXPECT_FALSE(ctx->checkPipAvail(through_idelay));
+    EXPECT_TRUE(ctx->checkPipAvail(through_ilogic));
+}
+
+// The way from a pad, or from its delay, through the site of an HP ILOGIC to the fabric: the tile has a pip for it, with
+// its bits, and the pips of the site write none.
+TEST_F(XilinxFasmTest, the_router_does_not_cross_the_input_mux_of_an_hp_ilogic)
+{
+    int pips_found = 0;
+    const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+    for (int t = 0; t < ntiles && pips_found == 0; t++) {
+        const auto &tile_data = chip_tile_info(ctx->chip_info, t);
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const PipId pip(t, i);
+            const bool is_the_mux =
+                    pip_type(pip) == PIP_SITE_INTERNAL && IdString(pip_extra(pip).bel_name).str(ctx) == "IDELMUX";
+            if (!is_the_mux)
+                continue;
+            // as if the site were an ILOGICE2, which is what an HP bank has
+            const BelSiteKey site = BelSiteKey::unpack(pip_extra(pip).site_key);
+            xil->tile_status.at(t).site_variant.at(site.site) = site.site_variant;
+            EXPECT_FALSE(ctx->checkPipAvail(pip));
+            pips_found++;
+        }
+    }
+    EXPECT_GT(pips_found, 0);
 }
 
 // An LVCMOS18 output at its default 12 mA on each side of a Virtex-7. The database of the right-hand banks has no
@@ -404,6 +597,107 @@ TEST_F(XilinxFasmVirtex7Test, lvcmos18_at_12_ma_writes_only_rows_its_bank_has)
                                 "LIOB18_X81Y8.IOB_Y0.LVCMOS18.DRIVE.I12_I8"})
         EXPECT_NE(fasm.find(std::string(feature) + "\n"), std::string::npos) << feature << "\n" << fasm;
     EXPECT_EQ(fasm.find("RIOB18_X312Y8.IOB_Y0.LVCMOS18.DRIVE.I12_I8"), std::string::npos) << fasm;
+}
+
+// A DSP48E1 on the first DSP bel of the device
+static CellInfo *add_dsp(Context *ctx)
+{
+    CellInfo *dsp = ctx->createCell(ctx->id("dsp"), id_DSP48E1_DSP48E1);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_dsp = ctx->getBelType(bel) == id_DSP48E1_DSP48E1;
+        if (is_dsp) {
+            ctx->bindBel(bel, dsp, STRENGTH_LOCKED);
+            break;
+        }
+    }
+    NPNR_ASSERT(dsp->bel != BelId());
+    return dsp;
+}
+
+// The AREG_<n> and BREG_<n> features of the FASM, in the order it has them
+static std::vector<std::string> written_input_registers(const std::string &fasm)
+{
+    std::vector<std::string> features;
+    std::stringstream lines(fasm);
+    for (std::string line; std::getline(lines, line);) {
+        const std::string feature = line.substr(line.rfind('.') + 1);
+        const bool is_input_register = feature.rfind("AREG_", 0) == 0 || feature.rfind("BREG_", 0) == 0;
+        if (is_input_register)
+            features.push_back(feature);
+    }
+    return features;
+}
+
+// One register on A or B, the default, wrote no feature at all. Vivado sets a bit for it.
+TEST_F(XilinxFasmTest, a_dsp_with_one_input_register_writes_areg_1_and_breg_1)
+{
+    CellInfo *dsp = add_dsp(ctx);
+    EXPECT_EQ(written_input_registers(write_fasm()), (std::vector<std::string>{"AREG_1", "BREG_1"}));
+    for (int n : {0, 1, 2}) {
+        dsp->params[ctx->id("AREG")] = Property(n, 32);
+        dsp->params[ctx->id("BREG")] = Property(2 - n, 32);
+        EXPECT_EQ(written_input_registers(write_fasm()),
+                  (std::vector<std::string>{"AREG_" + std::to_string(n), "BREG_" + std::to_string(2 - n)}));
+    }
+}
+
+// The clock pins of the I/O logic can come from the fabric, through an IMUX: a clock the fabric makes may, one on a
+// BUFG may not.  The pins that choose a clock (DYNCLKSEL and the like) are not clocks.
+TEST_F(XilinxFasmTest, a_buffered_clock_does_not_enter_an_io_clock_pin_from_the_fabric)
+{
+    auto clock_from = [&](const std::string &name, IdString type, IdString port) {
+        CellInfo *driver = ctx->createCell(ctx->id(name), type);
+        driver->addOutput(port);
+        NetInfo *net = ctx->createNet(ctx->id(name + "_net"));
+        driver->connectPort(port, net);
+        return net;
+    };
+    NetInfo *buffered = clock_from("bufg", id_BUFGCTRL, id_O), *divided = clock_from("divider", id_SLICE_FFX, id_Q);
+    dict<std::string, int> from_the_fabric, from_the_tree;
+    int selectors = 0;
+    for (int tile = 0; tile < ctx->chip_info->width * ctx->chip_info->height; tile++) {
+        const auto &tile_data = chip_tile_info(ctx->chip_info, tile);
+        const bool is_lioi3 = IdString(tile_data.type_name).str(ctx) == "LIOI3";
+        if (!is_lioi3)
+            continue;
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const std::string dst = IdString(tile_data.wires[tile_data.pips[i].dst_wire].name).str(ctx);
+            const std::string src = IdString(tile_data.wires[tile_data.pips[i].src_wire].name).str(ctx);
+            const PipId pip(tile, i);
+            const bool is_from_the_fabric = src.find("IOI_IMUX") == 0;
+            const bool is_from_the_tree = src.find("IOI_LEAF_GCLK") == 0;
+            const bool is_selector = dst.find("DYNCLK") != std::string::npos;
+            const bool is_clock = dst.find("CLK") != std::string::npos && !is_selector;
+            if (is_from_the_fabric && is_clock) {
+                from_the_fabric[dst]++;
+                EXPECT_FALSE(ctx->checkPipAvailForNet(pip, buffered)) << src << " -> " << dst;
+                EXPECT_EQ(ctx->checkPipAvailForNet(pip, divided), ctx->checkPipAvail(pip)) << src << " -> " << dst;
+            } else if (is_from_the_fabric && is_selector) {
+                selectors++;
+                EXPECT_EQ(ctx->checkPipAvailForNet(pip, buffered), ctx->checkPipAvail(pip)) << src << " -> " << dst;
+            } else if (is_from_the_tree) {
+                from_the_tree[dst]++;
+                EXPECT_EQ(ctx->checkPipAvailForNet(pip, buffered), ctx->checkPipAvail(pip)) << src << " -> " << dst;
+            }
+        }
+        break;
+    }
+    for (const char *pin : {"IOI_OLOGIC0_CLKDIV", "IOI_OLOGIC1_CLKDIV", "IOI_ILOGIC0_CLK", "IOI_ILOGIC1_CLK",
+                            "IOI_ILOGIC0_CLKB", "IOI_ILOGIC1_CLKB", "IOI_OCLK_0", "IOI_OCLK_1"}) {
+        EXPECT_GE(from_the_fabric[pin], 1) << pin;
+        EXPECT_EQ(from_the_tree[pin], 6) << pin;
+    }
+    EXPECT_GT(selectors, 0);
+}
+
+// The Virtex-7 database has rows for 0 and 2 only.
+TEST_F(XilinxFasmVirtex7Test, a_dsp_writes_only_the_input_register_rows_its_database_has)
+{
+    CellInfo *dsp = add_dsp(ctx);
+    EXPECT_EQ(written_input_registers(write_fasm()), std::vector<std::string>{});
+    dsp->params[ctx->id("AREG")] = Property(0, 32);
+    dsp->params[ctx->id("BREG")] = Property(2, 32);
+    EXPECT_EQ(written_input_registers(write_fasm()), (std::vector<std::string>{"AREG_0", "BREG_2"}));
 }
 
 // LVCMOS15 outputs of a Virtex-7, one pin of each kind of HP tile: at 12 mA each writes its own drive row, and at
@@ -708,6 +1002,40 @@ TEST_F(XilinxFasmTristateTest, a_tristate_from_the_fabric_is_not_inverted)
          {"RIOI_X73Y61.OLOGIC_Y0", "RIOI_X73Y61.OLOGIC_Y1", "RIOI_TBYTESRC_X73Y81.OLOGIC_Y0",
           "RIOI_TBYTETERM_X73Y63.OLOGIC_Y1", "RIOI_SING_X73Y50.OLOGIC_Y0", "RIOI_SING_X73Y99.OLOGIC_Y1"})
         EXPECT_NE(fasm.find(std::string(site) + ".ZINV_T1\n"), std::string::npos) << site << "\n" << fasm;
+}
+
+// The clock from the fabric crosses over in a two-pad tile: pad 0 takes it from the IMUX of the other half, and the
+// database names it so in a SING tile too. The router had no way there.
+TEST_F(XilinxFasmTristateTest, a_fabric_clock_reaches_the_pad_of_a_sing_tile)
+{
+    for (const char *name : {"RIOI_SING_X73Y50", "RIOI_SING_X73Y99", "LIOI3_SING_X0Y50", "LIOI3_SING_X0Y99"}) {
+        const int tile = tile_named(name);
+        ASSERT_GE(tile, 0) << name;
+        for (auto way :
+             {std::make_pair("IOI_IMUX31_0", "IOI_OCLK_0"), std::make_pair("IOI_IMUX8_0", "IOI_OLOGIC0_CLKDIV")}) {
+            WireId from = xil->lookup_wire(tile, ctx->id(way.first));
+            WireId to = xil->lookup_wire(tile, ctx->id(way.second));
+            NetInfo *net = ctx->createNet(ctx->idf("%s_%s", name, way.second));
+            ctx->bindWire(from, net, STRENGTH_STRONG);
+            for (PipId pip : ctx->getPipsDownhill(from)) {
+                const bool is_the_clock = ctx->getPipDstWire(pip) == to;
+                if (is_the_clock) {
+                    EXPECT_TRUE(ctx->checkPipAvail(pip)) << ctx->nameOfPip(pip);
+                    ctx->bindPip(pip, net, STRENGTH_STRONG);
+                }
+            }
+            ASSERT_EQ(ctx->getBoundWireNet(to), net) << name;
+        }
+    }
+    const std::string fasm = write_fasm();
+    for (std::string bottom : {"RIOI_SING_X73Y50.", "LIOI3_SING_X0Y50."})
+        for (const char *line :
+             {"IOI_OCLK_0.IOI_IMUX31_1\n", "IOI_OCLKM_0.IOI_IMUX31_1\n", "IOI_OLOGIC0_CLKDIV.IOI_IMUX8_1\n"})
+            EXPECT_NE(fasm.find(bottom + line), std::string::npos) << bottom << line << fasm;
+    for (std::string top : {"RIOI_SING_X73Y99.", "LIOI3_SING_X0Y99."})
+        for (const char *line :
+             {"IOI_OCLK_1.IOI_IMUX31_0\n", "IOI_OCLKM_1.IOI_IMUX31_0\n", "IOI_OLOGIC1_CLKDIV.IOI_IMUX8_0\n"})
+            EXPECT_NE(fasm.find(top + line), std::string::npos) << top << line << fasm;
 }
 
 // IS_T1_INVERTED of an OSERDESE2 is ZINV_T1 left out. The HR banks had it all the same.
@@ -1058,4 +1386,69 @@ TEST_F(XilinxFasmStepdownTest, every_pad_of_a_low_voltage_bank_is_stepped_down)
     EXPECT_NE(fasm.find(bank_15), std::string::npos) << fasm;
     EXPECT_NE(fasm.find(b13), std::string::npos) << fasm;
     EXPECT_NE(fasm.find(a11), std::string::npos) << fasm;
+}
+
+// A GTXE2_COMMON on an xc7k160t, with the parameters each test gives it.
+class XilinxFasmKintex7GtxTest : public XilinxFasmTest
+{
+  protected:
+    void SetUp() override
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7k160tffg676-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    CellInfo *add_common()
+    {
+        CellInfo *common = ctx->createCell(ctx->id("common"), id_GTXE2_COMMON);
+        for (BelId bel : ctx->getBels()) {
+            const bool is_common = ctx->getBelType(bel) == id_GTXE2_COMMON;
+            if (is_common) {
+                ctx->bindBel(bel, common, STRENGTH_LOCKED);
+                break;
+            }
+        }
+        NPNR_ASSERT(common->bel != BelId());
+        return common;
+    }
+
+    // What the FASM gives a feature of the GTXE2_COMMON: its bits, "1" for a single bit that is set, "" for no line
+    std::string written(const std::string &feature) const
+    {
+        const std::string fasm = write_fasm(), key = ".GTXE2_COMMON." + feature;
+        const size_t at = fasm.find(key);
+        if (at == std::string::npos)
+            return "";
+        const std::string rest = fasm.substr(at + key.size(), fasm.find('\n', at) - at - key.size());
+        const size_t bits_at = rest.find("'b");
+        return bits_at == std::string::npos ? "1" : rest.substr(bits_at + 2);
+    }
+};
+
+// The parameters an instance leaves out got a lower band QPLL_CFG and dividers of 1; Vivado writes the defaults of the
+// unisim primitive.
+TEST_F(XilinxFasmKintex7GtxTest, an_omitted_qpll_parameter_gets_the_default_of_the_primitive)
+{
+    add_common();
+    EXPECT_EQ(written("QPLL_CFG[26:0]"), "000011010000000000110000001");
+    EXPECT_EQ(written("QPLL_REFCLK_DIV[4:0]"), "00000");
+    EXPECT_EQ(written("QPLL_FBDIV[9:0]"), "0000000000");
+    EXPECT_EQ(written("QPLL_FBDIV_RATIO[0]"), "");
+}
+
+TEST_F(XilinxFasmKintex7GtxTest, a_qpll_parameter_that_is_given_is_written)
+{
+    CellInfo *common = add_common();
+    common->params[ctx->id("QPLL_CFG")] = Property(0x06801C1, 27);
+    common->params[ctx->id("QPLL_REFCLK_DIV")] = Property(1, 32);
+    common->params[ctx->id("QPLL_FBDIV")] = Property(0b0101110000, 10);
+    common->params[ctx->id("QPLL_FBDIV_RATIO")] = Property(1, 1);
+    EXPECT_EQ(written("QPLL_CFG[26:0]"), "000011010000000000111000001");
+    EXPECT_EQ(written("QPLL_REFCLK_DIV[4:0]"), "10000");
+    EXPECT_EQ(written("QPLL_FBDIV[9:0]"), "0101110000");
+    EXPECT_EQ(written("QPLL_FBDIV_RATIO[0]"), "1");
 }

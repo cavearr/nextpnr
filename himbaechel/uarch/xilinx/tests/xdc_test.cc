@@ -27,6 +27,7 @@
 #include "log.h"
 #include "nextpnr.h"
 #include "timing.h"
+#include "uarch/xilinx/pack.h"
 #include "uarch/xilinx/xilinx.h"
 #define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
 #include "himbaechel_constids.h"
@@ -117,6 +118,128 @@ TEST_F(XilinxXdcTest, a_positive_clock_period_constrains_the_net)
     EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
     EXPECT_EQ(clk->clkconstr->high.minDelay(), 5000);
     EXPECT_EQ(clk->clkconstr->low.minDelay(), 5000);
+}
+
+// A backslash at the end of a line continues the command on the next line, as Tcl and Vivado read it. Each line was
+// a command of its own: the first one took the backslash as its target. A message names the line a command starts on.
+TEST_F(XilinxXdcTest, a_backslash_continues_the_command_on_the_next_line)
+{
+    CellInfo *a = ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_ibuf"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    EXPECT_NO_THROW(parse("create_clock -period 10.000 \\\n"
+                          "    [get_nets clk]\n"
+                          "set_property -dict {PACKAGE_PIN E3 \\\r\n"
+                          "    IOSTANDARD LVCMOS33} \\\r\n"
+                          "    [get_ports a]\n"
+                          "\n"
+                          "no_such_command \\\n"
+                          "    x\n"));
+    log_streams.pop_back();
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
+    EXPECT_EQ(a->attrs.at(ctx->id("PACKAGE_PIN")).as_string(), "E3");
+    EXPECT_EQ(a->attrs.at(ctx->id("IOSTANDARD")).as_string(), "LVCMOS33");
+    EXPECT_NE(warnings.str().find("ignoring unsupported XDC command 'no_such_command' (on line 7)"), std::string::npos)
+            << warnings.str();
+}
+
+TEST_F(XilinxXdcTest, a_backslash_on_the_last_line_ends_the_command)
+{
+    EXPECT_NO_THROW(parse("create_clock -period 8.000 [get_nets clk] \\\n"));
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 8000);
+}
+
+// A backslash at the end of a comment makes the next line comment too, also after a ';' and on a continued command:
+// Vivado does not apply it. The reader cut the comment first, never saw the backslash, and took the next line for a
+// command.
+TEST_F(XilinxXdcTest, a_comment_that_ends_in_a_backslash_goes_on_to_the_next_line)
+{
+    NetInfo *clk2 = ctx->createNet(ctx->id("clk2"));
+    NetInfo *clk3 = ctx->createNet(ctx->id("clk3"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    bool threw = false;
+    try {
+        parse("# 100 MHz \\\n"
+              "create_clock -period 5.000 [get_nets clk]\n"
+              "create_clock -period 8.000 \\\n"
+              "    [get_nets clk2] ;# 125 MHz \\\r\n"
+              "create_clock -period 6.000 [get_nets clk]\r\n"
+              "create_clock -period 10.000 [get_nets clk3]\n"
+              "no_such_command\n");
+    } catch (const log_execution_error_exception &) {
+        threw = true;
+    }
+    log_streams.pop_back();
+    EXPECT_FALSE(threw) << warnings.str();
+    EXPECT_EQ(clk->clkconstr.get(), nullptr);
+    ASSERT_NE(clk2->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk2->clkconstr->period.minDelay(), 8000);
+    ASSERT_NE(clk3->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk3->clkconstr->period.minDelay(), 10000);
+    EXPECT_NE(warnings.str().find("ignoring unsupported XDC command 'no_such_command' (on line 7)"), std::string::npos)
+            << warnings.str();
+}
+
+// A backslash before a # escapes it. The reader cuts the line at that #, and the backslash it left at the end of the
+// line joined the next command to this one. Vivado reads the two lines as two commands.
+TEST_F(XilinxXdcTest, an_escaped_hash_does_not_continue_the_line)
+{
+    ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_ibuf"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    bool threw = false;
+    try {
+        parse("set_property IOSTANDARD LVCMOS33 [get_ports a\\#1]\n"
+              "create_clock -period 10.000 [get_nets clk]\n");
+    } catch (const log_execution_error_exception &) {
+        threw = true;
+    }
+    log_streams.pop_back();
+    EXPECT_FALSE(threw) << warnings.str();
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
+}
+
+// Vivado takes any backslash at the end of a line as a continuation, also where Tcl reads an escaped backslash (the
+// second of two) or a backslash (the last character of the file): the line after "set dir C:\\boards\\" is part of
+// that command, the line after a comment that ends that way is comment, and the last command is read without its
+// backslash.
+TEST_F(XilinxXdcTest, any_backslash_at_the_end_of_a_line_continues_it_as_in_vivado)
+{
+    NetInfo *clk2 = ctx->createNet(ctx->id("clk2"));
+    NetInfo *clk3 = ctx->createNet(ctx->id("clk3"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    bool threw = false;
+    try {
+        parse("set dir C:\\\\boards\\\\\n"
+              "create_clock -period 5.000 [get_nets clk2]\n"
+              "# in C:\\\\boards\\\\\n"
+              "create_clock -period 6.000 [get_nets clk3]\n"
+              "create_clock -period 10.000 [get_nets clk] \\");
+    } catch (const log_execution_error_exception &) {
+        threw = true;
+    }
+    log_streams.pop_back();
+    EXPECT_FALSE(threw) << warnings.str();
+    EXPECT_EQ(clk2->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk3->clkconstr.get(), nullptr);
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
+}
+
+// The backslash, the newline and the spaces and tabs that start the next line are one space, also inside braces, as
+// Tcl and Vivado read them. The reader kept the indentation: a value split over two lines was another value than on
+// one line.
+TEST_F(XilinxXdcTest, a_continued_line_loses_its_indentation)
+{
+    CellInfo *lut = ctx->createCell(ctx->id("lut"), ctx->id("LUT2"));
+    parse("set_property LOCK_PINS {I0:A6\\\n"
+          "    \tI1:A5} [get_cells lut]\n");
+    EXPECT_EQ(lut->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
 }
 
 // Vivado's PULLUP/PULLDOWN/KEEPER TRUE on a port: the pull resistor the bitstream writer reads
@@ -629,4 +752,220 @@ TEST_F(XilinxClockExceptionTimingTest, an_exception_on_no_register_clock_exclude
     EXPECT_FLOAT_EQ(crit(b), 1.0f);
     EXPECT_FLOAT_EQ(crit(c), 1.0f);
     EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
+}
+
+// ---------------------------------------------------------------------------
+// The net attribute untimed_clock: a clock that has no frequency on purpose (a ring oscillator, say) is left out of
+// the warning about clocks with no constraint, and one line names those clocks
+
+class XilinxUntimedClockTest : public XilinxXdcTest
+{
+  protected:
+    virtual void SetUp()
+    {
+        XilinxXdcTest::SetUp();
+        ctx->settings[ctx->id("target_freq")] = std::to_string(12e6); // as the command line sets it
+        log_streams.push_back(std::make_pair(&said, LogLevel::INFO_MSG));
+    }
+    virtual void TearDown()
+    {
+        log_streams.pop_back();
+        XilinxXdcTest::TearDown();
+    }
+    NetInfo *net(const char *name) { return ctx->createNet(ctx->id(name)); }
+    void mark(NetInfo *ni, const Property &value = Property(1)) { ni->attrs[ctx->id("untimed_clock")] = value; }
+    // a flip-flop on a clock, as it is when the constraints are derived
+    void ff(const char *name, NetInfo *clock)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_FDRE);
+        ci->addInput(id_C);
+        ci->connectPort(id_C, clock);
+    }
+    // a BUFG as prepare_clocking() leaves it, with its second input connected or not; it drives a new net
+    NetInfo *bufgctrl(const char *name, NetInfo *i0, NetInfo *i1 = nullptr)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_BUFGCTRL);
+        ci->addInput(id_I0);
+        ci->addInput(id_I1);
+        ci->addOutput(id_O);
+        ci->connectPort(id_I0, i0);
+        if (i1 != nullptr)
+            ci->connectPort(id_I1, i1);
+        NetInfo *out = net((std::string(name) + "_o").c_str());
+        ci->connectPort(id_O, out);
+        return out;
+    }
+    void derive() { XilinxPacker(ctx, static_cast<XilinxImpl *>(ctx->uarch.get())).generate_constraints(); }
+    bool warns_about(const char *name)
+    {
+        return said.str().find(stringf("Clock net '%s' has no timing constraint", name)) != std::string::npos;
+    }
+    bool names_as_untimed(const char *names)
+    {
+        const std::string line = stringf("Clock nets marked untimed_clock, not constrained on purpose and timed at "
+                                         "the default 12.00 MHz: %s\n",
+                                         names);
+        return said.str().find(line) != std::string::npos;
+    }
+    bool names_any_as_untimed() { return said.str().find("marked untimed_clock") != std::string::npos; }
+    std::ostringstream said;
+};
+
+TEST_F(XilinxUntimedClockTest, a_marked_clock_is_named_and_not_warned_about)
+{
+    mark(clk);
+    ff("a", clk);
+    ff("b", clk);
+    derive();
+    EXPECT_FALSE(warns_about("clk"));
+    EXPECT_TRUE(names_as_untimed("clk"));
+    EXPECT_EQ(clk->clkconstr.get(), nullptr);
+}
+
+TEST_F(XilinxUntimedClockTest, a_clock_with_no_mark_keeps_its_warning)
+{
+    ff("a", clk);
+    derive();
+    EXPECT_TRUE(warns_about("clk"));
+    EXPECT_FALSE(names_any_as_untimed());
+}
+
+// An explicit create_clock wins: the clock is timed at its frequency, and the mark does nothing
+TEST_F(XilinxUntimedClockTest, a_marked_clock_with_a_constraint_is_a_constrained_clock)
+{
+    mark(clk);
+    ff("a", clk);
+    parse("create_clock -period 10.000 [get_nets clk]\n");
+    derive();
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
+    EXPECT_FALSE(warns_about("clk"));
+    EXPECT_FALSE(names_any_as_untimed());
+}
+
+TEST_F(XilinxUntimedClockTest, a_mark_of_zero_or_false_is_no_mark)
+{
+    NetInfo *other = net("other");
+    mark(clk, Property(0));
+    mark(other, Property("false"));
+    ff("a", clk);
+    ff("b", other);
+    derive();
+    EXPECT_TRUE(warns_about("clk"));
+    EXPECT_TRUE(warns_about("other"));
+    EXPECT_FALSE(names_any_as_untimed());
+}
+
+TEST_F(XilinxUntimedClockTest, a_mark_written_as_text_is_true_or_false)
+{
+    mark(clk, Property("TRUE"));
+    ff("a", clk);
+    derive();
+    EXPECT_FALSE(warns_about("clk"));
+    EXPECT_TRUE(names_as_untimed("clk"));
+}
+
+TEST_F(XilinxUntimedClockTest, a_mark_with_another_text_is_an_error_that_names_the_net)
+{
+    mark(clk, Property("maybe"));
+    ff("a", clk);
+    EXPECT_THROW(derive(), log_execution_error_exception);
+    EXPECT_NE(said.str().find("Net 'clk': the attribute untimed_clock is 'maybe'"), std::string::npos);
+}
+
+// The bits of a vector are a net each, and each one carries the attribute of the vector
+TEST_F(XilinxUntimedClockTest, every_marked_clock_is_named_in_one_line_in_order)
+{
+    NetInfo *ring2 = net("ring[2]"), *ring0 = net("ring[0]"), *ring1 = net("ring[1]");
+    for (NetInfo *ni : {ring2, ring0, ring1})
+        mark(ni);
+    ff("a", ring2);
+    ff("b", ring0);
+    ff("c", ring1);
+    ff("d", clk);
+    derive();
+    EXPECT_TRUE(names_as_untimed("ring[0], ring[1], ring[2]"));
+    EXPECT_FALSE(warns_about("ring[0]"));
+    EXPECT_FALSE(warns_about("ring[1]"));
+    EXPECT_FALSE(warns_about("ring[2]"));
+    EXPECT_TRUE(warns_about("clk"));
+}
+
+// A marked net that clocks nothing is not a clock: the line names none
+TEST_F(XilinxUntimedClockTest, a_marked_net_that_clocks_no_flip_flop_is_not_named)
+{
+    mark(clk);
+    derive();
+    EXPECT_FALSE(names_any_as_untimed());
+}
+
+// With a BUFG written in the design, yosys leaves the attribute on its input: the mark goes through the buffer
+TEST_F(XilinxUntimedClockTest, the_mark_goes_through_a_clock_buffer)
+{
+    mark(clk);
+    NetInfo *buffered = bufgctrl("bufg", clk);
+    CellInfo *bufh = ctx->createCell(ctx->id("bufh"), id_BUFHCE_BUFHCE);
+    bufh->addInput(id_I);
+    bufh->addOutput(id_O);
+    bufh->connectPort(id_I, buffered);
+    NetInfo *twice = net("bufh_o");
+    bufh->connectPort(id_O, twice);
+    ff("a", buffered);
+    ff("b", twice);
+    derive();
+    EXPECT_FALSE(warns_about("bufg_o"));
+    EXPECT_FALSE(warns_about("bufh_o"));
+    EXPECT_TRUE(names_as_untimed("bufg_o, bufh_o"));
+}
+
+TEST_F(XilinxUntimedClockTest, a_buffer_of_two_marked_clocks_is_untimed)
+{
+    NetInfo *other = net("other");
+    mark(clk);
+    mark(other);
+    ff("a", bufgctrl("mux", clk, other));
+    derive();
+    EXPECT_FALSE(warns_about("mux_o"));
+    EXPECT_TRUE(names_as_untimed("mux_o"));
+}
+
+// The other input is a clock that was forgotten: the warning stays
+TEST_F(XilinxUntimedClockTest, a_buffer_of_a_marked_clock_and_one_with_no_mark_keeps_its_warning)
+{
+    NetInfo *forgotten = net("forgotten");
+    mark(clk);
+    ff("a", bufgctrl("mux", clk, forgotten));
+    ff("b", bufgctrl("mux2", forgotten, clk));
+    derive();
+    EXPECT_TRUE(warns_about("mux_o"));
+    EXPECT_TRUE(warns_about("mux2_o"));
+    EXPECT_FALSE(names_any_as_untimed());
+}
+
+// The mark does not go through a PLL: its outputs have the frequency the PLL gives them, or a warning
+TEST_F(XilinxUntimedClockTest, the_mark_stops_at_a_pll)
+{
+    mark(clk);
+    CellInfo *pll = ctx->createCell(ctx->id("pll"), id_PLLE2_ADV_PLLE2_ADV);
+    pll->addInput(id_CLKIN1);
+    pll->addOutput(ctx->id("CLKOUT0"));
+    pll->connectPort(id_CLKIN1, clk);
+    NetInfo *out = net("pll_o");
+    pll->connectPort(ctx->id("CLKOUT0"), out);
+    ff("a", out);
+    derive();
+    EXPECT_TRUE(warns_about("pll_o"));
+    EXPECT_FALSE(names_any_as_untimed());
+}
+
+// A design without the attribute keeps its IdString table: a new IdString renumbers every later one, and the
+// placement and routing of the design move with them
+TEST_F(XilinxUntimedClockTest, a_design_without_the_attribute_makes_no_idstring)
+{
+    ff("a", bufgctrl("bufg", clk));
+    const size_t before = ctx->idstring_str_to_idx->size();
+    derive();
+    EXPECT_EQ(ctx->idstring_str_to_idx->size(), before);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("untimed_clock"), size_t(0));
+    EXPECT_TRUE(warns_about("bufg_o"));
 }

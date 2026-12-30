@@ -541,7 +541,13 @@ struct FasmBackend
                 // Need to flip for top HCLK
                 // TODO
 
+                // The clock from the fabric crosses over in a two-pad tile, and the database names it so: pad 0 takes
+                // it from IMUX31_1 or IMUX8_1, and pad 1 from IMUX31_0 or IMUX8_0, its name in a SING tile.
                 bool is_top_sing = pip.tile < uarch->hclk_for_ioi(pip.tile);
+                const bool is_fabric_clock = src_name == "IOI_IMUX31_0" || src_name == "IOI_IMUX8_0";
+                const bool is_fabric_clock_of_pad_0 = is_fabric_clock && !is_top_sing;
+                if (is_fabric_clock_of_pad_0)
+                    src_name.back() = '1';
                 if (is_top_sing) {
                     auto us0pos = dst_name.find("_0");
                     if (us0pos != std::string::npos)
@@ -550,9 +556,12 @@ struct FasmBackend
                     if (ol0pos != std::string::npos) {
                         dst_name.replace(ol0pos, 7, "OLOGIC1");
                         us0pos = src_name.find("_0");
-                        if (us0pos != std::string::npos)
+                        const bool src_has_a_half = us0pos != std::string::npos && !is_fabric_clock;
+                        if (src_has_a_half)
                             src_name.replace(us0pos, 2, "_1");
                     }
+                    // CLK and CLKB: with OCLK above, the only pips of the ILOGIC here that have bits
+                    boost::replace_first(dst_name, "ILOGIC0_CLK", "ILOGIC1_CLK");
                 }
             }
             if (boost::contains(tile_name, "IOI")) {
@@ -643,6 +652,10 @@ struct FasmBackend
                 lbound = (i == 1) ? 0 : 32;
                 ubound = (i == 1) ? 32 : 64;
             }
+            // a 5LUT on its own: O5 reads only INIT[31:0], and Vivado leaves the unused O6 half clear
+            const bool is_lone_5lut = i == 1 && lut6 == nullptr;
+            if (is_lone_5lut)
+                ubound = 32;
             // SRL16E / SRLC32E: pack_srls() keeps the shift register's own
             // 16-/32-bit INIT on the SLICE_LUTX cell it creates, but that cell
             // has no logical LUT inputs to map through X_ORIG_PORT_A1..A6, so
@@ -872,7 +885,6 @@ struct FasmBackend
                 write_bit("ZRST", zrst);
 
                 pop();
-
 
                 NetInfo *sr = ff->getPort(id_SR), *ce = ff->getPort(id_CE);
 
@@ -2042,8 +2054,10 @@ struct FasmBackend
                 continue;
             const CellInfo *drv = ci->getPort(id_D)->driver.cell;
             const bool comes_delayed = drv != nullptr && drv->type == id_IDELAYE2_IDELAYE2;
-            if (comes_delayed)
-                drv = drv->getPort(id_IDATAIN)->driver.cell;
+            if (comes_delayed) {
+                const NetInfo *delay_input = drv->getPort(id_IDATAIN); // none in a delay fed from the fabric
+                drv = delay_input != nullptr ? delay_input->driver.cell : nullptr;
+            }
             const NetInfo *pad_net = drv != nullptr ? drv->getPort(id_PAD) : nullptr;
             const bool comes_from_a_pad = pad_net != nullptr;
             if (comes_from_a_pad)
@@ -2322,9 +2336,16 @@ struct FasmBackend
             // IS_OCLK_INVERTED=TRUE with neither bit set, an unprogrammed
             // state that corresponds to no value of the parameter.
             // (Port of nextpnr-xilinx c05f0d05.)
-            bool oclk_inv = bool_or_default(ci->params, id_IS_OCLK_INVERTED, false);
-            write_bit("IFF.INV_OCLK", oclk_inv);
-            write_bit("IFF.ZINV_OCLK", !oclk_inv);
+            // Vivado writes neither when OCLK is unused (NETWORKING mode, or OCLK tied): seen on every ISERDES of a
+            // VC707 design's Vivado bitstream.
+            NetInfo *oclk = ci->getPort(ctx->id("OCLK"));
+            const bool oclk_used = oclk != nullptr && oclk->driver.cell != nullptr &&
+                                   !oclk->driver.cell->type.in(id_PSEUDO_GND, id_PSEUDO_VCC);
+            if (oclk_used) {
+                bool oclk_inv = bool_or_default(ci->params, id_IS_OCLK_INVERTED, false);
+                write_bit("IFF.INV_OCLK", oclk_inv);
+                write_bit("IFF.ZINV_OCLK", !oclk_inv);
+            }
 
             std::string iobdelay = str_or_default(ci->params, id_IOBDELAY, "NONE");
             write_bit("IFFDELMUXE3.P0", (iobdelay == "IFD"));
@@ -2669,6 +2690,35 @@ struct FasmBackend
         std::set<std::string> all_gclk;
         dict<int, std::set<std::string>> hclk_by_row;
         dict<int, std::set<int>> crossed_lanes = crossed_gclk_lanes();
+        // the tile rows each global clock lane is driven or used in ("GCLK<n>" -> rows): a CLK_BUFG_REBUF passes
+        // the lane up or down only towards rows that have it, as Vivado enables them
+        dict<std::string, std::set<int>> gclk_rows;
+        const int grid_width = ctx->chip_info->width;
+        std::set<int> rebuf_rows;
+        for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+            const bool is_rebuf = ctx->get_tile_type(tile) == ctx->id("CLK_BUFG_REBUF");
+            if (is_rebuf)
+                rebuf_rows.insert(tile / grid_width);
+        }
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            NetInfo *out_net = ci->type == id_BUFGCTRL && ci->bel != BelId() ? ci->getPort(id_O) : nullptr;
+            const bool drives_nothing = out_net == nullptr;
+            if (drives_nothing)
+                continue;
+            for (auto &w : out_net->wires) {
+                PipId pip = w.second.pip;
+                const bool not_at_the_bufg = pip == PipId() || pip.tile != ci->bel.tile;
+                if (not_at_the_bufg)
+                    continue;
+                auto &pd = chip_pip_info(ctx->chip_info, pip);
+                std::string dst = IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
+                const bool onto_a_lane = boost::starts_with(dst, "CLK_BUFG_CK_GCLK");
+                if (onto_a_lane)
+                    gclk_rows["GCLK" + dst.substr(std::string("CLK_BUFG_CK_GCLK").size())].insert(pip.tile /
+                                                                                                  grid_width);
+            }
+        }
 
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
@@ -2736,6 +2786,7 @@ struct FasmBackend
                 for (auto s : used_gclk) {
                     write_bit(s + "_ACTIVE");
                     all_gclk.insert(s.substr(s.find("GCLK")));
+                    gclk_rows[s.substr(s.find("GCLK"))].insert(tile / grid_width);
                 }
                 // The lanes this row only crosses (see crossed_gclk_lanes):
                 // a lane is crossed only where it is tapped elsewhere, so it
@@ -2743,8 +2794,10 @@ struct FasmBackend
                 auto crossed = crossed_lanes.find(tile);
                 const bool row_is_crossed = (crossed != crossed_lanes.end());
                 if (row_is_crossed) {
-                    for (int lane : crossed->second)
+                    for (int lane : crossed->second) {
                         write_bit(stringf("CLK_HROW_R_CK_GCLK%d_ACTIVE", lane));
+                        gclk_rows[stringf("GCLK%d", lane)].insert(tile / grid_width);
+                    }
                 }
                 for (auto s : used_ck_in) {
                     if (boost::contains(s, "HROW_CK_INT"))
@@ -2795,9 +2848,24 @@ struct FasmBackend
             std::string type = ctx->get_tile_type(tile).str(ctx);
             push(name);
             if (type == "CLK_BUFG_REBUF") {
+                // A lane runs from its BUFG to the rows that tap it.  Vivado enables both sides of every rebuffer
+                // inside that extent, ENABLE_ABOVE alone on the nearest rebuffer before its first row and
+                // ENABLE_BELOW alone on the nearest one past its last, and nothing on the others (measured on every
+                // lane of a VC707 design).
+                const int row = tile / grid_width;
                 for (auto &gclk : all_gclk) {
-                    write_bit(gclk + "_ENABLE_ABOVE");
-                    write_bit(gclk + "_ENABLE_BELOW");
+                    auto rows = gclk_rows.find(gclk);
+                    const bool lane_has_no_rows = rows == gclk_rows.end();
+                    if (lane_has_no_rows)
+                        continue;
+                    const int first = *rows->second.begin(), last = *rows->second.rbegin();
+                    const bool inside = first < row && row < last;
+                    auto next_after = rebuf_rows.upper_bound(last);
+                    auto before_first = rebuf_rows.lower_bound(first);
+                    const bool nearest_before = before_first != rebuf_rows.begin() && *std::prev(before_first) == row;
+                    const bool nearest_after = next_after != rebuf_rows.end() && *next_after == row;
+                    write_bit(gclk + "_ENABLE_ABOVE", inside || nearest_before);
+                    write_bit(gclk + "_ENABLE_BELOW", inside || nearest_after);
                 }
             } else if (boost::starts_with(type, "HCLK_CMT")) {
                 for (auto &hclk : hclk_by_row[tile / ctx->chip_info->width]) {
@@ -3260,7 +3328,8 @@ struct FasmBackend
             // write_bit("INTERNAL");
             write_bit("Z_ZHOLD_OR_CLKIN_BUF");
         } else {
-            NPNR_ASSERT_FALSE("unsupported compensation type");
+            log_error("unsupported COMPENSATION type '%s' for PLL '%s' (supported compensation types: INTERNAL)\n",
+                      comp.c_str(), ci->name.c_str(ctx));
         }
         pop();
 
@@ -3582,22 +3651,23 @@ struct FasmBackend
             write_vector(stringf("ZIS_%s_INVERTED[%d:0]", name.c_str(), width - 1), zinv);
         };
 
-        // value 1 is equivalent to 2, according to UG479
-        // but in real life, Vivado sets AREG_0 is 0,
-        // no bit is 1, and AREG_2 is 2
+        // Vivado sets a bit for each value, 1 included.  The Virtex-7 database
+        // has no AREG_1 or BREG_1 row, and fasm2frames refuses a line it does
+        // not have.
+        const bool one_has_a_row = !device_is_virtex7();
         auto areg = int_or_default(ci->params, ctx->id("AREG"), 1);
-        if (areg == 0 || areg == 2)
+        const bool areg_has_a_row = areg == 0 || areg == 2 || (areg == 1 && one_has_a_row);
+        if (areg_has_a_row)
             write_bit("AREG_" + std::to_string(areg));
 
         auto ainput = str_or_default(ci->params, ctx->id("A_INPUT"), "DIRECT");
         if (ainput == "CASCADE")
             write_bit("A_INPUT[0]");
 
-        // value 1 is equivalent to 2, according to UG479
-        // but in real life, Vivado sets AREG_0 is 0,
-        // no bit is 1, and AREG_2 is 2
+        // As AREG
         auto breg = int_or_default(ci->params, ctx->id("BREG"), 1);
-        if (breg == 0 || breg == 2)
+        const bool breg_has_a_row = breg == 0 || breg == 2 || (breg == 1 && one_has_a_row);
+        if (breg_has_a_row)
             write_bit("BREG_" + std::to_string(breg));
 
         auto binput = str_or_default(ci->params, ctx->id("B_INPUT"), "DIRECT");
@@ -4785,41 +4855,47 @@ struct FasmBackend
         auto common_cfg = int_or_default(ci->params, ctx->id("COMMON_CFG"), 0);
         write_int_vector("COMMON_CFG[31:0]", common_cfg, 32);
 
-        // according to ug476, these attributes contain magic undocumented and reserved wizard values
-        // TODO: check values
-        write_int_vector("QPLL_CFG[26:0]", 0b11010000000000111000001, 27);
-        write_int_vector("QPLL_CLKOUT_CFG[3:0]", 0, 4);
-        write_int_vector("QPLL_COARSE_FREQ_OVRD[5:0]", 0b10000, 6);
+        // The defaults are the primitive's own (unisim GTXE2_COMMON), which is what
+        // Vivado writes for a parameter the instance does not name.
+        auto qpll_cfg = int_or_default(ci->params, ctx->id("QPLL_CFG"), 0x0680181);
+        write_int_vector("QPLL_CFG[26:0]", qpll_cfg, 27);
+        auto qpll_clkout_cfg = int_or_default(ci->params, ctx->id("QPLL_CLKOUT_CFG"), 0);
+        write_int_vector("QPLL_CLKOUT_CFG[3:0]", qpll_clkout_cfg, 4);
+        auto qpll_coarse_freq_ovrd = int_or_default(ci->params, ctx->id("QPLL_COARSE_FREQ_OVRD"), 0b10000);
+        write_int_vector("QPLL_COARSE_FREQ_OVRD[5:0]", qpll_coarse_freq_ovrd, 6);
         auto coarse_freq_ovrd_en = int_or_default(ci->params, ctx->id("QPLL_COARSE_FREQ_OVRD_EN"), 0);
         if (coarse_freq_ovrd_en > 0)
             log_warning("According to UG476, the QPLL_COARSE_FREQ_OVRD_EN attribute must be 0, but it is not. Be sure you know what you are doing.\n");
         write_bit("QPLL_COARSE_FREQ_OVRD_EN[0]", coarse_freq_ovrd_en >= 1);
-        write_int_vector("QPLL_INIT_CFG[23:0]", 0b110, 24);
-        write_int_vector("QPLL_LOCK_CFG[15:0]", 0b10000111101000, 16);
-        write_int_vector("QPLL_LPF[3:0]", 0b1111, 4);
-        write_int_vector("QPLL_CP[9:0]", 0b11111, 10);
+        auto qpll_init_cfg = int_or_default(ci->params, ctx->id("QPLL_INIT_CFG"), 0x000006);
+        write_int_vector("QPLL_INIT_CFG[23:0]", qpll_init_cfg, 24);
+        auto qpll_lock_cfg = int_or_default(ci->params, ctx->id("QPLL_LOCK_CFG"), 0x21E8);
+        write_int_vector("QPLL_LOCK_CFG[15:0]", qpll_lock_cfg, 16);
+        auto qpll_lpf = int_or_default(ci->params, ctx->id("QPLL_LPF"), 0b1111);
+        write_int_vector("QPLL_LPF[3:0]", qpll_lpf, 4);
+        auto qpll_cp = int_or_default(ci->params, ctx->id("QPLL_CP"), 0b11111);
+        write_int_vector("QPLL_CP[9:0]", qpll_cp, 10);
         auto cp_monitor_en = int_or_default(ci->params, ctx->id("QPLL_CP_MONITOR_EN"), 0);
         if (cp_monitor_en > 0)
             log_warning("According to UG476, the QPLL_CP_MONITOR_EN attribute must be 0, but it is not. Be sure you know what you are doing.\n");
         write_bit("QPLL_CP_MONITOR_EN[0]", cp_monitor_en >= 1);
-        write_bit("QPLL_DMONITOR_SEL[0]", 0); // TODO: find real vivado default value
 
-        auto qpll_refclk_div = int_or_default(ci->params, ctx->id("QPLL_REFCLK_DIV"), 1);
+        auto qpll_refclk_div = int_or_default(ci->params, ctx->id("QPLL_REFCLK_DIV"), 2);
         bool invalid_qpll_refclk_div = qpll_refclk_div < 1 || qpll_refclk_div > 4;
         if (invalid_qpll_refclk_div)
             log_error("QPLL_REFCLK_DIV can only range from 1 to 4, but is: %d\n", qpll_refclk_div);
         auto real_qpll_refclk_div = qpll_refclk_div == 1 ? 16 : qpll_refclk_div - 2;
         write_int_vector("QPLL_REFCLK_DIV[4:0]", real_qpll_refclk_div, 5);
 
-        auto qpll_fbdiv = int_or_default(ci->params, ctx->id("QPLL_FBDIV"), 1);
+        auto qpll_fbdiv = int_or_default(ci->params, ctx->id("QPLL_FBDIV"), 0);
         write_int_vector("QPLL_FBDIV[9:0]", qpll_fbdiv, 10);
 
-        auto fbdiv_monitor_en = int_or_default(ci->params, ctx->id("FBDIV_MONITOR_EN"), 0);
+        auto fbdiv_monitor_en = int_or_default(ci->params, ctx->id("QPLL_FBDIV_MONITOR_EN"), 0);
         if (fbdiv_monitor_en > 0)
             log_warning("According to UG476, the QPLL_FBDIV_MONITOR_EN attribute must be 0, but it is 1. Be sure you know what you are doing.\n");
         write_bit("QPLL_FBDIV_MONITOR_EN[0]", fbdiv_monitor_en >= 1);
 
-        auto qpll_fbdiv_ratio = int_or_default(ci->params, ctx->id("QPLL_FBDIV_RATIO"), 1);
+        auto qpll_fbdiv_ratio = int_or_default(ci->params, ctx->id("QPLL_FBDIV_RATIO"), 0);
         if (qpll_fbdiv_ratio > 1)
             log_error("QPLL_FBDIV_ratio can only be 0 or 1, but is: %d\n", qpll_fbdiv_ratio);
         write_bit("QPLL_FBDIV_RATIO[0]", qpll_fbdiv_ratio == 1);

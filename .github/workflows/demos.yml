@@ -538,7 +538,10 @@ jobs:
           # RAMB36 with contents (a 60-bit core memory and a 1 MB disk), the
           # most in the gate.  Its flags are the ones the board build used;
           # congestion spreading and timing-driven rip-up measured better on
-          # it than the gate default.  About 80 minutes of P&R on a desktop.
+          # it than the gate default.  Its XDC sets clk_sys a target of
+          # 43 MHz, what nextpnr reports for its route: --tmg-ripup does not
+          # end while an arc misses its target.  About 80 minutes of P&R on
+          # a desktop.
           - name: vc707-cdc6000
             tier: stretch
             source: netlist
@@ -584,7 +587,8 @@ jobs:
           # simplification.  Stretch, and honestly so: it answers whether
           # nextpnr completes at this scale and what it costs.  No bitstream
           # from this netlist has been on hardware, so nothing here claims it
-          # runs.
+          # runs.  -o bram-place-nearer=off: of 18 seeds, 4 did not route
+          # with bram-place's move-nearer pass and none without it.
           - name: vc707-litex-rocket
             tier: stretch
             source: netlist
@@ -595,6 +599,7 @@ jobs:
             part: xc7vx485tffg1761-2
             die: xc7vx485t
             timeout: 600
+            pnr_flags: --placer-heap-timingweight 60 -o bram-place-nearer=off
 
           - name: vc707-litex-linux-smp
             tier: stretch
@@ -652,8 +657,8 @@ jobs:
             die: xc7vx485t
             timeout: 300
             pnr_flags: --placer-heap-timingweight 100 --placer-heap-congestion-spread -o delay-matrix=$EX/delay-matrix-xc7vx485t.txt
-            fom_max_worst: 5730
-            fom_max_p95: 5030
+            fom_max_worst: 7240
+            fom_max_p95: 6400
 
           # The lowRISC Sonata's Linux SoC: dual-core VexRiscv-SMP with a
           # shared FPU, 64 KiB I-caches and HyperRAM, on an xc7a50t.  It is
@@ -817,25 +822,53 @@ jobs:
           cmake --install /tmp/eigen-build
 
       # The xc7vx485t .bba is ~345 MB and takes the bulk of a virtex7 job's
-      # wall time to generate.  It depends only on the generator, the
-      # constids and the pinned database, so key the cache on exactly those.
+      # wall time to generate.  It depends only on the generator and the rule
+      # that runs it, the constids, the site metadata and the pinned database,
+      # so key the cache on exactly those.
       - name: Chipdb cache key
         id: chipdb-key
         run: |
-          # Hash EVERY generator file, not just the entry point: xilinx_gen.py
-          # imports xilinx_device, filters and parse_sdf, and xilinx_device
-          # imports tileconn.  Keying on xilinx_gen.py alone meant a change to
-          # any of the others restored a .bba built by the old generator, so
-          # the job ran a current binary against a stale chipdb.
-          h=$(cat nextpnr/himbaechel/uarch/xilinx/gen/*.py \
-                  nextpnr/himbaechel/uarch/xilinx/constids.inc | sha256sum | cut -c1-16)
+          # Hash EVERY file the generator reads, not just the entry point:
+          # xilinx_gen.py imports xilinx_device, filters, parse_sdf and
+          # xilinx_timing, xilinx_device imports tileconn, and the chip
+          # database and its .bba writer are himbaechel_dbgen's.  It also reads
+          # gen/speed-grades.json, constids.inc and the meta submodule
+          # (--metadata defaults to meta/<family>).  Keying on xilinx_gen.py
+          # alone meant a change to any of the others restored a .bba built by
+          # the old generator, so the job ran a current binary against a stale
+          # chipdb.  git ls-files -s lists the blob of each file and the commit
+          # of the submodule.  The rule that runs the generator is hashed too:
+          # BBAsm.cmake, and the xilinx CMakeLists.txt without the lines that
+          # only name a source file, so adding a .cc to the uarch keeps the
+          # cache.  A generator option passed to cmake below (such as
+          # -DHIMBAECHEL_XILINX_TIMING) has to go into the key as well.
+          files=$(git -C nextpnr ls-files -s -- \
+                  himbaechel/uarch/xilinx/gen \
+                  himbaechel/uarch/xilinx/constids.inc \
+                  himbaechel/himbaechel_dbgen \
+                  himbaechel/uarch/xilinx/meta \
+                  cmake/BBAsm.cmake)
+          rule=$(grep -v -E '^[[:space:]]+(tests/)?[A-Za-z0-9_]+\.(cc|h|inc)$' \
+                  nextpnr/himbaechel/uarch/xilinx/CMakeLists.txt)
+          h=$(printf '%s\n%s\n' "$files" "$rule" | sha256sum | cut -c1-16)
           echo "key=${{ matrix.die }}-bba-${{ env.PRJXRAY_DB_REV }}-$h" >> "$GITHUB_OUTPUT"
 
       - name: Cache chipdb .bba
+        id: chipdb-cache
         uses: actions/cache@v4
         with:
           path: build/himbaechel/uarch/xilinx/chipdb-${{ matrix.die }}.bba
           key: ${{ steps.chipdb-key.outputs.key }}
+
+      # A restored .bba keeps the time it was generated at, which is older
+      # than the generator files this job checked out, so make generated it
+      # again and the cache saved nothing: five to seven minutes of every
+      # virtex7 job.  The key covers every file the generator reads and the
+      # rule that runs it, so a restored .bba is current; make it newer than
+      # them.
+      - name: Keep a restored chipdb .bba newer than its generator
+        if: steps.chipdb-cache.outputs.cache-hit == 'true'
+        run: touch "build/himbaechel/uarch/xilinx/chipdb-${{ matrix.die }}.bba"
 
       - name: Build nextpnr-himbaechel from this PR
         run: |
@@ -1076,9 +1109,14 @@ jobs:
       # Placement quality, for an entry whose failure on the board was its
       # block RAM placement rather than anything nextpnr reports.  The score
       # (bram_fom.py) is each block RAM's worst estimated read path to the
-      # registers it feeds.  The worst score is the test: every placement that
-      # read its ROM on the board scored 5625 ps or less, the two that did not
-      # 5881 and 6591 (60 ps block RAM clock pin), and the limit sits between; the p95 limit is a backstop.  It also insists that the
+      # registers it feeds.  The worst score is the test: with the delay
+      # matrix of the time, every placement that read its ROM on the board
+      # scored 5625 ps or less, the two that did not 5881 and 6591 (60 ps
+      # block RAM clock pin), and the limit sat between, at 5730, with 5030 on
+      # the p95 as a backstop.  The entry's limits are those two carried over
+      # to the matrix measured again, which prices long routes higher (the
+      # example's README has the figures); the board placements were not
+      # scored with it.  It also insists that the
       # clock-tree model and the block RAM pass ran, since a run without them
       # is the configuration that failed.
       - name: Block RAM placement figure of merit
