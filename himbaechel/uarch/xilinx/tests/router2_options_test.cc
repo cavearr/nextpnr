@@ -55,7 +55,11 @@ struct OptionsOnly : public CommandHandler
 class Router2OptionsTest : public ::testing::Test
 {
   protected:
-    virtual void SetUp() { streams = log_streams; }
+    virtual void SetUp()
+    {
+        streams = log_streams;
+        had_nonfatal_error = false;
+    }
     virtual void TearDown() { log_streams = streams; }
 
     int run(std::vector<std::string> args)
