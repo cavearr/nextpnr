@@ -41,6 +41,7 @@
 #include "json_frontend.h"
 #include "jsonwrite.h"
 #include "log.h"
+#include "router2.h"
 #include "timing.h"
 #include "util.h"
 #include "version.h"
@@ -420,15 +421,10 @@ po::options_description CommandHandler::getGeneralOptions()
                           "loosest box margin in tiles, given to a fully-slack net under --router2-bb-budget "
                           "(default 60)");
     general.add_options()("router2-gentle",
-                          "router2's gentle congestion schedule: the present-congestion weight grows by 0.25 an iteration "
-                          "instead of 2 (it routes Vivado's and nextpnr's placements of the W=256 random graph, which the "
-                          "default does not; --router2-cong-mult or --router2-set currCongWeightMult override it).  The "
-                          "default with --placer static");
-    general.add_options()("router2-default-schedule",
-                          "router2's original congestion schedule (growth 2 an iteration) even with --placer static");
+                          "grow router2's congestion weight by 0.25 an iteration instead of 2 (--router2-cong-mult "
+                          "0.25): often a better fmax with --placer static, and a slower router");
     general.add_options()("router2-set", po::value<std::vector<std::string>>(),
-                          "set a router2 cost setting, key=value: router2/<key> (initCurrCongWeight, histCongWeight, "
-                          "currCongWeightMult, estimateWeight, biasCostFactor, ipinCostAdder, bbMargin/x, bbMargin/y, ...)");
+                          "set a router2 cost setting to a number, as key=value (histCongWeight=1.5); can be repeated");
     general.add_options()("router2-cong-mult", po::value<float>(),
                           "how much the present-congestion weight grows per router iteration "
                           "(default 2.0; smaller converges more slowly but stops large designs diverging)");
@@ -469,6 +465,31 @@ void script_terminate_handler()
         global_command_handler->run_script_hook("on-failure");
 }
 }; // namespace
+
+// --router2-set key=value.  Router2Cfg reads every setting router2 has and leaves it in ctx->settings, with its default
+// if it was not there: that is the list of keys, and the check of a value.
+static void set_router2_settings(Context *ctx, const std::vector<std::string> &key_values)
+{
+    Router2Cfg defaults(ctx);
+    for (const std::string &key_value : key_values) {
+        const size_t eq = key_value.find('=');
+        const bool is_key_value = eq != std::string::npos && eq != 0;
+        if (!is_key_value)
+            log_error("--router2-set expects key=value, got '%s'\n", key_value.c_str());
+        const std::string key = key_value.substr(0, eq), value = key_value.substr(eq + 1);
+        auto setting = ctx->settings.find(ctx->id("router2/" + key));
+        const bool router2_has_it = setting != ctx->settings.end();
+        if (!router2_has_it)
+            log_error("--router2-set: router2 has no setting '%s'\n", key.c_str());
+        setting->second = value;
+        try {
+            Router2Cfg with_this_value(ctx);
+        } catch (const boost::bad_lexical_cast &) {
+            log_error("--router2-set: '%s' is not a value for '%s' (a number; 1 or 0 for a switch)\n", value.c_str(),
+                      key.c_str());
+        }
+    }
+}
 
 void CommandHandler::setupContext(Context *ctx)
 {
@@ -661,21 +682,12 @@ void CommandHandler::setupContext(Context *ctx)
     if (vm.count("detailed-timing-report")) {
         ctx->detailed_timing_report = true;
     }
-    // The gentle schedule is the default with the static placer: on the Sonata and VC707 designs it matched or beat
-    // growth 2 on all seven static-placer runs (+0.6% to +5% Fmax, 10-55% more routing time), where under HeAP
-    // vc707_romlinux lost 21% on its main clock, so HeAP keeps the original schedule.
-    const bool static_placer = vm.count("placer") && vm["placer"].as<std::string>() == "static";
-    if ((vm.count("router2-gentle") || (static_placer && !vm.count("router2-default-schedule"))) &&
-        !vm.count("router2-cong-mult"))
+    const bool schedule_is_gentle = vm.count("router2-gentle") && !vm.count("router2-cong-mult");
+    if (schedule_is_gentle)
         ctx->settings[ctx->id("router2/currCongWeightMult")] = std::to_string(0.25f);
-    if (vm.count("router2-set")) {
-        for (const auto& kv : vm["router2-set"].as<std::vector<std::string>>()) {
-            auto eq = kv.find('=');
-            if (eq == std::string::npos || eq == 0)
-                log_error("--router2-set expects key=value, got '%s'\n", kv.c_str());
-            ctx->settings[ctx->id("router2/" + kv.substr(0, eq))] = kv.substr(eq + 1);
-        }
-    }
+    const bool has_router2_settings = vm.count("router2-set") != 0;
+    if (has_router2_settings)
+        set_router2_settings(ctx, vm["router2-set"].as<std::vector<std::string>>());
 }
 
 int CommandHandler::executeMain(std::unique_ptr<Context> ctx)
