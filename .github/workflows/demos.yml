@@ -660,6 +660,28 @@ jobs:
             fom_max_worst: 7240
             fom_max_p95: 6400
 
+          # legend64, an RV64GC core with an FPU and sv39 MMU, as the Sonata
+          # photo-frame SoC: 41 666 cells, 55 of the 75 RAMB36, 344 LUT RAMs.
+          # The netlist (from a Verilator-based mapper, not yosys) has booted
+          # Linux on the board.  It is the gate's one entry on the static
+          # placer.  HeAP is not usable here: with the board build's HeAP flags
+          # router2 had not converged after 5.7 h on main (iteration 260,
+          # overuse 40-115).  --threads 4 is the runner's vCPU count.
+          # P&R takes 11 minutes on 4 cores.  Five seeds of five route; this one
+          # needs the fewest router2 iterations.  The Fmax is printed, not
+          # gated.  See its README for the measurements.
+          - name: sonata-photoframe
+            tier: stretch
+            source: netlist
+            design: sonata-photoframe
+            netlist: legend64_sonata.json.gz
+            xdc: legend64_sonata.xdc
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 90
+            pnr_flags: --threads 4 --placer static --seed 2
+
           # The lowRISC Sonata's Linux SoC: dual-core VexRiscv-SMP with a
           # shared FPU, 64 KiB I-caches and HyperRAM, on an xc7a50t.  It is
           # the one entry that needs --placer-heap-congestion-spread.  HeAP
