@@ -695,6 +695,15 @@ bool XilinxImpl::isBelLocationValid(BelId bel, bool explain_invalid) const
         if (ci != nullptr && bel_is_in_the_window != pr_window_cell(ci))
             return false;
     }
+    const bool is_logic_in_a_dead_end = !dead_end_tile.empty() && dead_end_tile.at(bel.tile) && is_logic_tile(bel);
+    if (is_logic_in_a_dead_end) {
+        // A strip between two holes (find_fabric_holes): only a cell that was fixed there, by its BEL or its LOC, by
+        // the BEL of its cluster's root or by the packer.  A placer binds what it chooses with STRENGTH_STRONG at most.
+        const CellInfo *ci = ctx->getBoundBelCell(bel);
+        const bool the_placer_chose_this_bel = ci != nullptr && ci->belStrength <= STRENGTH_STRONG;
+        if (the_placer_chose_this_bel)
+            return false;
+    }
     const bool tile_is_closed_to_new_cells = !frozen_tiles.empty() && frozen_tiles.count(bel.tile) != 0;
     if (tile_is_closed_to_new_cells) {
         // a cell that would be new in a closed tile: the design did not pin it there

@@ -301,6 +301,7 @@ void XilinxImpl::init(Context *ctx)
     init_part_resources();
     init_pr_window();
     init_pcie_input_delay();
+    find_fabric_holes();
     // The tile types with LUT route-through pips into the flip-flop mux (bit 0 of pip_config)
     for (int t = 0; t < ctx->chip_info->tile_types.ssize(); t++) {
         const auto &tt = ctx->chip_info->tile_types[t];
@@ -2687,6 +2688,122 @@ delay_t XilinxImpl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdS
     delay_t base = 30 * std::min(dist_x, 18) + 10 * std::max(dist_x - 18, 0) + 60 * std::min(dist_y, 6) +
                    20 * std::max(dist_y - 6, 0) + 300;
     return (base * 3) / 2 + output_mux; // xc7 (no measured matrix)
+}
+
+// The rectangles of the grid without interconnect, from the chipdb, once.  A column or a row counts when it has an
+// interconnect tile somewhere, so the columns of logic between two interconnect columns are no hole.
+void XilinxImpl::find_fabric_holes()
+{
+    fabric_holes.clear();
+    const int width = ctx->chip_info->width, height = ctx->chip_info->height;
+    std::vector<bool> type_is_interconnect(ctx->chip_info->tile_types.ssize());
+    for (int type = 0; type < ctx->chip_info->tile_types.ssize(); type++) {
+        const std::string name = IdString(ctx->chip_info->tile_types[type].type_name).str(ctx);
+        type_is_interconnect.at(type) = (name == "INT_L" || name == "INT_R");
+    }
+    std::vector<bool> has_interconnect(width * height), column_counts(width), row_counts(height);
+    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+        const bool is_interconnect = type_is_interconnect.at(ctx->chip_info->tile_insts[tile].type);
+        if (!is_interconnect)
+            continue;
+        has_interconnect.at(tile) = true;
+        column_counts.at(tile % width) = true;
+        row_counts.at(tile / width) = true;
+    }
+    std::vector<int> columns, rows;
+    for (int x = 0; x < width; x++) {
+        const bool column_has_interconnect = column_counts.at(x);
+        if (column_has_interconnect)
+            columns.push_back(x);
+    }
+    for (int y = 0; y < height; y++) {
+        const bool row_has_interconnect = row_counts.at(y);
+        if (row_has_interconnect)
+            rows.push_back(y);
+    }
+    const int n_columns = int(columns.size()), n_rows = int(rows.size());
+    // 0: interconnect here; 1: none, not yet in a hole; 2: none, seen
+    std::vector<char> state(n_columns * n_rows, 0);
+    for (int i = 0; i < n_columns; i++)
+        for (int j = 0; j < n_rows; j++) {
+            const bool no_interconnect_here = !has_interconnect.at(rows.at(j) * width + columns.at(i));
+            if (no_interconnect_here)
+                state.at(j * n_columns + i) = 1;
+        }
+    for (int start = 0; start < n_columns * n_rows; start++) {
+        const bool starts_a_new_hole = state.at(start) == 1;
+        if (!starts_a_new_hole)
+            continue;
+        int i0 = n_columns, i1 = -1, j0 = n_rows, j1 = -1;
+        std::vector<int> todo{start};
+        state.at(start) = 2;
+        while (!todo.empty()) {
+            const int at = todo.back();
+            todo.pop_back();
+            const int i = at % n_columns, j = at / n_columns;
+            i0 = std::min(i0, i);
+            i1 = std::max(i1, i);
+            j0 = std::min(j0, j);
+            j1 = std::max(j1, j);
+            const int next[4][2] = {{i + 1, j}, {i - 1, j}, {i, j + 1}, {i, j - 1}};
+            for (const auto &n : next) {
+                const bool on_the_grid = n[0] >= 0 && n[0] < n_columns && n[1] >= 0 && n[1] < n_rows;
+                if (!on_the_grid)
+                    continue;
+                const int to = n[1] * n_columns + n[0];
+                const bool joins_this_hole = state.at(to) == 1;
+                if (joins_this_hole) {
+                    state.at(to) = 2;
+                    todo.push_back(to);
+                }
+            }
+        }
+        // A single missing column or row is a clock spine or a tile the fabric just lacks, with routing on both sides
+        const bool wide_enough_to_block = (i1 - i0) >= 1 && (j1 - j0) >= 1;
+        if (!wide_enough_to_block)
+            continue;
+        FabricHole hole;
+        hole.columns = i1 - i0 + 1;
+        hole.rows = j1 - j0 + 1;
+        hole.west = i0 > 0 ? columns.at(i0 - 1) : -1;
+        hole.east = i1 < n_columns - 1 ? columns.at(i1 + 1) : -1;
+        hole.north = j0 > 0 ? rows.at(j0 - 1) : -1;
+        hole.south = j1 < n_rows - 1 ? rows.at(j1 + 1) : -1;
+        // On a side with no fabric beyond, the hole goes on to the edge of the grid: the tiles left there (pads,
+        // terminations) are no way round it either
+        hole.x0 = hole.west >= 0 ? columns.at(i0) : 0;
+        hole.x1 = hole.east >= 0 ? columns.at(i1) : width - 1;
+        hole.y0 = hole.north >= 0 ? rows.at(j0) : 0;
+        hole.y1 = hole.south >= 0 ? rows.at(j1) : height - 1;
+        fabric_holes.push_back(hole);
+    }
+
+    // A strip of one or two interconnect columns between two holes that both reach the north edge, or both the south
+    // edge, is a dead end: every net of a cell in it leaves through the two interconnect tiles at its open end.  A
+    // placer that fills it (the xc7a200t has two, of 50 logic tiles each, between its transceiver quads) asks that
+    // mouth for several times the wires it has, and no router makes up for it.
+    dead_end_tile.clear();
+    for (const auto &left : fabric_holes)
+        for (const auto &right : fabric_holes) {
+            const bool both_reach_the_same_edge =
+                    (left.north < 0 && right.north < 0) || (left.south < 0 && right.south < 0);
+            const bool side_by_side = left.east >= 0 && right.west >= 0 && left.x1 < right.x0;
+            const bool could_close_a_strip = both_reach_the_same_edge && side_by_side;
+            if (!could_close_a_strip)
+                continue;
+            int columns_between = 0;
+            for (int x = left.x1 + 1; x < right.x0; x++)
+                columns_between += column_counts.at(x) ? 1 : 0;
+            const bool strip_is_narrow = columns_between >= 1 && columns_between <= 2;
+            if (!strip_is_narrow)
+                continue;
+            if (dead_end_tile.empty())
+                dead_end_tile.assign(width * height, false);
+            const int y0 = std::max(left.y0, right.y0), y1 = std::min(left.y1, right.y1);
+            for (int y = y0; y <= y1; y++)
+                for (int x = left.x1 + 1; x < right.x0; x++)
+                    dead_end_tile.at(y * width + x) = true;
+        }
 }
 
 BoundingBox XilinxImpl::getRouteBoundingBox(WireId src, WireId dst) const
