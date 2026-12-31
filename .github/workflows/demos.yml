@@ -688,12 +688,13 @@ jobs:
           # a window of W cells: a congestion scale with one knob, failing in
           # minutes the way the large SoCs fail in hours.  Vivado routes W=64
           # and W=256 in about two minutes with no tile over RUDY demand 300,
-          # and W=1024 in 30 minutes; nextpnr routes W=64 and leaves 15% and
-          # 67% of the cells of W=256 and W=1024 in tiles over 300, and their
-          # routes do not converge.  Those two are placed only, and the
+          # and W=1024 in 30 minutes; nextpnr routes W=64 and leaves 4% and
+          # 56% of the cells of W=256 and W=1024 in tiles over 300, and W=256
+          # does not route in 90 minutes.  Those two are placed only, and the
           # place-metrics congestion figures are held under a ceiling a little
-          # above today's, with Vivado's printed beside them as the target.
-          # Lower the ceilings as the placer improves.  See its README.
+          # above today's worst of three seeds, with Vivado's printed beside
+          # them as the target.  Lower the ceilings as the placer improves.
+          # See its README.
           - name: random-graph-w64
             tier: stretch
             source: congestion
@@ -705,7 +706,7 @@ jobs:
             die: xc7a50t
             timeout: 90
             fom_hot_max: 1.0
-            fom_over250_max: 1.0
+            fom_over250_max: 1.5
             ref_hot: 0.0
             ref_over250: 0.0
 
@@ -720,8 +721,8 @@ jobs:
             die: xc7a50t
             timeout: 60
             place_only: true
-            fom_hot_max: 18
-            fom_over250_max: 25
+            fom_hot_max: 5
+            fom_over250_max: 6
             ref_hot: 0.0
             ref_over250: 0.0
 
@@ -736,8 +737,8 @@ jobs:
             die: xc7a50t
             timeout: 60
             place_only: true
-            fom_hot_max: 72
-            fom_over250_max: 110
+            fom_hot_max: 60
+            fom_over250_max: 80
             ref_hot: 30.6
             ref_over250: 33.7
 
@@ -1208,8 +1209,11 @@ jobs:
 
       # ---------------- source: congestion (stretch) ----------------
 
-      # The random-graph congestion scale.  Placed with the gate's flags and
-      # -o place-metrics, whose "fom:" line carries the congestion figures;
+      # The random-graph congestion scale.  Placed with the gate's flags, the
+      # congestion spreading that the dense entries use, and -o place-metrics,
+      # whose "fom:" line carries the congestion figures.  Without the
+      # spreading those figures change with the seed more than any ceiling
+      # can hold, and W=64 does not route with every seed;
       # an entry with place_only stops there (its route does not converge
       # today), the others are routed and assembled like any netlist entry.
       - name: Place and route (congestion)
@@ -1229,7 +1233,8 @@ jobs:
             -o xdc="$EX/${{ matrix.xdc }}" \
             --json "${{ matrix.name }}.json" \
             -o place-metrics=fom.txt --threads 4 \
-            --timing-allow-fail $outputs $PNR_PLACER_FLAGS 2>&1 | tee pnr.log
+            --timing-allow-fail $outputs $PNR_PLACER_FLAGS \
+            --placer-heap-congestion-spread 2>&1 | tee pnr.log
           grep -E "Max frequency|place-metrics:" pnr.log | tail -4 || true
 
       # Congestion against a ceiling.  The ceilings sit a little above what

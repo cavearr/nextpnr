@@ -39,29 +39,35 @@ synthgui's `scripts/placement_fom.py`:
 | 16384 | 6 h 12 | 19,044 | -9.729 ns | 356.2 | 81.3 % |
 
 Routability falls off between W = 1024 and 4096 for Vivado.  nextpnr
-(HeAP, `--placer-heap-timingweight 60`, the gate default) is well behind it,
-measured by `-o place-metrics` (section 5 and the `fom:` line):
+(HeAP, `--placer-heap-timingweight 60`, the gate default, and
+`--placer-heap-congestion-spread`, which the dense entries of the gate use) is
+well behind it, measured by `-o place-metrics` (section 5 and the `fom:` line)
+with three seeds, four at W = 64:
 
 | W | HeAP placement | RUDY overflow over 250 | cells in tiles over 300 | router2 |
 |---|---|---|---|---|
-| 64 | 19 min | 0.16 | 0.0 % | routes, 151 passes, 94.3 MHz |
-| 256 | 9 min | 20.8 | 14.8 % | 60k wires overused at pass 6 |
-| 1024 | 9 min | 97.8 | 66.8 % | 121k wires overused at pass 1 |
+| 64 | 8 to 10 min | 0.4 to 1.3 | 0.1 to 0.7 % | routes, 15 to 17 passes, 79.8 to 86.4 MHz |
+| 256 | 9 to 10 min | 4.1 to 5.0 | 3.5 to 3.7 % | 3k to 14k wires overused after 90 min |
+| 1024 | 7 to 8 min | 75.6 to 76.0 | 56.1 to 56.5 % | not tried |
 
-(24-thread desktop, `--threads 4`; nextpnr's figures count packed cells, which
-reads about 16% above the netlist count `placement_fom.py` uses.)
+(`--threads 4`; nextpnr's figures count packed cells, which reads about 16%
+above the netlist count `placement_fom.py` uses.)
 
-At W = 256 Vivado leaves no tile over 300 and nextpnr puts 15% of its cells in
+Without the spreading, five seeds put 0 to 2.5 %, 19 to 23 % and 66 to 71 % of
+the cells in tiles over 300, and three seeds of W = 64 did not route in 90
+minutes.
+
+At W = 256 Vivado leaves no tile over 300 and nextpnr puts 4% of its cells in
 one; that gap is what this entry is here to close.
 
 ## The gate entries
 
 - `random-graph-w64`: placed and routed, the FASM assembled.  It routes;
   the share of cells in tiles over 300 must stay under 1%.
-- `random-graph-w256`, `random-graph-w1024`: placed only (`--no-route`; their
-  routes do not converge today).  The `fom:` line is checked against a ceiling
-  a little above today's value, so a placer change that makes congestion worse
-  fails, and Vivado's figure is printed beside it as the target.  Lower the
-  ceilings as the placer improves.
+- `random-graph-w256`, `random-graph-w1024`: placed only (`--no-route`; W = 256
+  does not route in 90 minutes today).  The `fom:` line is checked against a
+  ceiling a little above today's worst of three seeds, so a placer change that
+  makes congestion worse fails, and Vivado's figure is printed beside it as the
+  target.  Lower the ceilings as the placer improves.
 
 All three are stretch entries: non-blocking, reported.
