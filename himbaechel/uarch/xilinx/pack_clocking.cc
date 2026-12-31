@@ -1304,13 +1304,21 @@ void XilinxPacker::generate_constraints()
         return constr;
     };
 
+    // A BUFGCTRL with two clocks passes one of them at a time, and its output has to work at the faster one. The second
+    // input can get its clock after the output got the first one's: a shorter period then replaces it, here and in what
+    // is derived from it. A constraint of the user stays as it is.
+    auto gets_faster = [&](const NetInfo *to, delay_t period) {
+        const delay_t old_period = to->clkconstr->period.minDelay();
+        return !user_constrained.count(to->name) && period < old_period && !equals_epsilon(period, old_period);
+    };
+
     auto set_constraint = [&](CellInfo *ci, IdString port, std::unique_ptr<ClockConstraint> constr) {
         if (!ci->ports.count(port))
             return;
         NetInfo *to = ci->ports.at(port).net;
         if (to == nullptr)
             return;
-        if (to->clkconstr != nullptr) {
+        if (to->clkconstr != nullptr && !gets_faster(to, constr->period.minDelay())) {
             if (!equals_epsilon_constr(*to->clkconstr, *constr) && user_constrained.count(to->name))
                 log_warning("    Overriding derived constraint of %.1f MHz on net %s with user-specified constraint of "
                             "%.1f MHz.\n",
@@ -1329,7 +1337,7 @@ void XilinxPacker::generate_constraints()
         NetInfo *from = ci->ports.at(fromPort).net, *to = ci->ports.at(toPort).net;
         if (from == nullptr || from->clkconstr == nullptr || to == nullptr)
             return;
-        if (to->clkconstr != nullptr) {
+        if (to->clkconstr != nullptr && !gets_faster(to, delay_t(from->clkconstr->period.minDelay() / ratio))) {
             if (!equals_epsilon(to->clkconstr->period.minDelay(),
                                 delay_t(from->clkconstr->period.minDelay() / ratio)) &&
                 user_constrained.count(to->name))
@@ -1349,6 +1357,25 @@ void XilinxPacker::generate_constraints()
         changed_nets.insert(to->name);
     };
 
+    // Does the clock on this input come from the output of the same cell? Its period then follows from the output's,
+    // and taking it back could shorten both without end.
+    auto is_fed_by_itself = [&](const CellInfo *ci, IdString port) {
+        pool<IdString> seen;
+        std::vector<const NetInfo *> to_visit{ci->getPort(port)};
+        while (!to_visit.empty()) {
+            const NetInfo *net = to_visit.back();
+            to_visit.pop_back();
+            const bool is_new = net != nullptr && net->driver.cell != nullptr && seen.insert(net->name).second;
+            if (!is_new)
+                continue;
+            if (net->driver.cell == ci)
+                return true;
+            for (IdString input : {id_CLKIN1, id_I0, id_I1, id_I, id_PAD})
+                to_visit.push_back(net->driver.cell->getPort(input));
+        }
+        return false;
+    };
+
     // Run in a loop while constraints are changing to deal with dependencies
     // Iteration limit avoids hanging in crazy loopback situation (self-fed PLLs or dividers, etc)
     int iter = 0;
@@ -1365,8 +1392,13 @@ void XilinxPacker::generate_constraints()
         for (auto cell : changed_cells) {
             CellInfo *ci = ctx->cells.at(cell).get();
             if (ci->type == id_BUFGCTRL) {
-                copy_constraint(ci, id_I0, id_O, 1);
-                copy_constraint(ci, id_I1, id_O, 1);
+                for (IdString input : {id_I0, id_I1}) {
+                    const NetInfo *out = ci->getPort(id_O);
+                    const bool has_a_clock = out != nullptr && out->clkconstr != nullptr;
+                    if (has_a_clock && is_fed_by_itself(ci, input))
+                        continue;
+                    copy_constraint(ci, input, id_O, 1);
+                }
             } else if (ci->type.in(id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
                 copy_constraint(ci, id_I, id_O, 1);
             } else if (ci->type == id_BUFR_BUFR) {
@@ -1500,12 +1532,39 @@ void XilinxPacker::generate_constraints()
         }
     }
 
+    const pool<IdString> untimed = untimed_clock_nets(ctx);
+
+    // A BUFGCTRL with a clock on one input and an unconstrained net on the other is timed at the first only. The
+    // warning below does not see it: the output has a constraint, and the forgotten clock may drive nothing else.
+    for (auto &cell : ctx->cells) {
+        const CellInfo *ci = cell.second.get();
+        if (ci->type != id_BUFGCTRL)
+            continue;
+        const NetInfo *out = ci->getPort(id_O);
+        const bool output_is_derived =
+                out != nullptr && out->clkconstr != nullptr && !user_constrained.count(out->name);
+        if (!output_is_derived)
+            continue;
+        for (IdString input : {id_I0, id_I1}) {
+            const NetInfo *in = ci->getPort(input);
+            if (in == nullptr || in->clkconstr != nullptr || untimed.count(in->name))
+                continue;
+            const bool is_constant = in->driver.cell != nullptr &&
+                                     in->driver.cell->type.in(id_GND, id_VCC, id_PSEUDO_GND, id_PSEUDO_VCC);
+            if (is_constant)
+                continue;
+            log_warning("Clock net '%s' on input %s of BUFGCTRL '%s' has no timing constraint; the output is timed at "
+                        "%.1f MHz, from the other input.\n",
+                        in->name.c_str(ctx), input.c_str(ctx), ci->name.c_str(ctx),
+                        MHz(out->clkconstr->period.minDelay()));
+        }
+    }
+
     // A clock with no constraint is timed at the default target and the
     // report says PASS at that frequency. Say so, once per net, while the
     // flip-flops still carry their clock on port C (pack_ffs runs later).
     // A clock marked untimed_clock is left out of the warning, and one line names them all.
     const float target_mhz = ctx->setting<float>("target_freq") / 1e6f;
-    const pool<IdString> untimed = untimed_clock_nets(ctx);
     std::vector<std::string> untimed_names;
     pool<IdString> warned;
     for (auto &cell : ctx->cells) {
