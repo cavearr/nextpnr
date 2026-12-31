@@ -34,6 +34,8 @@ netlist needs no compiler.  15.2 MB raw, 0.96 MB gzipped.
 
 - Build id 0x50a70f02, `-GCLK_HZ=50000000`, boot monitor `boot_sonata.hex`;
   legend64 sources at its sonata-openflow-h work (1466305).
+- Licence: legend64 is Apache-2.0 (its repository).  The SPI engine of the
+  Ethernet port has the ports of lowRISC's `spi_core`, Apache-2.0 too.
 - Netlist sha256 `c1f27fbcae2b15e633d7e3258464fa5c5b0ccafccef7401b4a6fe270fc75438d`
   (before gzip); the boot ROM's `INIT` words were checked byte for byte
   against the hex file.
@@ -42,10 +44,9 @@ netlist needs no compiler.  15.2 MB raw, 0.96 MB gzipped.
 
 ## Why it is in the gate, and why with the static placer
 
-It is the gate's one entry placed by `--placer static`, so the static
-placer's window legaliser and detailed optimiser (`-o static-legaliser`,
-`-o static-refine`) are exercised on a full SoC with LUT RAM, carry chains,
-MUXF7 trees, DSPs and block RAM, at 73 % of the part's block RAM.
+It is the gate's one entry placed by `--placer static`: a full SoC with LUT
+RAM, carry chains, MUXF7 trees, DSPs and block RAM, at 73 % of the part's
+block RAM.
 
 HeAP is not an option for this netlist on a hosted runner.  With HeAP and
 the board build's flags (`--placer-heap-timingweight 100
@@ -59,62 +60,31 @@ placement routes in a few minutes.
 
 **The netlist is proved on a board; the CI placement is not.**  Bitstreams
 placed and routed from this netlist have run on a Sonata at 50 MHz
-(self-test, DHCP lease, the photo frame on the LCD, Linux): a HeAP build
-(in flash slot 3) and static-placer builds (`-o static-legaliser=window
--o static-refine=dp+sa`, seed 2) made against a chipdb with a generator
-option that is not in this tree.  Against the chipdb this tree generates,
-the same static flags give a FASM feature-for-feature identical to the
-local reference run's (43.56 MHz for `clk`), but that bitstream, and the
-`dp`-only placement the CI entry uses, have not been loaded on a board.
-The entry is a completion and Fmax check, like the other stretch entries.
-
-The margin is thin, which is the other reason the entry is here.  Taken
-through Vivado's timer (json2dcp), a HeAP route of this netlist that reported
-48.87 MHz has a worst register endpoint of 34.84 ns at the slow corner,
-against a 20 ns period: it works because a part at room temperature is 1.7
-to 1.9 times faster than the slow corner.  So nextpnr's Fmax for this design
-is a measurement worth watching, not a pass/fail line, and the entry runs
-with `--timing-allow-fail` like every netlist entry.
+(self-test, DHCP lease, the photo frame on the LCD, Linux), with HeAP and
+with the static placer, built with options that are not in this tree.  The
+placement the CI entry makes has not been loaded on a board.  The entry is a
+completion and Fmax check, like the other stretch entries: `clk` is asked
+for 50 MHz, nextpnr reports less, and the entry runs with
+`--timing-allow-fail` like every netlist entry.
 
 ## What the CI entry runs
 
-    --threads 4 --placer static -o static-legaliser=window -o static-refine=dp
+    --threads 4 --placer static --seed 2
 
 plus what the workflow step passes to every netlist entry (`--router router2
---timing-allow-fail -o hold-fix`).  The flags are the fastest of a small
-sweep, measured locally with exactly the workflow step's command (4 threads
-pinned to 4 cores; same chipdb as CI, prjxray-db b12466df):
+--timing-allow-fail -o hold-fix`).  Five seeds with that command:
 
-| static-refine | router2-cong-mult | seed | wall | peak RSS | router2 | iterations | `clk` Fmax |
-|---|---|---|---|---|---|---|---|
-| dp+sa | 1.0 | 2 | 503 s | 1.23 GiB | 248 s | 77 | 43.56 MHz |
-| dp | 1.0 | 2 | 376 s | 1.22 GiB | 230 s | 46 | 38.19 MHz |
-| dp | 1.0 | 1 | 326 s | 1.21 GiB | 176 s | 49 | 37.54 MHz |
-| **dp** | **2.0 (default)** | **2** | **353 s** | **1.21 GiB** | **206 s** | **71** | **38.88 MHz** |
-| dp | 2.0 (default) | 1 | 271 s | 1.20 GiB | 132 s | 34 | 36.88 MHz |
-| none | 2.0 (default) | 2 | 505 s | 1.23 GiB | 411 s | 95 | 37.57 MHz |
+| seed | router2 iterations | `clk` Fmax |
+|---|---|---|
+| 1 | 136 | 34.13 MHz |
+| **2** | **21** | **33.39 MHz** |
+| 3 | 45 | 34.35 MHz |
+| 4 | 42 | 33.82 MHz |
+| 5 | 25 | 32.02 MHz |
 
-All routed to zero overuse.  `dp+sa` spends about 100 s more in simulated
-annealing than `dp` alone, for a better `clk` (43.56 against about 38.5
-MHz); with no refinement the legalised placement takes router2 twice as
-long.  `--router2-cong-mult 1.0`, which the HeAP flow needed, is slower
-here on two seeds out of two, so the entry takes router2's default.  The
-whole job (nextpnr and chipdb build, prjxray tools, P&R, bitstream) took
-713 s locally, 404 s of it P&R.
-
-Dropped from the board build's command line, because they change nothing
-here:
-
-- `--placer-heap-timingweight 100 --placer-heap-congestion-spread`: HeAP
-  options, unread by the static placer.
-- `-o clock-tree=on -o bram-place=on`: the defaults, and both do nothing on
-  xc7a50t, which has no measured clock delays.
-- `-o hold-fix=8`: eight passes is the default, and the step already passes
-  `-o hold-fix`.
-- `NPNR_SEED_DELAY=0`: the join rule is off by default.
-
-A run with and without all of these gives the same FASM, feature for
-feature.
+All five route to zero overuse, with 1.2 GiB of memory.  The entry takes the
+seed that needs the fewest iterations.  With it, place and route takes 11
+minutes on 4 cores and the bitstream half a minute.
 
 ## Regenerating
 
