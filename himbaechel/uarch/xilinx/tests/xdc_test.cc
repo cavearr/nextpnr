@@ -986,6 +986,22 @@ class XilinxClockMuxTest : public XilinxUntimedClockTest
     {
         parse("create_clock -period 8.000 [get_nets fast]\ncreate_clock -period 40.000 [get_nets slow]\n");
     }
+    // a PLL that makes a clock of twice the frequency
+    void double_the_clock(NetInfo *in, NetInfo *out, const std::string &name = "pll")
+    {
+        NetInfo *feedback = net((name + "_feedback").c_str());
+        CellInfo *pll = ctx->createCell(ctx->id(name), id_PLLE2_ADV_PLLE2_ADV);
+        pll->addInput(id_CLKIN1);
+        pll->addInput(id_CLKFBIN);
+        pll->addOutput(ctx->id("CLKFBOUT"));
+        pll->addOutput(ctx->id("CLKOUT0"));
+        pll->connectPort(id_CLKIN1, in);
+        pll->connectPort(ctx->id("CLKFBOUT"), feedback);
+        pll->connectPort(id_CLKFBIN, feedback);
+        pll->connectPort(ctx->id("CLKOUT0"), out);
+        pll->params[id_CLKFBOUT_MULT] = Property(40);
+        pll->params[ctx->id("CLKOUT0_DIVIDE")] = Property(20);
+    }
     delay_t period(const NetInfo *ni) { return ni->clkconstr ? ni->clkconstr->period.minDelay() : 0; }
     bool warns_about_input(const char *name)
     {
@@ -1030,23 +1046,51 @@ TEST_F(XilinxClockMuxTest, a_constraint_on_the_output_wins)
 // The clock on I1 is made from the output: it must not shorten the period of the output again and again
 TEST_F(XilinxClockMuxTest, a_clock_made_from_the_output_does_not_come_back)
 {
-    NetInfo *doubled = net("doubled"), *feedback = net("feedback");
+    NetInfo *doubled = net("doubled");
     NetInfo *mux = bufgctrl("mux", slow, doubled);
-    CellInfo *pll = ctx->createCell(ctx->id("pll"), id_PLLE2_ADV_PLLE2_ADV);
-    pll->addInput(id_CLKIN1);
-    pll->addInput(id_CLKFBIN);
-    pll->addOutput(ctx->id("CLKFBOUT"));
-    pll->addOutput(ctx->id("CLKOUT0"));
-    pll->connectPort(id_CLKIN1, mux);
-    pll->connectPort(ctx->id("CLKFBOUT"), feedback);
-    pll->connectPort(id_CLKFBIN, feedback);
-    pll->connectPort(ctx->id("CLKOUT0"), doubled);
-    pll->params[id_CLKFBOUT_MULT] = Property(40);
-    pll->params[ctx->id("CLKOUT0_DIVIDE")] = Property(20);
+    double_the_clock(mux, doubled);
     constrain_both();
     derive();
     EXPECT_EQ(period(mux), 40000);
     EXPECT_EQ(period(doubled), 20000);
+}
+
+// The same loop, but a second mux adds a clock of its own to it. That one counts, also when the clock made from the
+// output is the shorter of the two at the second mux
+TEST_F(XilinxClockMuxTest, a_clock_that_joins_the_loop_counts)
+{
+    std::vector<NetInfo *> muxes, doubled_nets;
+    for (int other_period : {8000, 30000}) {
+        const std::string n = std::to_string(other_period);
+        NetInfo *other = net(("other" + n).c_str()), *doubled = net(("doubled" + n).c_str());
+        CellInfo *second = ctx->createCell(ctx->id("second" + n), id_BUFGCTRL);
+        NetInfo *joined = net(("joined" + n).c_str());
+        second->addInput(id_I0);
+        second->addInput(id_I1);
+        second->addOutput(id_O);
+        second->connectPort(id_I0, doubled);
+        second->connectPort(id_I1, other);
+        second->connectPort(id_O, joined);
+        NetInfo *mux = bufgctrl(("mux" + n).c_str(), slow, joined);
+        double_the_clock(mux, doubled, "pll" + n);
+        parse(stringf("create_clock -period %d.000 [get_nets other%d]\n", other_period / 1000, other_period));
+        muxes.push_back(mux);
+        doubled_nets.push_back(doubled);
+    }
+    constrain_both();
+    derive();
+    EXPECT_EQ(period(muxes.at(0)), 8000);
+    EXPECT_EQ(period(doubled_nets.at(0)), 4000);
+    EXPECT_EQ(period(muxes.at(1)), 30000);
+    EXPECT_EQ(period(doubled_nets.at(1)), 15000);
+}
+
+TEST_F(XilinxClockMuxTest, a_slightly_faster_clock_counts)
+{
+    NetInfo *mux = bufgctrl("mux", net("a"), net("b"));
+    parse("create_clock -period 8.000 [get_nets a]\ncreate_clock -period 7.995 [get_nets b]\n");
+    derive();
+    EXPECT_EQ(period(mux), 7995);
 }
 
 TEST_F(XilinxClockMuxTest, an_input_with_no_constraint_is_named)
@@ -1070,4 +1114,18 @@ TEST_F(XilinxClockMuxTest, a_plain_bufg_and_an_input_marked_untimed_clock_give_n
     derive();
     EXPECT_FALSE(warns_about_input("ring"));
     EXPECT_FALSE(warns_about_input("fast"));
+}
+
+// The constraint on the output says what to time it at, as for a BUFG
+TEST_F(XilinxClockMuxTest, a_constraint_on_the_output_and_a_constant_input_give_no_warning)
+{
+    NetInfo *forgotten = net("forgotten"), *constant = net("constant");
+    constant->constant_value = id_GND;
+    bufgctrl("mux", fast, forgotten);
+    bufgctrl("tied", fast, constant);
+    constrain_both();
+    parse("create_clock -period 20.000 [get_nets mux_o]\n");
+    derive();
+    EXPECT_FALSE(warns_about_input("forgotten"));
+    EXPECT_FALSE(warns_about_input("constant"));
 }
