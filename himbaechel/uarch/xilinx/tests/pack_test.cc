@@ -2047,6 +2047,8 @@ static int di_lut_count(Context *ctx)
 
 TEST_F(XilinxPackTest, carry_di_from_fabric_takes_the_bypass_pin)
 {
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("on")), false)));
     XC7Packer p(ctx, xil);
     p.pack_constants();
     NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
@@ -2078,6 +2080,8 @@ TEST_F(XilinxPackTest, carry_di_from_fabric_takes_the_bypass_pin)
 // the bypass pin and needed no LUT input: one LUT wasted, and one more LUT delay on S.
 TEST_F(XilinxPackTest, carry_s_lut5_keeps_its_place_when_the_di_takes_the_bypass_pin)
 {
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("on")), false)));
     XC7Packer p(ctx, xil);
     p.pack_constants();
     NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
@@ -2111,6 +2115,8 @@ TEST_F(XilinxPackTest, carry_s_lut5_keeps_its_place_when_the_di_takes_the_bypass
 TEST_F(XilinxPackTest, carry_di_from_a_single_load_lut_packs_the_lut)
 {
     // A LUT whose only load is DI goes into the position's 5LUT as before
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("on")), false)));
     XC7Packer p(ctx, xil);
     p.pack_constants();
     NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
@@ -2137,6 +2143,8 @@ TEST_F(XilinxPackTest, carry_di_from_a_single_load_lut_packs_the_lut)
 TEST_F(XilinxPackTest, carry_di0_keeps_a_lut_when_cyinit_has_the_pin)
 {
     // CYINIT from the fabric takes position 0's bypass pin, so DI[0] cannot
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("on")), false)));
     XC7Packer p(ctx, xil);
     p.pack_constants();
     NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
@@ -2151,10 +2159,8 @@ TEST_F(XilinxPackTest, carry_di0_keeps_a_lut_when_cyinit_has_the_pin)
     EXPECT_EQ(di_lut_count(ctx), 4);
 }
 
-TEST_F(XilinxPackTest, carry_di_bypass_can_be_switched_off)
+TEST_F(XilinxPackTest, carry_di_bypass_is_off_unless_asked_for)
 {
-    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
-                                            po::variable_value(boost::any(std::string("off")), false)));
     XC7Packer p(ctx, xil);
     p.pack_constants();
     NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();

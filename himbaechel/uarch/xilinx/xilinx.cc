@@ -88,7 +88,9 @@ po::options_description XilinxImpl::getUArchOptions()
                            "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
                            "group of sinks, where that saves enough wire (replicate.cc; off by default)");
     specific.add_options()("carry-di-bypass", po::value<std::string>(),
-                           "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
+                           "on: feed a carry DI input through the slice's AX to DX input where it is free, instead of "
+                           "through a buffer in the 5LUT: fewer LUTs, harder to route when the part is full (off by "
+                           "default)");
     specific.add_options()("ff-routethru", po::value<std::string>(),
                            "off: placement does not count on feeding a main flip-flop through an idle LUT beside a "
                            "bypass-fed 5FF");
