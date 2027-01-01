@@ -87,6 +87,13 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("replicate", po::value<std::string>(),
                            "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
                            "group of sinks, where that saves enough wire (replicate.cc; off by default)");
+    specific.add_options()("carry-di-bypass", po::value<std::string>(),
+                           "on: feed a carry DI input through the slice's AX to DX input where it is free, instead of "
+                           "through a buffer in the 5LUT: fewer LUTs, harder to route when the part is full (off by "
+                           "default)");
+    specific.add_options()("ff-routethru", po::value<std::string>(),
+                           "off: placement does not count on feeding a main flip-flop through an idle LUT beside a "
+                           "bypass-fed 5FF");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -296,6 +303,29 @@ void XilinxImpl::init(Context *ctx)
     init_pr_window();
     init_pcie_input_delay();
     find_fabric_holes();
+    // The tile types with LUT route-through pips into the flip-flop mux (bit 0 of pip_config)
+    for (int t = 0; t < ctx->chip_info->tile_types.ssize(); t++) {
+        const auto &tt = ctx->chip_info->tile_types[t];
+        for (int p = 0; p < tt.pips.ssize(); p++) {
+            const auto &pd = tt.pips[p];
+            const auto &xd = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+            const bool is_ff_mux_routethru = pd.flags == PIP_LUT_ROUTETHRU && (xd.pip_config & 1);
+            if (is_ff_mux_routethru) {
+                ff_routethru_tile_types.insert(IdString(tt.type_name));
+                break;
+            }
+        }
+    }
+    ff_routethru_pips = !ff_routethru_tile_types.empty();
+    // -o ff-routethru=off: the slice model no longer counts on feeding a main flip-flop through an idle LUT
+    // beside a bypass-fed 5FF.  The route-through pips stay in the graph (fabric buffering), so the router may
+    // still reach a flip-flop mux through a LUT nothing occupies, which is a legal configuration.
+    const bool ff_routethru_off =
+            ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off";
+    if (ff_routethru_off) {
+        ff_routethru_pips = false;
+        ff_routethru_tile_types.clear();
+    }
 }
 
 void XilinxImpl::index_fabric_to_io_clock()
@@ -920,11 +950,9 @@ bool XilinxImpl::is_pip_unavail(PipId pip) const
             return true;
     } else if (pip_type == PIP_LUT_ROUTETHRU) {
         int eight = (extra_data.pip_config >> 8) & 0xF;
-        int dest = (extra_data.pip_config & 0x1);
+        // Bit 0 of pip_config: the pip ends at the flip-flop mux rather than the slice output pin; same LUT either way
         if (eight == 0)
             return true; // FIXME: conflict with ground
-        if (dest & 0x1)
-            return true; // FIXME: routethru to MUX
         const auto &lts = tile_status[pip.tile].lts;
         if (!lts)
             return false;
@@ -2425,6 +2453,15 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
+            // DI inputs on the bypass pin (pack_carry): the pin is then this
+            // net's for the whole position
+            const IdString id_di_bypass = existing_id(ctx, "DI_BYPASS");
+            const int di_bypass = id_di_bypass == IdString() ? 0 : int_or_default(ci->params, id_di_bypass, 0);
+            for (int i = 0; i < 4; i++) {
+                const bool di_on_bypass_pin = di_bypass & (1 << i);
+                if (di_on_bypass_pin)
+                    ct.carry.x_sigs[i] = ci->getPort(ctx->idf("DI%d", i)); // the bel pin name by now
+            }
         } else if (ci->type == id_RAMB18E1_RAMB18E1 || ci->type == id_RAMB36E1_RAMB36E1) {
             bool read_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
                               int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 36) ||
