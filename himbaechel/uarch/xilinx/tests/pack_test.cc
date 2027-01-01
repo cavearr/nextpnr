@@ -949,6 +949,27 @@ TEST_F(XilinxRam32Test, four_ram32x2s_share_a_slice)
     expect_valid_in_one_slice(8);
 }
 
+// pack_dram() ties a low address input high, which routes better, and moves the contents to where they are then read
+TEST_F(XilinxRam32Test, a_ram32x2s_with_an_address_bit_low_moves_both_contents)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    CellInfo *ram = ram32("ram", id_RAM32X2S, {"D0", "D1"}, {"O0", "O1"});
+    ram->params[ctx->id("INIT_00")] = Property(0x12345678, 32);
+    ram->params[ctx->id("INIT_01")] = Property(0x0000cafe, 32);
+    ram->disconnectPort(ctx->id("A4"));
+    ram->connectPort(ctx->id("A4"), ctx->nets.at(ctx->id("$PACKER_GND_NET")).get());
+    p.pack_dram();
+    const NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+    auto expect_contents = [&](const std::string &name, int64_t init) {
+        const CellInfo *lut = ctx->cells.at(ctx->id(name)).get();
+        EXPECT_EQ(lut->getPort(id_A5), vcc) << name;
+        EXPECT_EQ(lut->params.at(id_INIT).as_bits(), Property(init, 32).as_bits()) << name;
+    };
+    expect_contents("ram/RAM32X1S0/SP", 0x56785678);
+    expect_contents("ram/RAM32X1S1/SP", 0xcafecafe);
+}
+
 class XilinxPackTestK325t : public ::testing::Test
 {
   protected:

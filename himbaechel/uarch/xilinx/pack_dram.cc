@@ -233,8 +233,16 @@ void XilinxPacker::pack_dram()
             if (raport != IdString())
                 ci->connectPort(raport, ctx->nets[ctx->id("$PACKER_VCC_NET")].get());
             ++inverted_ports;
-            if (ci->params.count(id_INIT)) {
-                Property &init = ci->params[id_INIT];
+            // A RAM32X2S has the contents of each of its bits in a parameter of its own
+            std::vector<IdString> init_params = {id_INIT};
+            const bool has_an_init_per_bit = ci->type == id_RAM32X2S;
+            if (has_an_init_per_bit)
+                init_params = {ctx->id("INIT_00"), ctx->id("INIT_01")};
+            for (IdString init_param : init_params) {
+                const bool starts_undefined = !ci->params.count(init_param);
+                if (starts_undefined)
+                    continue;
+                Property &init = ci->params[init_param];
                 for (int j = 0; j < int(init.str.size()); j++) {
                     if (j & (1 << i))
                         init.str[j] = init.str[j & ~(1 << i)];
