@@ -2251,3 +2251,22 @@ TEST_F(XilinxDramLeafTest, a_memory_deeper_than_64_is_an_error)
         EXPECT_THROW(pack_luts(), log_execution_error_exception);
     }
 }
+
+// The same memory that writes on the falling edge
+TEST_F(XilinxDramLeafTest, a_falling_edge_cell_inverts_its_clock)
+{
+    CellInfo *cell = ctx->createCell(ctx->id("a"), ctx->id("RAM64X1S_1"));
+    for (int i = 0; i < 6; i++)
+        connect(cell, "A" + std::to_string(i), "w" + std::to_string(i));
+    connect(cell, "WCLK", "clk");
+    connect(cell, "WE", "we");
+    connect(cell, "D", "d");
+    cell->addOutput(id_O);
+    cell->connectPort(id_O, ctx->createNet(ctx->id("a_o")));
+    EXPECT_EQ(pack_luts().size(), 1u);
+    for (auto &c : ctx->cells) {
+        const bool is_lut_ram = c.second->type == id_SLICE_LUTX;
+        if (is_lut_ram)
+            EXPECT_EQ(int_or_default(c.second->params, id_IS_WCLK_INVERTED, 0), 1);
+    }
+}

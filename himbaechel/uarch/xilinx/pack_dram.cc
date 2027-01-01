@@ -248,11 +248,29 @@ pool<IdString> XilinxPacker::convert_dram_leaf_cells()
     return read_at_write_address;
 }
 
+// The cells that write on the falling edge: the same memory without the _1, with its clock inverted
+static void convert_falling_edge_dram(Context *ctx)
+{
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        // Compared as text, as in convert_dram_leaf_cells()
+        const std::string &type = ci->type.str(ctx);
+        const bool writes_on_falling_edge = type == "RAM32X1S_1" || type == "RAM32X1D_1" || type == "RAM64X1S_1" ||
+                                            type == "RAM64X1D_1" || type == "RAM128X1S_1";
+        if (!writes_on_falling_edge)
+            continue;
+        ci->type = ctx->id(type.substr(0, type.size() - 2));
+        const bool is_inverted_twice = bool_or_default(ci->params, id_IS_WCLK_INVERTED);
+        ci->params[id_IS_WCLK_INVERTED] = Property(is_inverted_twice ? 0 : 1, 1);
+    }
+}
+
 void XilinxPacker::pack_dram()
 {
 
     log_info("Packing DRAM..\n");
     const pool<IdString> read_at_write_address = convert_dram_leaf_cells();
+    convert_falling_edge_dram(ctx);
 
     dict<DRAMControlSet, std::vector<CellInfo *>> dram_groups;
     dict<IdString, DRAMType> dram_types;
