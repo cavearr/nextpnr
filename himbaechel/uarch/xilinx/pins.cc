@@ -325,6 +325,15 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
     tied_pins[id_OSERDESE2][id_OCE] = true;
     tied_pins[id_OSERDESE2][id_TCE] = true;
 
+    // ISERDESE2 inputs left open, tied low as Vivado ties them. With nothing
+    // routed, BITSLIP's IMUX reads VCC (its default pip) and the cell slips on
+    // every CLKDIV cycle; RST comes through a CTRL wire, which has no default.
+    // The inputs Vivado ties high (CE1, CE2, DYNCLKSEL, DYNCLKDIVSEL) already
+    // read VCC through their IMUX default. BITSLIP is a port name the chipdb
+    // already carries, so naming it here interns no new id.
+    tied_pins[id_ISERDESE2][ctx->id("BITSLIP")] = false;
+    tied_pins[id_ISERDESE2][id_RST] = false;
+
     tied_pins[id_IDELAYE2][id_REGRST] = false;
     tied_pins[id_IDELAYE2][id_LDPIPEEN] = false;
     tied_pins[id_IDELAYE2][id_CINVCTRL] = false;
@@ -336,8 +345,7 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
     for (int i = 0; i < 4; i++)
         tied_pins[id_IOBUFDSE3][ctx->id("OSC[" + std::to_string(i) + "]")] = false;
 
-    // PLL
-    tied_pins[id_PLLE2_ADV][id_CLKFBIN] = false;
+    // PLL. CLKFBIN is not here: an open one is the internal feedback (pack_plls).
     tied_pins[id_PLLE2_ADV][id_CLKIN1] = false;
     tied_pins[id_PLLE2_ADV][id_CLKIN2] = false;
     tied_pins[id_PLLE2_ADV][id_CLKINSEL] = true;
@@ -350,6 +358,10 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
     tied_pins[id_PLLE2_ADV][id_DWE] = false;
     tied_pins[id_PLLE2_ADV][id_PWRDWN] = false;
     tied_pins[id_PLLE2_ADV][id_RST] = false;
+
+    // Vivado ties an open CE of a shift register to GND. Left open, the slice reads it as VCC and the register shifts
+    tied_pins[id_SRL16E][id_CE] = false;
+    tied_pins[id_SRLC32E][id_CE] = false;
 
     // Misc clock buffers
     tied_pins[id_BUFGCE_DIV][id_CE] = true;
@@ -370,19 +382,20 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
 
     tied_pins[id_DSP48E1][id_CARRYIN] = false;
 
+    // Vivado ties an open CEAD, CED or CEP to VCC, and the other enables to GND
     tied_pins[id_DSP48E1][id_CEA1] = false;
     tied_pins[id_DSP48E1][id_CEA2] = false;
-    tied_pins[id_DSP48E1][id_CEAD] = false;
+    tied_pins[id_DSP48E1][id_CEAD] = true;
     tied_pins[id_DSP48E1][id_CEALUMODE] = false;
     tied_pins[id_DSP48E1][id_CEB1] = false;
     tied_pins[id_DSP48E1][id_CEB2] = false;
     tied_pins[id_DSP48E1][id_CEC] = false;
     tied_pins[id_DSP48E1][id_CECARRYIN] = false;
     tied_pins[id_DSP48E1][id_CECTRL] = false;
-    tied_pins[id_DSP48E1][id_CED] = false;
+    tied_pins[id_DSP48E1][id_CED] = true;
     tied_pins[id_DSP48E1][id_CEINMODE] = false;
     tied_pins[id_DSP48E1][id_CEM] = false;
-    tied_pins[id_DSP48E1][id_CEP] = false;
+    tied_pins[id_DSP48E1][id_CEP] = true;
     for (int i = 0; i < 30; i++)
         tied_pins[id_DSP48E1][ctx->id("A[" + std::to_string(i) + "]")] = false;
     for (int i = 0; i < 18; i++)

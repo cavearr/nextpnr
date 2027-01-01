@@ -12,7 +12,7 @@ Currently nextpnr supports:
  * NanoXplore NG-Ultra devices supported by [Project Beyond](https://github.com/YosysHQ-GmbH/prjbeyond-db)
  * Cologne Chip GateMate devices supported by [Project Peppercorn](https://github.com/YosysHQ/prjpeppercorn)
  * *(experimental)* Cyclone V devices supported by [Mistral](https://github.com/Ravenslofty/mistral)
- * *(experimental)* Lattice MachXO2 devices supported by [Project Trellis](https://github.com/YosysHQ/prjtrellis)
+ * *(experimental)* Lattice MachXO2, MachXO3 and MachXO3D devices supported by [Project Trellis](https://github.com/YosysHQ/prjtrellis)
  * *(experimental)* Xilinx 7-series devices supported by [Project X-Ray](https://github.com/F4PGA/prjxray)
  * *(experimental)* a "generic" back-end for user-defined architectures
 
@@ -192,6 +192,21 @@ cmake .. -DARCH="himbaechel" -DHIMBAECHEL_UARCH="gatemate" -DHIMBAECHEL_PEPPERCO
 make -j$(nproc)
 sudo make install
 ```
+
+#### machxo2
+
+For Lattice MachXO2, MachXO3 and MachXO3D support, install [Project Trellis](https://github.com/YosysHQ/prjtrellis) as for nextpnr-ecp5 above.
+
+```
+mkdir -p build && cd build
+cmake .. -DARCH="himbaechel" -DHIMBAECHEL_UARCH="machxo2" -DTRELLIS_INSTALL_PREFIX=/usr/local
+make -j$(nproc)
+sudo make install
+```
+
+#### xilinx
+
+For reserving a window of the fabric and loading circuits into it through `ICAPE2` at runtime, see [docs/xilinx-partial-reconfiguration.md](docs/xilinx-partial-reconfiguration.md).
 
 ### GUI
 

@@ -24,8 +24,8 @@
 // same at every sink (762 ps here) and nextpnr sees no skew at all.  The
 // silicon has plenty: on an xc7vx485t, Vivado's clock delays grow by about
 // 170 ps for each clock region row away from the BUFG's rows and 1.7 ps for
-// each tile column away from the spine, and a block RAM's clock pin is 430 ps
-// later than a flip-flop's.  On a design whose ROM block RAMs ended up at the
+// each tile column away from the spine, and a block RAM's clock pin is about
+// 60 ps later than a flip-flop's (see the rates below).  On a design whose ROM block RAMs ended up at the
 // top and bottom of the die that was the 0.4-0.9 ns which nextpnr reported as
 // met and the board did not.
 //
@@ -53,8 +53,14 @@ namespace {
 // and block RAMs in every clock region of a placed design), and the routed
 // delay nextpnr gives every global clock sink, for unrouted estimates
 const XilinxImpl::ClockTreeRates clock_tree_rates[] = {
-        // xc7vx485t-2, a VexRiscv LiteX SoC placed by Vivado 2020.1
-        {"xc7vx485t", 170, 17, 430, 762},
+        // xc7vx485t-2, a VexRiscv LiteX SoC placed by Vivado 2020.1.  The block RAM clock pin offset is Vivado's
+        // effective skew (DCD - SCD - CPR) between a flip-flop and a block RAM in one clock region, median over its
+        // sys-clock paths of a routed LiteX Linux SoC: hold FF->BRAM 61 ps (Fast) / 79 ps (Slow) against FF->FF
+        // 11 / 21 ps, setup BRAM->FF -62 / -78 ps.  It was 430, Vivado's destination clock delay difference without
+        // the common path pessimism removal: that difference is on-chip-variation pessimism (launch early, capture
+        // late on the shared clock path), which a single delay per wire does not have.  At 430 every FF->BRAM data
+        // input of a large design failed hold by ~0.25 ns and -o hold-fix could not route its buffers.
+        {"xc7vx485t", 170, 17, 60, 762},
 };
 } // namespace
 
@@ -121,8 +127,10 @@ void XilinxImpl::init_clock_tree()
     for (auto bel : ctx->getBels()) {
         const std::string type = ctx->getBelType(bel).str(ctx);
         const bool is_bufgctrl = type.rfind("BUFGCTRL", 0) == 0;
-        if (is_bufgctrl)
+        if (is_bufgctrl) {
             ct_bufg_bel_types.insert(ctx->getBelType(bel));
+            ct_bufg_tiles.insert(bel.tile);
+        }
     }
     ct_enabled = true;
     ctx->settings[ctx->id("timing/clockSkew")] = Property(1, 1);
@@ -133,6 +141,14 @@ void XilinxImpl::init_clock_tree()
 bool XilinxImpl::is_global_clock_bel(BelId bel) const
 {
     return bel != BelId() && ct_bufg_bel_types.count(ctx->getBelType(bel));
+}
+
+bool XilinxImpl::is_global_clock_at(Loc loc) const
+{
+    // The bel at a location is found by going through its tile's bels, and
+    // predictDelay runs for every arc: look only where there is a BUFGCTRL
+    const bool tile_has_a_bufg = ct_bufg_tiles.count(tile_by_xy(ctx->chip_info, loc.x, loc.y)) != 0;
+    return tile_has_a_bufg && is_global_clock_bel(ctx->getBelByLocation(loc));
 }
 
 delay_t XilinxImpl::clock_tree_delay_at(int x, int y, bool bram_clock_pin) const
@@ -228,9 +244,9 @@ bool XilinxImpl::getArcDelayOverride(const NetInfo *net_info, const PortRef &sin
     return true;
 }
 
-delay_t XilinxImpl::predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const
+delay_t XilinxImpl::predict_clock_tree_delay(Loc src_loc, Loc dst_loc) const
 {
-    const bool tree_off_or_not_global = !ct_enabled || !is_global_clock_bel(src_bel);
+    const bool tree_off_or_not_global = !ct_enabled || !is_global_clock_at(src_loc);
     if (tree_off_or_not_global)
         return -1;
     // The source's own site adds nothing: every BUFGCTRL of a 7-series die
@@ -238,7 +254,8 @@ delay_t XilinxImpl::predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const
     // from (ct_centre_y is the mean of those rows), and the regional buffers
     // (BUFH, BUFR, BUFIO) are not global clock bels, so their sinks keep the
     // routed delay.
-    return ct_rates.flat_route_ps + clock_tree_delay(dst_bel);
+    // Only the sink's tile matters, not which of its bels it is.
+    return ct_rates.flat_route_ps + clock_tree_delay(BelId(tile_by_xy(ctx->chip_info, dst_loc.x, dst_loc.y), 0));
 }
 
 NEXTPNR_NAMESPACE_END

@@ -26,6 +26,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <utility>
 #include "util.h"
 
@@ -53,6 +54,7 @@ void TimingAnalyser::setup(bool update_net_timings, bool update_histogram, bool 
     init_ports();
     get_cell_delays();
     topo_sort();
+    find_false_clock_pairs();
     setup_port_domains();
     identify_related_domains();
     run(true, update_net_timings, update_histogram, update_crit_paths);
@@ -192,6 +194,32 @@ void TimingAnalyser::get_route_delays()
     }
 }
 
+bool TimingAnalyser::get_arrival_slack(CellPortKey port, delay_t &arrival, delay_t &slack) const
+{
+    auto found = ports.find(port);
+    if (found == ports.end())
+        return false;
+    const PerPort &pd = found->second;
+    bool timed = false;
+    for (auto &pdp : pd.domain_pairs) {
+        const PerDomainPair &dp = domain_pairs.at(pdp.first);
+        // within one clock only, either edge to either edge: these are the paths the Fmax of a clock is reported
+        // for, and dp.period is their budget (half a period between opposite edges)
+        if (dp.key.launch == async_clock_id ||
+            domains.at(dp.key.launch).key.clock != domains.at(dp.key.capture).key.clock)
+            continue;
+        if (pdp.second.setup_slack == std::numeric_limits<delay_t>::max() || !pd.arrival.count(dp.key.launch))
+            continue;
+        delay_t s = dp.period.minDelay() + pdp.second.setup_slack;
+        if (!timed || s < slack) {
+            slack = s;
+            arrival = pd.arrival.at(dp.key.launch).value.maxDelay();
+            timed = true;
+        }
+    }
+    return timed;
+}
+
 void TimingAnalyser::set_route_delay(CellPortKey port, DelayPair value) { ports.at(port).route_delay = value; }
 
 void TimingAnalyser::topo_sort()
@@ -319,7 +347,10 @@ void TimingAnalyser::setup_port_domains()
             auto &pd = ports.at(port);
             for (auto &arr : pd.arrival)
                 for (auto &req : pd.required) {
-                    pd.domain_pairs[domain_pair_id(arr.first, req.first)];
+                    // a pair of clocks that is not timed has no domain pair: no slack, no criticality, no report
+                    const bool is_timed = !is_false_pair(arr.first, req.first);
+                    if (is_timed)
+                        pd.domain_pairs[domain_pair_id(arr.first, req.first)];
                 }
         }
         first_iter = false;
@@ -343,6 +374,42 @@ void TimingAnalyser::setup_port_domains()
             period /= 2;
         dp.period = DelayPair(period);
     }
+}
+
+// set_clock_groups and set_false_path between clocks, which the xilinx XDC reader resolves after packing: the
+// NEXTPNR_FALSE_PATH_FROM attribute of a capture clock net names, one per line, the launch clock nets whose paths to
+// it are not timed. Looked up without interning a name, so a design that never sets the attribute keeps its IdString
+// table as it was.
+void TimingAnalyser::find_false_clock_pairs()
+{
+    false_clock_pairs.clear();
+    auto known = ctx->idstring_str_to_idx->find("NEXTPNR_FALSE_PATH_FROM");
+    const bool attribute_never_set = known == ctx->idstring_str_to_idx->end();
+    if (attribute_never_set)
+        return;
+    const IdString attr(known->second);
+    for (auto &net : ctx->nets) {
+        auto found = net.second->attrs.find(attr);
+        const bool has_launch_list = found != net.second->attrs.end();
+        if (!has_launch_list)
+            continue;
+        std::istringstream launches(found->second.as_string());
+        std::string name;
+        while (std::getline(launches, name)) {
+            auto launch = ctx->idstring_str_to_idx->find(name);
+            const bool names_a_known_net = launch != ctx->idstring_str_to_idx->end();
+            if (names_a_known_net)
+                false_clock_pairs.insert(std::make_pair(IdString(launch->second), net.first));
+        }
+    }
+}
+
+bool TimingAnalyser::is_false_pair(domain_id_t launch, domain_id_t capture) const
+{
+    const bool no_false_pairs = false_clock_pairs.empty();
+    if (no_false_pairs)
+        return false;
+    return false_clock_pairs.count(std::make_pair(domains.at(launch).key.clock, domains.at(capture).key.clock)) > 0;
 }
 
 void TimingAnalyser::identify_related_domains()
@@ -503,9 +570,11 @@ void TimingAnalyser::identify_related_domains()
                 continue;
             }
 
-            // Compute delay from c1 to c2 and store it
+            // Store how much later c1 arrives than c2. Paths are looked up as
+            // (launch, capture), and the value is added to their delay: a late
+            // launch clock makes the path longer, a late capture clock shorter.
             auto driver = *common_drivers.begin();
-            auto delay = c2.second.at(driver) - c1.second.at(driver);
+            auto delay = c1.second.at(driver) - c2.second.at(driver);
             clock_delays[std::make_pair(c1.first, c2.first)] = delay;
         }
     }
@@ -732,6 +801,9 @@ dict<domain_id_t, delay_t> TimingAnalyser::max_delay_by_domain_pairs()
             int mcp = setup_multicycle(ctx, ep.first.cell, capture.key.clock);
 
             for (auto &[launch_id, arr] : ep_port.arrival) {
+                const bool is_false_path = is_false_pair(launch_id, capture_id);
+                if (is_false_path)
+                    continue;
                 const auto &launch = domains.at(launch_id);
 
                 auto dp = domain_pair_id(launch_id, capture_id);
@@ -863,6 +935,9 @@ void TimingAnalyser::build_detailed_net_timing_report()
                 auto &launch = domains.at(arr.first).key;
                 for (auto &req : pd.required) {
                     auto &capture = domains.at(req.first).key;
+                    const bool is_false_path = is_false_pair(arr.first, req.first);
+                    if (is_false_path)
+                        continue;
 
                     NetSinkTiming sink_timing;
                     sink_timing.clock_pair.start.clock = launch.clock;
@@ -1240,6 +1315,9 @@ void TimingAnalyser::build_slack_histogram_report()
 
                     if (launch.clock != capture.clock || launch.is_async())
                         continue;
+                    const bool is_false_path = is_false_pair(arr.first, req.first);
+                    if (is_false_path)
+                        continue;
 
                     float clk_period = ctx->getDelayFromNS(1.0e9 / ctx->setting<float>("target_freq"));
                     if (ctx->nets.at(launch.clock)->clkconstr)
@@ -1279,6 +1357,9 @@ std::vector<CriticalPath> TimingAnalyser::get_min_delay_violations()
             const auto &req = port.required.at(capture_id);
 
             for (auto &[launch_id, arr] : port.arrival) {
+                const bool is_false_path = is_false_pair(launch_id, capture_id);
+                if (is_false_path)
+                    continue;
                 const auto &launch = domains.at(launch_id);
                 const auto &launch_clock = launch.key.clock;
                 const auto dom_pair_id = domain_pair_id(launch_id, capture_id);
@@ -1388,7 +1469,7 @@ CellInfo *TimingAnalyser::cell_info(const CellPortKey &key) { return ctx->cells.
 PortInfo &TimingAnalyser::port_info(const CellPortKey &key) { return ctx->cells.at(key.cell)->ports.at(key.port); }
 
 void timing_analysis(Context *ctx, bool print_slack_histogram, bool print_fmax, bool print_path, bool warn_on_failure,
-                     bool update_results)
+                     bool update_results, const std::string &prefix)
 {
     TimingAnalyser tmg(ctx);
     tmg.setup_only = false;
@@ -1396,7 +1477,7 @@ void timing_analysis(Context *ctx, bool print_slack_histogram, bool print_fmax, 
     tmg.setup(ctx->detailed_timing_report, print_slack_histogram, print_path || print_fmax);
 
     auto &result = tmg.get_timing_result();
-    ctx->log_timing_results(result, print_slack_histogram, print_fmax, print_path, warn_on_failure);
+    ctx->log_timing_results(result, print_slack_histogram, print_fmax, print_path, warn_on_failure, prefix);
 
     if (update_results)
         ctx->timing_result = result;
