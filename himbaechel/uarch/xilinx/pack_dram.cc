@@ -166,41 +166,43 @@ void XilinxPacker::create_muxf_tree(CellInfo *base, const std::string &name_base
 //   RAMD64E -> RAM64X1D, RAMD32 -> RAM32X1D (SPO if the read address is the
 //   write address, else DPO).
 // Leaf cells of memories deeper than 64 (WADR6/WADR7 in use) are not supported.
-void XilinxPacker::convert_dram_leaf_cells()
+// Returns the ones that read at their write address.
+pool<IdString> XilinxPacker::convert_dram_leaf_cells()
 {
+    pool<IdString> read_at_write_address;
     IdString gnd = ctx->id("$PACKER_GND_NET");
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        bool is_64 = ci->type.in(ctx->id("RAMS64E"), id_RAMD64E);
-        bool is_32 = ci->type.in(ctx->id("RAMS32"), id_RAMD32);
-        if (!is_64 && !is_32)
+        // Compared as text, to create no id in the designs without these cells: the order of the ids can move a placement
+        const std::string &type = ci->type.str(ctx);
+        const bool is_single_port = type == "RAMS64E" || type == "RAMS32";
+        const bool is_64 = type == "RAMS64E" || type == "RAMD64E";
+        const bool is_leaf_cell = is_single_port || is_64 || type == "RAMD32";
+        if (!is_leaf_cell)
             continue;
-        bool is_single_port = ci->type.in(ctx->id("RAMS64E"), ctx->id("RAMS32"));
-        int abits = is_64 ? 6 : 5;
+        const int abits = is_64 ? 6 : 5;
 
         if (is_64) {
             for (const char *port : {"WADR6", "WADR7"}) {
                 NetInfo *net = ci->getPort(ctx->id(port));
-                bool is_unused = net == nullptr || net->name == gnd;
-                if (!is_unused)
+                const bool is_used = net != nullptr && net->name != gnd;
+                if (is_used)
                     log_error("%s '%s' uses %s: distributed-RAM leaf cells of memories deeper than 64 are not "
                               "supported\n",
                               ci->type.c_str(ctx), ctx->nameOf(ci), port);
                 ci->disconnectPort(ctx->id(port));
             }
             auto mask = ci->params.find(ctx->id("RAM_ADDRESS_MASK"));
-            bool mask_is_zero = true;
-            if (mask != ci->params.end()) {
+            bool is_deeper = false;
+            const bool has_mask = mask != ci->params.end();
+            if (has_mask) {
                 const Property &value = mask->second;
-                if (!value.is_string) {
-                    mask_is_zero = value.str.find('1') == std::string::npos;
-                } else {
-                    // A string value may be written in any base ("0", "2'b00", "0x0"); accept only zero.
-                    static const std::regex zero(" *(0+|[0-9]*'[bBoOdDhH]0+|0[xX]0+) *");
-                    mask_is_zero = std::regex_match(value.as_string(), zero);
-                }
+                // A string value may be written in any base ("0", "2'b00", "0x0"); accept only zero.
+                static const std::regex zero(" *(0+|[0-9]*'[bBoOdDhH]0+|0[xX]0+) *");
+                is_deeper = value.is_string ? !std::regex_match(value.as_string(), zero)
+                                            : value.str.find('1') != std::string::npos;
             }
-            if (!mask_is_zero)
+            if (is_deeper)
                 log_error("%s '%s' has a non-zero RAM_ADDRESS_MASK: distributed-RAM leaf cells of memories deeper "
                           "than 64 are not supported\n",
                           ci->type.c_str(ctx), ctx->nameOf(ci));
@@ -210,7 +212,8 @@ void XilinxPacker::convert_dram_leaf_cells()
 
         ci->renamePort(id_CLK, id_WCLK);
         ci->renamePort(id_I, id_D);
-        if (ci->params.count(id_IS_CLK_INVERTED)) {
+        const bool sets_clock_edge = ci->params.count(id_IS_CLK_INVERTED);
+        if (sets_clock_edge) {
             ci->params[id_IS_WCLK_INVERTED] = ci->params.at(id_IS_CLK_INVERTED);
             ci->params.erase(id_IS_CLK_INVERTED);
         }
@@ -221,8 +224,7 @@ void XilinxPacker::convert_dram_leaf_cells()
                 ci->renamePort(ctx->idf("ADR%d", i), ctx->idf("A%d", i));
         } else {
             for (int i = 0; i < abits; i++)
-                if (ci->getPort(ctx->idf("RADR%d", i)) != ci->getPort(ctx->idf("WADR%d", i)))
-                    reads_at_write_address = false;
+                reads_at_write_address &= ci->getPort(ctx->idf("RADR%d", i)) == ci->getPort(ctx->idf("WADR%d", i));
             for (int i = 0; i < abits; i++) {
                 ci->renamePort(ctx->idf("WADR%d", i), ctx->idf("A%d", i));
                 if (reads_at_write_address)
@@ -232,23 +234,25 @@ void XilinxPacker::convert_dram_leaf_cells()
             }
         }
 
-        ci->attrs[ctx->id("X_DRAM_LEAF_CELL")] = 1;
-
-        bool becomes_ram64x1s = is_64 && is_single_port;
+        const bool becomes_ram64x1s = is_64 && is_single_port;
         if (becomes_ram64x1s) {
             ci->type = id_RAM64X1S;
         } else {
+            const bool can_drive_from_address_lut = reads_at_write_address && ci->getPort(id_O) != nullptr;
+            if (can_drive_from_address_lut)
+                read_at_write_address.insert(ci->name);
             ci->renamePort(id_O, reads_at_write_address ? id_SPO : id_DPO);
             ci->type = is_64 ? id_RAM64X1D : id_RAM32X1D;
         }
     }
+    return read_at_write_address;
 }
 
 void XilinxPacker::pack_dram()
 {
 
     log_info("Packing DRAM..\n");
-    convert_dram_leaf_cells();
+    const pool<IdString> read_at_write_address = convert_dram_leaf_cells();
 
     dict<DRAMControlSet, std::vector<CellInfo *>> dram_groups;
     dict<IdString, DRAMType> dram_types;
@@ -352,12 +356,9 @@ void XilinxPacker::pack_dram()
     // A leaf cell read at its write address goes first in its group, so that it
     // becomes the site's write-address LUT instead of a separate one being added.
     // A RAM64M or RAM32M that Vivado wrote out as leaf cells then fills one site.
-    for (auto &group : dram_groups) {
-        std::stable_partition(group.second.begin(), group.second.end(), [&](CellInfo *cell) {
-            bool is_leaf_cell = cell->attrs.count(ctx->id("X_DRAM_LEAF_CELL"));
-            return is_leaf_cell && cell->getPort(id_SPO) != nullptr && cell->getPort(id_DPO) == nullptr;
-        });
-    }
+    for (auto &group : dram_groups)
+        std::stable_partition(group.second.begin(), group.second.end(),
+                              [&](const CellInfo *cell) { return read_at_write_address.count(cell->name) != 0; });
 
     // Grouped DRAM
     for (auto &group : dram_groups) {

@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -2161,4 +2162,92 @@ TEST_F(XilinxPackTestK325t, has_bufr_and_bufmrce_bels)
     }
     EXPECT_EQ(bufrs, 40);
     EXPECT_EQ(bufmrces, 20);
+}
+
+// The one-LUT cells Vivado writes the LUT RAMs out as
+class XilinxDramLeafTest : public XilinxPackTest
+{
+  protected:
+    void connect(CellInfo *cell, const std::string &port, const std::string &net)
+    {
+        const IdString id = ctx->id(net);
+        const bool is_new = !ctx->nets.count(id);
+        cell->addInput(ctx->id(port));
+        cell->connectPort(ctx->id(port), is_new ? ctx->createNet(id) : ctx->nets.at(id).get());
+    }
+
+    // reads: the bus a dual-port cell reads with, "w" for the write address
+    CellInfo *leaf(const std::string &name, const std::string &type, const std::string &reads = "w")
+    {
+        CellInfo *cell = ctx->createCell(ctx->id(name), ctx->id(type));
+        const bool is_single_port = type.rfind("RAMS", 0) == 0;
+        const int bits = type.substr(4) == "64E" ? 6 : 5;
+        for (int i = 0; i < bits; i++) {
+            const std::string bit = std::to_string(i);
+            connect(cell, (is_single_port ? "ADR" : "WADR") + bit, "w" + bit);
+            if (!is_single_port)
+                connect(cell, "RADR" + bit, reads + bit);
+        }
+        connect(cell, "CLK", "clk");
+        connect(cell, "WE", "we");
+        connect(cell, "I", name + "_i");
+        cell->addOutput(id_O);
+        cell->connectPort(id_O, ctx->createNet(ctx->id(name + "_o")));
+        return cell;
+    }
+
+    // The LUTs pack_dram() makes: the net the O6 of each one drives, and its position in the slice
+    std::map<std::string, int> pack_luts()
+    {
+        XC7Packer p(ctx, xil);
+        p.pack_constants();
+        p.pack_dram();
+        std::map<std::string, int> luts;
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            const bool is_lut_ram = ci->type == id_SLICE_LUTX && ci->attrs.count(id_X_LUT_AS_DRAM);
+            if (!is_lut_ram)
+                continue;
+            const NetInfo *out = ci->getPort(id_O6);
+            luts[out == nullptr ? "address only" : out->name.str(ctx)] = ci->constr_z >> 4;
+        }
+        return luts;
+    }
+};
+
+// Three ports read on their own and the last one at the write address: the four LUTs of one slice
+TEST_F(XilinxDramLeafTest, a_ram64m_in_leaf_cells_takes_four_luts)
+{
+    for (const char *name : {"a", "b", "c"})
+        leaf(name, "RAMD64E", name);
+    leaf("d", "RAMD64E");
+    const auto luts = pack_luts();
+    EXPECT_EQ(luts.size(), 4u);
+    EXPECT_EQ(luts.at("d_o"), 3); // the D LUT, which gives the slice its write address
+}
+
+TEST_F(XilinxDramLeafTest, single_port_cells_take_one_lut_each)
+{
+    leaf("a", "RAMS64E");
+    leaf("b", "RAMS32");
+    EXPECT_EQ(pack_luts().size(), 2u);
+}
+
+// The write address needs the D LUT, so a cell with its own read address takes two
+TEST_F(XilinxDramLeafTest, a_cell_with_its_own_read_address_takes_two_luts)
+{
+    leaf("a", "RAMD32", "r");
+    EXPECT_EQ(pack_luts().size(), 2u);
+}
+
+TEST_F(XilinxDramLeafTest, a_memory_deeper_than_64_is_an_error)
+{
+    connect(leaf("a", "RAMD64E"), "WADR6", "w6");
+    EXPECT_THROW(pack_luts(), log_execution_error_exception);
+    for (const Property &mask : {Property(0x40, 8), Property("0x40")}) {
+        TearDown();
+        SetUp();
+        leaf("a", "RAMS64E")->params[ctx->id("RAM_ADDRESS_MASK")] = mask;
+        EXPECT_THROW(pack_luts(), log_execution_error_exception);
+    }
 }
