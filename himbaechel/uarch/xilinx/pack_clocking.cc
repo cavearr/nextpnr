@@ -1396,24 +1396,37 @@ void XilinxPacker::generate_constraints()
 
     // The shortest period that reaches a net on a path that does not go through the BUFGCTRL `mux`, or 0 if there is
     // none. A path through another BUFGCTRL can hold both: a clock made from the output of `mux`, and one of its own.
-    // `on_path` has the cells between the net and `mux`.
-    std::function<double(const NetInfo *, const CellInfo *, pool<IdString> &)> period_from_elsewhere =
-            [&](const NetInfo *net, const CellInfo *mux, pool<IdString> &on_path) -> double {
+    // `on_path` has the cells between the net and `mux`. `known` has the nets already worked out for this `mux`: with
+    // BUFGCTRLs in a row that take both inputs from the one before, the number of paths doubles at each one. A net
+    // whose search stopped at a cell of `on_path` is not kept, as it depends on how it was reached: `cut` says so.
+    std::function<double(const NetInfo *, const CellInfo *, pool<IdString> &, dict<IdString, double> &, bool &)>
+            period_from_elsewhere = [&](const NetInfo *net, const CellInfo *mux, pool<IdString> &on_path,
+                                        dict<IdString, double> &known, bool &cut) -> double {
         if (net == nullptr || net->clkconstr == nullptr)
             return 0;
         const double period = net->clkconstr->period.minDelay();
         const CellInfo *driver = net->driver.cell;
         if (user_constrained.count(net->name) || driver == nullptr)
             return period;
-        if (driver == mux || !on_path.insert(driver->name).second)
+        if (driver == mux)
             return 0;
+        const auto found_before = known.find(net->name);
+        const bool is_known = found_before != known.end();
+        if (is_known)
+            return found_before->second;
+        const bool is_a_loop = !on_path.insert(driver->name).second;
+        if (is_a_loop) {
+            cut = true;
+            return 0;
+        }
         double shortest = 0;
+        bool cut_here = false;
         if (driver->type == id_BUFGCTRL) {
             for (IdString input : {id_I0, id_I1}) {
                 const bool is_dead = never_comes_out(driver, input);
                 if (is_dead)
                     continue;
-                const double found = period_from_elsewhere(driver->getPort(input), mux, on_path);
+                const double found = period_from_elsewhere(driver->getPort(input), mux, on_path, known, cut_here);
                 if (found > 0 && (shortest == 0 || found < shortest))
                     shortest = found;
             }
@@ -1424,11 +1437,16 @@ void XilinxPacker::generate_constraints()
                 const NetInfo *in = driver->getPort(input);
                 if (in == nullptr || in->clkconstr == nullptr)
                     continue;
-                shortest = period_from_elsewhere(in, mux, on_path) * period / in->clkconstr->period.minDelay();
+                shortest = period_from_elsewhere(in, mux, on_path, known, cut_here) * period /
+                           in->clkconstr->period.minDelay();
                 break;
             }
         }
         on_path.erase(driver->name);
+        if (cut_here)
+            cut = true;
+        else
+            known[net->name] = shortest;
         return shortest;
     };
 
@@ -1468,7 +1486,9 @@ void XilinxPacker::generate_constraints()
                         continue;
                     }
                     pool<IdString> on_path;
-                    const delay_t period = delay_t(period_from_elsewhere(ci->getPort(input), ci, on_path));
+                    dict<IdString, double> known;
+                    bool cut = false;
+                    const delay_t period = delay_t(period_from_elsewhere(ci->getPort(input), ci, on_path, known, cut));
                     // The period can come from a ratio of two rounded ones: a difference that small is no new clock
                     if (period > 0 && gets_faster(out, period) &&
                         !equals_epsilon(period, out->clkconstr->period.minDelay()))

@@ -1165,3 +1165,17 @@ TEST_F(XilinxClockMuxTest, a_clock_that_never_comes_out_does_not_count)
     EXPECT_EQ(period(other), 40000);
     EXPECT_FALSE(warns_about_input("forgotten"));
 }
+
+// Each BUFGCTRL takes both inputs from the one before: 2^30 ways from the first to the last
+TEST_F(XilinxClockMuxTest, many_muxes_in_a_loop_take_no_time)
+{
+    NetInfo *doubled = net("doubled"), *last = doubled;
+    for (int i = 0; i < 30; i++)
+        last = bufgctrl(("mux" + std::to_string(i)).c_str(), last, last);
+    NetInfo *first = bufgctrl("first", slow, last);
+    double_the_clock(first, doubled);
+    constrain_both();
+    derive();
+    EXPECT_EQ(period(first), 40000);
+    EXPECT_EQ(period(last), 20000);
+}
