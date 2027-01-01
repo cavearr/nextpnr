@@ -1002,6 +1002,19 @@ class XilinxClockMuxTest : public XilinxUntimedClockTest
         pll->params[id_CLKFBOUT_MULT] = Property(40);
         pll->params[ctx->id("CLKOUT0_DIVIDE")] = Property(20);
     }
+    // ties a control input of a BUFGCTRL as pack_constants() does; `inverted` is the inverter of its site
+    void tie(const char *cell, IdString port, bool high, IdString inverted_param = IdString(), bool inverted = false)
+    {
+        const IdString name = ctx->id(high ? "$PACKER_VCC_NET" : "$PACKER_GND_NET");
+        const bool is_missing = !ctx->nets.count(name);
+        if (is_missing)
+            ctx->createNet(name)->constant_value = high ? id_VCC : id_GND;
+        CellInfo *ci = ctx->cells.at(ctx->id(cell)).get();
+        ci->addInput(port);
+        ci->connectPort(port, ctx->nets.at(name).get());
+        if (inverted)
+            ci->params[inverted_param] = Property(1);
+    }
     delay_t period(const NetInfo *ni) { return ni->clkconstr ? ni->clkconstr->period.minDelay() : 0; }
     bool warns_about_input(const char *name)
     {
@@ -1128,4 +1141,27 @@ TEST_F(XilinxClockMuxTest, a_constraint_on_the_output_and_a_constant_input_give_
     derive();
     EXPECT_FALSE(warns_about_input("forgotten"));
     EXPECT_FALSE(warns_about_input("constant"));
+}
+
+// A BUFGMUX with its select tied passes one clock: the other one does not count, and needs no constraint
+TEST_F(XilinxClockMuxTest, a_clock_that_never_comes_out_does_not_count)
+{
+    NetInfo *forgotten = net("forgotten");
+    NetInfo *low_ce = bufgctrl("low_ce", slow, fast), *low_s = bufgctrl("low_s", slow, fast);
+    NetInfo *inverted = bufgctrl("inverted", fast, slow), *high = bufgctrl("high", slow, fast);
+    NetInfo *other = bufgctrl("other", slow, forgotten);
+    tie("low_ce", id_CE1, false);
+    tie("low_s", id_S1, true, id_IS_S1_INVERTED, true);
+    tie("inverted", id_CE0, true, id_IS_CE0_INVERTED, true);
+    tie("high", id_CE1, true);
+    tie("high", id_S1, false, id_IS_S1_INVERTED, true);
+    tie("other", id_CE1, false);
+    constrain_both();
+    derive();
+    EXPECT_EQ(period(low_ce), 40000);
+    EXPECT_EQ(period(low_s), 40000);
+    EXPECT_EQ(period(inverted), 40000);
+    EXPECT_EQ(period(high), 8000);
+    EXPECT_EQ(period(other), 40000);
+    EXPECT_FALSE(warns_about_input("forgotten"));
 }

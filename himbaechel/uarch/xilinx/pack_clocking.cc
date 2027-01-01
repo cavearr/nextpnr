@@ -1359,6 +1359,19 @@ void XilinxPacker::generate_constraints()
         changed_nets.insert(to->name);
     };
 
+    // An input of a BUFGCTRL with its CE or its S tied low never comes out: a BUFGMUX with a constant select passes one
+    // clock, and the other one does not count.
+    auto is_tied_low = [&](const CellInfo *ci, IdString port, IdString inverted) {
+        const NetInfo *net = ci->getPort(port);
+        const bool is_constant = net != nullptr && net->constant_value != IdString();
+        return is_constant && (net->constant_value == id_VCC) == bool_or_default(ci->params, inverted, false);
+    };
+    auto never_comes_out = [&](const CellInfo *ci, IdString input) {
+        const bool is_i0 = ci->type == id_BUFGCTRL && input == id_I0, is_i1 = ci->type == id_BUFGCTRL && input == id_I1;
+        return (is_i0 && (is_tied_low(ci, id_CE0, id_IS_CE0_INVERTED) || is_tied_low(ci, id_S0, id_IS_S0_INVERTED))) ||
+               (is_i1 && (is_tied_low(ci, id_CE1, id_IS_CE1_INVERTED) || is_tied_low(ci, id_S1, id_IS_S1_INVERTED)));
+    };
+
     // Does the clock on this input come from the output of the same cell? Its period then follows from the output's,
     // and taking it back could shorten both without end.
     auto is_fed_by_itself = [&](const CellInfo *ci, IdString port) {
@@ -1372,8 +1385,11 @@ void XilinxPacker::generate_constraints()
                 continue;
             if (net->driver.cell == ci)
                 return true;
-            for (IdString input : {id_CLKIN1, id_I0, id_I1, id_I, id_PAD})
-                to_visit.push_back(net->driver.cell->getPort(input));
+            for (IdString input : {id_CLKIN1, id_I0, id_I1, id_I, id_PAD}) {
+                const bool passes = !never_comes_out(net->driver.cell, input);
+                if (passes)
+                    to_visit.push_back(net->driver.cell->getPort(input));
+            }
         }
         return false;
     };
@@ -1394,6 +1410,9 @@ void XilinxPacker::generate_constraints()
         double shortest = 0;
         if (driver->type == id_BUFGCTRL) {
             for (IdString input : {id_I0, id_I1}) {
+                const bool is_dead = never_comes_out(driver, input);
+                if (is_dead)
+                    continue;
                 const double found = period_from_elsewhere(driver->getPort(input), mux, on_path);
                 if (found > 0 && (shortest == 0 || found < shortest))
                     shortest = found;
@@ -1439,6 +1458,9 @@ void XilinxPacker::generate_constraints()
             CellInfo *ci = ctx->cells.at(cell).get();
             if (ci->type == id_BUFGCTRL) {
                 for (IdString input : {id_I0, id_I1}) {
+                    const bool is_dead = never_comes_out(ci, input);
+                    if (is_dead)
+                        continue;
                     const NetInfo *out = ci->getPort(id_O);
                     const bool has_a_clock = out != nullptr && out->clkconstr != nullptr;
                     if (!has_a_clock || !fed_by_themselves.count(ci->name) || !is_fed_by_itself(ci, input)) {
@@ -1604,7 +1626,8 @@ void XilinxPacker::generate_constraints()
             if (in == nullptr || in->clkconstr != nullptr || untimed.count(in->name))
                 continue;
             const bool is_constant = in->constant_value != IdString();
-            if (is_constant)
+            const bool does_not_count = is_constant || never_comes_out(ci, input);
+            if (does_not_count)
                 continue;
             log_warning("Clock net '%s' on input %s of BUFGCTRL '%s' has no timing constraint; the output is timed at "
                         "%.1f MHz, from the other input.\n",
