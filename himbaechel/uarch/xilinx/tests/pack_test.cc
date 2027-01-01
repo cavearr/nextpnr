@@ -2240,16 +2240,43 @@ TEST_F(XilinxDramLeafTest, a_cell_with_its_own_read_address_takes_two_luts)
     EXPECT_EQ(pack_luts().size(), 2u);
 }
 
+// RAM_ADDRESS_MASK takes WADR6 and WADR7 out of the write: Vivado sets it in the memories of 64
+TEST_F(XilinxDramLeafTest, a_masked_cell_is_a_memory_of_64)
+{
+    const IdString mask = ctx->id("RAM_ADDRESS_MASK"), space = ctx->id("RAM_ADDRESS_SPACE");
+    CellInfo *number = leaf("a", "RAMS64E"), *text = leaf("b", "RAMS64E"), *wired = leaf("c", "RAMS64E");
+    number->params[mask] = number->params[space] = Property(3, 2);
+    text->params[mask] = text->params[space] = Property("2'b11");
+    wired->params[mask] = Property("0x3");
+    connect(wired, "WADR6", "w6");
+    EXPECT_EQ(pack_luts().size(), 3u);
+}
+
 TEST_F(XilinxDramLeafTest, a_memory_deeper_than_64_is_an_error)
 {
     connect(leaf("a", "RAMD64E"), "WADR6", "w6");
     EXPECT_THROW(pack_luts(), log_execution_error_exception);
-    for (const Property &mask : {Property(0x40, 8), Property("0x40")}) {
-        TearDown();
-        SetUp();
-        leaf("a", "RAMS64E")->params[ctx->id("RAM_ADDRESS_MASK")] = mask;
-        EXPECT_THROW(pack_luts(), log_execution_error_exception);
-    }
+
+    // One half of a memory of 128, as Vivado writes it
+    TearDown();
+    SetUp();
+    CellInfo *half = leaf("a", "RAMS64E");
+    half->params[ctx->id("RAM_ADDRESS_MASK")] = Property("2'b10");
+    half->params[ctx->id("RAM_ADDRESS_SPACE")] = Property("2'b10");
+    connect(half, "WADR6", "w6");
+    EXPECT_THROW(pack_luts(), log_execution_error_exception);
+
+    // With WADR6 open (low), the upper half never writes
+    TearDown();
+    SetUp();
+    leaf("a", "RAMS64E")->params[ctx->id("RAM_ADDRESS_SPACE")] = Property(1, 2);
+    EXPECT_THROW(pack_luts(), log_execution_error_exception);
+}
+
+TEST_F(XilinxDramLeafTest, an_unreadable_mask_is_an_error)
+{
+    leaf("a", "RAMS64E")->params[ctx->id("RAM_ADDRESS_MASK")] = Property("both");
+    EXPECT_THROW(pack_luts(), log_execution_error_exception);
 }
 
 // The same memory that writes on the falling edge

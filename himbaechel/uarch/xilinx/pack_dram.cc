@@ -158,6 +158,47 @@ void XilinxPacker::create_muxf_tree(CellInfo *base, const std::string &name_base
     constrain_muxf_tree(mux_root, base, zoffset);
 }
 
+// A two-bit parameter of a leaf cell: a number, or the text Vivado writes in its netlists ("2'b11")
+static int read_leaf_param(const Context *ctx, const CellInfo *ci, const char *name)
+{
+    auto found = ci->params.find(ctx->id(name));
+    const bool is_default = found == ci->params.end();
+    if (is_default)
+        return 0;
+    const bool is_number = !found->second.is_string;
+    if (is_number)
+        return int(found->second.as_int64());
+    static const std::regex number(" *(?:[0-9]*'([bdh])|(0x))?([0-9a-f]+) *", std::regex::icase);
+    std::smatch parts;
+    const std::string text = found->second.as_string();
+    const bool is_readable = std::regex_match(text, parts, number) && parts[3].length() <= 4;
+    if (!is_readable)
+        log_error("%s '%s': cannot read %s = '%s'\n", ci->type.c_str(ctx), ctx->nameOf(ci), name, text.c_str());
+    const char letter = parts[1].matched ? char(std::tolower(parts[1].str()[0])) : parts[2].matched ? 'h' : 'd';
+    return int(std::strtol(parts[3].str().c_str(), nullptr, letter == 'b' ? 2 : letter == 'h' ? 16 : 10));
+}
+
+// RAMS64E and RAMD64E write when WADR7 and WADR6 are their RAM_ADDRESS_SPACE; a bit of RAM_ADDRESS_MASK takes its
+// WADR out of that comparison.  Vivado sets both in a memory of 64, one in a memory of 128 and none in one of 256.
+// Is every write of this cell its own, as in a memory of 64?
+static bool writes_at_any_wadr67(const Context *ctx, const CellInfo *ci)
+{
+    const int mask = read_leaf_param(ctx, ci, "RAM_ADDRESS_MASK");
+    const int space = read_leaf_param(ctx, ci, "RAM_ADDRESS_SPACE");
+    for (int i = 0; i < 2; i++) {
+        const bool is_masked = (mask >> i) & 1;
+        if (is_masked)
+            continue;
+        const NetInfo *net = ci->getPort(ctx->id(i == 0 ? "WADR6" : "WADR7"));
+        const bool is_low = net == nullptr || net->name == ctx->id("$PACKER_GND_NET");
+        const bool is_high = !is_low && net->name == ctx->id("$PACKER_VCC_NET");
+        const bool always_matches = ((space >> i) & 1) ? is_high : is_low;
+        if (!always_matches)
+            return false;
+    }
+    return true;
+}
+
 // The distributed-RAM leaf cells, one per LUT, appear in netlists written by
 // Vivado and in hand-written designs; yosys never emits them.  Each becomes the
 // macro that does the same, so that the macros' packing below groups it with
@@ -165,12 +206,11 @@ void XilinxPacker::create_muxf_tree(CellInfo *base, const std::string &name_base
 //   RAMS64E -> RAM64X1S, RAMS32 -> RAM32X1D (SPO only),
 //   RAMD64E -> RAM64X1D, RAMD32 -> RAM32X1D (SPO if the read address is the
 //   write address, else DPO).
-// Leaf cells of memories deeper than 64 (WADR6/WADR7 in use) are not supported.
+// Leaf cells of memories deeper than 64 are not supported.
 // Returns the ones that read at their write address.
 pool<IdString> XilinxPacker::convert_dram_leaf_cells()
 {
     pool<IdString> read_at_write_address;
-    IdString gnd = ctx->id("$PACKER_GND_NET");
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
         // Compared as text, to create no id in the designs without these cells: the order of the ids can move a placement
@@ -183,29 +223,13 @@ pool<IdString> XilinxPacker::convert_dram_leaf_cells()
         const int abits = is_64 ? 6 : 5;
 
         if (is_64) {
-            for (const char *port : {"WADR6", "WADR7"}) {
-                NetInfo *net = ci->getPort(ctx->id(port));
-                const bool is_used = net != nullptr && net->name != gnd;
-                if (is_used)
-                    log_error("%s '%s' uses %s: distributed-RAM leaf cells of memories deeper than 64 are not "
-                              "supported\n",
-                              ci->type.c_str(ctx), ctx->nameOf(ci), port);
-                ci->disconnectPort(ctx->id(port));
-            }
-            auto mask = ci->params.find(ctx->id("RAM_ADDRESS_MASK"));
-            bool is_deeper = false;
-            const bool has_mask = mask != ci->params.end();
-            if (has_mask) {
-                const Property &value = mask->second;
-                // A string value may be written in any base ("0", "2'b00", "0x0"); accept only zero.
-                static const std::regex zero(" *(0+|[0-9]*'[bBoOdDhH]0+|0[xX]0+) *");
-                is_deeper = value.is_string ? !std::regex_match(value.as_string(), zero)
-                                            : value.str.find('1') != std::string::npos;
-            }
+            const bool is_deeper = !writes_at_any_wadr67(ctx, ci);
             if (is_deeper)
-                log_error("%s '%s' has a non-zero RAM_ADDRESS_MASK: distributed-RAM leaf cells of memories deeper "
-                          "than 64 are not supported\n",
+                log_error("%s '%s' is part of a memory deeper than 64 (see its WADR6, WADR7, RAM_ADDRESS_MASK and "
+                          "RAM_ADDRESS_SPACE): distributed-RAM leaf cells of those memories are not supported\n",
                           ci->type.c_str(ctx), ctx->nameOf(ci));
+            for (const char *port : {"WADR6", "WADR7"})
+                ci->disconnectPort(ctx->id(port));
             ci->params.erase(ctx->id("RAM_ADDRESS_MASK"));
             ci->params.erase(ctx->id("RAM_ADDRESS_SPACE"));
         }
