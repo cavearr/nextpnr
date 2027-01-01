@@ -869,6 +869,86 @@ TEST_F(XilinxPackTest, pack_srl_cascade_offslice)
         EXPECT_EQ(srls[3]->getPort(a), ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
 }
 
+// A RAM32X1S is the 6-LUT of its position and nothing else. One in D keeps the slice 32-deep, and the next ones take
+// their data through the X inputs of C, B and A.
+class XilinxRam32Test : public XilinxPackTest
+{
+  protected:
+    // A RAM of this type on a clock, write enable and address shared by all
+    CellInfo *ram32(const std::string &name, IdString type, const std::vector<std::string> &data,
+                    const std::vector<std::string> &outputs)
+    {
+        CellInfo *ram = ctx->createCell(ctx->id(name), type);
+        for (const char *port : {"A0", "A1", "A2", "A3", "A4", "WE", "WCLK"}) {
+            ram->addInput(ctx->id(port));
+            ram->connectPort(ctx->id(port), shared(port));
+        }
+        for (const std::string &port : data) {
+            ram->addInput(ctx->id(port));
+            ram->connectPort(ctx->id(port), ctx->createNet(ctx->id(name + "_" + port)));
+        }
+        for (const std::string &port : outputs) {
+            ram->addOutput(ctx->id(port));
+            ram->connectPort(ctx->id(port), ctx->createNet(ctx->id(name + "_" + port)));
+        }
+        return ram;
+    }
+
+    NetInfo *shared(const std::string &name)
+    {
+        const IdString id = ctx->id(name);
+        const bool is_new = !ctx->nets.count(id);
+        return is_new ? ctx->createNet(id) : ctx->nets.at(id).get();
+    }
+
+    // The LUTs pack_dram() makes, in the first SLICEM, each at the position the packer gave it
+    void expect_valid_in_one_slice(size_t luts)
+    {
+        ctx->assignArchInfo();
+        xil->assign_cell_tags();
+        xil->cell_tags_set = true;
+        Loc slicem;
+        for (BelId bel : ctx->getBels()) {
+            const bool is_slicem = IdString(chip_tile_info(ctx->chip_info, bel.tile).type_name) == id_CLBLM_L;
+            if (is_slicem) {
+                slicem = ctx->getBelLocation(bel);
+                break;
+            }
+        }
+        std::vector<BelId> bels;
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            const bool is_lut_ram = ci->type == id_SLICE_LUTX && ci->attrs.count(id_X_LUT_AS_DRAM);
+            if (!is_lut_ram)
+                continue;
+            bels.push_back(ctx->getBelByLocation(Loc(slicem.x, slicem.y, ci->constr_z)));
+            ASSERT_TRUE(ctx->checkBelAvail(bels.back())) << ctx->nameOf(ci);
+            ctx->bindBel(bels.back(), ci, STRENGTH_WEAK);
+        }
+        EXPECT_EQ(bels.size(), luts);
+        for (BelId bel : bels)
+            EXPECT_TRUE(ctx->isBelLocationValid(bel)) << ctx->nameOfBel(bel);
+    }
+};
+
+TEST_F(XilinxRam32Test, four_ram32x1s_share_a_slice)
+{
+    for (int i = 0; i < 4; i++)
+        ram32("ram" + std::to_string(i), id_RAM32X1S, {"D"}, {"O"});
+    XC7Packer p(ctx, xil);
+    p.pack_dram();
+    expect_valid_in_one_slice(4);
+}
+
+TEST_F(XilinxRam32Test, four_ram32x2s_share_a_slice)
+{
+    for (int i = 0; i < 4; i++)
+        ram32("ram" + std::to_string(i), id_RAM32X2S, {"D0", "D1"}, {"O0", "O1"});
+    XC7Packer p(ctx, xil);
+    p.pack_dram();
+    expect_valid_in_one_slice(8);
+}
+
 class XilinxPackTestK325t : public ::testing::Test
 {
   protected:
