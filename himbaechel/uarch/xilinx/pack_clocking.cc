@@ -1319,7 +1319,8 @@ void XilinxPacker::generate_constraints()
         NetInfo *to = ci->ports.at(port).net;
         if (to == nullptr)
             return;
-        if (to->clkconstr != nullptr && !gets_faster(to, constr->period.minDelay())) {
+        const bool keeps_its_clock = to->clkconstr != nullptr && !gets_faster(to, constr->period.minDelay());
+        if (keeps_its_clock) {
             if (!equals_epsilon_constr(*to->clkconstr, *constr) && user_constrained.count(to->name))
                 log_warning("    Overriding derived constraint of %.1f MHz on net %s with user-specified constraint of "
                             "%.1f MHz.\n",
@@ -1340,7 +1341,8 @@ void XilinxPacker::generate_constraints()
             return;
         // The period as it is stored below, so that copying the same clock again does not look like a faster one
         const delay_t period = ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->period.min_delay) / ratio);
-        if (to->clkconstr != nullptr && !gets_faster(to, period)) {
+        const bool keeps_its_clock = to->clkconstr != nullptr && !gets_faster(to, period);
+        if (keeps_its_clock) {
             if (!equals_epsilon(to->clkconstr->period.minDelay(),
                                 delay_t(from->clkconstr->period.minDelay() / ratio)) &&
                 user_constrained.count(to->name))
@@ -1383,7 +1385,8 @@ void XilinxPacker::generate_constraints()
             const bool is_new = net != nullptr && net->driver.cell != nullptr && seen.insert(net->name).second;
             if (!is_new)
                 continue;
-            if (net->driver.cell == ci)
+            const bool is_its_own = net->driver.cell == ci;
+            if (is_its_own)
                 return true;
             for (IdString input : {id_CLKIN1, id_I0, id_I1, id_I, id_PAD}) {
                 const bool passes = !never_comes_out(net->driver.cell, input);
@@ -1402,13 +1405,16 @@ void XilinxPacker::generate_constraints()
     std::function<double(const NetInfo *, const CellInfo *, pool<IdString> &, dict<IdString, double> &, bool &)>
             period_from_elsewhere = [&](const NetInfo *net, const CellInfo *mux, pool<IdString> &on_path,
                                         dict<IdString, double> &known, bool &cut) -> double {
-        if (net == nullptr || net->clkconstr == nullptr)
+        const bool has_no_clock = net == nullptr || net->clkconstr == nullptr;
+        if (has_no_clock)
             return 0;
         const double period = net->clkconstr->period.minDelay();
         const CellInfo *driver = net->driver.cell;
-        if (user_constrained.count(net->name) || driver == nullptr)
+        const bool starts_here = user_constrained.count(net->name) || driver == nullptr;
+        if (starts_here)
             return period;
-        if (driver == mux)
+        const bool is_the_mux = driver == mux;
+        if (is_the_mux)
             return 0;
         const auto found_before = known.find(net->name);
         const bool is_known = found_before != known.end();
@@ -1421,13 +1427,15 @@ void XilinxPacker::generate_constraints()
         }
         double shortest = 0;
         bool cut_here = false;
-        if (driver->type == id_BUFGCTRL) {
+        const bool is_a_mux = driver->type == id_BUFGCTRL;
+        if (is_a_mux) {
             for (IdString input : {id_I0, id_I1}) {
                 const bool is_dead = never_comes_out(driver, input);
                 if (is_dead)
                     continue;
                 const double found = period_from_elsewhere(driver->getPort(input), mux, on_path, known, cut_here);
-                if (found > 0 && (shortest == 0 || found < shortest))
+                const bool is_shorter = found > 0 && (shortest == 0 || found < shortest);
+                if (is_shorter)
                     shortest = found;
             }
         } else {
@@ -1435,7 +1443,8 @@ void XilinxPacker::generate_constraints()
             shortest = period;
             for (IdString input : {id_CLKIN1, id_I, id_PAD}) {
                 const NetInfo *in = driver->getPort(input);
-                if (in == nullptr || in->clkconstr == nullptr)
+                const bool input_has_no_clock = in == nullptr || in->clkconstr == nullptr;
+                if (input_has_no_clock)
                     continue;
                 shortest = period_from_elsewhere(in, mux, on_path, known, cut_here) * period /
                            in->clkconstr->period.minDelay();
@@ -1455,7 +1464,9 @@ void XilinxPacker::generate_constraints()
     pool<IdString> fed_by_themselves;
     for (auto &cell : ctx->cells) {
         const CellInfo *ci = cell.second.get();
-        if (ci->type == id_BUFGCTRL && (is_fed_by_itself(ci, id_I0) || is_fed_by_itself(ci, id_I1)))
+        const bool feeds_itself =
+                ci->type == id_BUFGCTRL && (is_fed_by_itself(ci, id_I0) || is_fed_by_itself(ci, id_I1));
+        if (feeds_itself)
             fed_by_themselves.insert(ci->name);
     }
 
@@ -1481,7 +1492,9 @@ void XilinxPacker::generate_constraints()
                         continue;
                     const NetInfo *out = ci->getPort(id_O);
                     const bool has_a_clock = out != nullptr && out->clkconstr != nullptr;
-                    if (!has_a_clock || !fed_by_themselves.count(ci->name) || !is_fed_by_itself(ci, input)) {
+                    const bool comes_from_elsewhere =
+                            !has_a_clock || !fed_by_themselves.count(ci->name) || !is_fed_by_itself(ci, input);
+                    if (comes_from_elsewhere) {
                         copy_constraint(ci, input, id_O, 1);
                         continue;
                     }
@@ -1490,8 +1503,9 @@ void XilinxPacker::generate_constraints()
                     bool cut = false;
                     const delay_t period = delay_t(period_from_elsewhere(ci->getPort(input), ci, on_path, known, cut));
                     // The period can come from a ratio of two rounded ones: a difference that small is no new clock
-                    if (period > 0 && gets_faster(out, period) &&
-                        !equals_epsilon(period, out->clkconstr->period.minDelay()))
+                    const bool is_a_faster_clock = period > 0 && gets_faster(out, period) &&
+                                                   !equals_epsilon(period, out->clkconstr->period.minDelay());
+                    if (is_a_faster_clock)
                         set_constraint(ci, id_O, simple_clk_contraint(period));
                 }
             } else if (ci->type.in(id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
@@ -1634,7 +1648,8 @@ void XilinxPacker::generate_constraints()
     // With a constraint of the user on the output there is no warning, as for a BUFG: it says what to time it at.
     for (auto &cell : ctx->cells) {
         const CellInfo *ci = cell.second.get();
-        if (ci->type != id_BUFGCTRL)
+        const bool is_no_mux = ci->type != id_BUFGCTRL;
+        if (is_no_mux)
             continue;
         const NetInfo *out = ci->getPort(id_O);
         const bool output_is_derived =
@@ -1643,7 +1658,8 @@ void XilinxPacker::generate_constraints()
             continue;
         for (IdString input : {id_I0, id_I1}) {
             const NetInfo *in = ci->getPort(input);
-            if (in == nullptr || in->clkconstr != nullptr || untimed.count(in->name))
+            const bool needs_no_warning = in == nullptr || in->clkconstr != nullptr || untimed.count(in->name);
+            if (needs_no_warning)
                 continue;
             const bool is_constant = in->constant_value != IdString();
             const bool does_not_count = is_constant || never_comes_out(ci, input);
