@@ -179,22 +179,16 @@ Port in commit-sized units, each with a bitstream-hash check:
    does); verified post-route fmax report appears.
 6. Keep `fixupPlacement` as belt-and-braces only if WP1 proves insufficient;
    port the STRENGTH_USER-vs-STRONG skip distinction (doc 03 §6 risk 6).
-7. ✅ **Dense designs (the 4-lane kHeavyHash miner, 109k cells, 256 DSPs)**:
-   router2 dense wire index, quadtree and strip partitions, progress lines
-   (doc 03 §1.6); HeAP 64-bit timeout, legalise effort, pinned placements,
-   seed mode (doc 03 §1.1); carry DI on the bypass pin and FF route-through
-   legality with a single LUT route-through resource in the chipdb
-   (`pack_carry.cc`, `xilinx_place.cc`, `gen/xilinx_gen.py` — chipdb
-   regeneration required); `sparse_refine.cc`, `replicate.cc`,
-   `-o macro-region` (doc 01 §2).  Validated by the xilinx unit tests
-   (`tests/pack_test.cc`), the quick set with LVS, and on a VC707: the
-   demos gate's `vc707-heavyhash4` stretch entry carries the placer flags of
-   the bitstream that mined with every nonce verified.  That entry does not
-   pass `-o sparse-refine`, `-o replicate` or `-o macro-region`, so the gate
-   does not exercise those three; the board bitstream was built with #252,
-   where `sparse_refine.cc` and `replicate.cc` ran by default.  Open: the
-   route closes at 97.8 MHz against 100; DSP-to-adder distance is still 5×
-   Vivado's.
+7. 🔄 **Dense designs (the 4-lane kHeavyHash miner, 109k cells, 256 DSPs)**.
+   Done: the HeAP 64-bit timeout, legalise effort and seed mode (doc 03 §1.1);
+   `sparse_refine.cc`, `replicate.cc` and `-o macro-region` (doc 01 §2). The
+   demos gate's manual `vc707-heavyhash4` entry carries the placer flags of
+   the bitstream that mined with every nonce verified. It turns none of those
+   three on, so the gate does not exercise them; that bitstream was built
+   with #252, where `sparse_refine.cc` and `replicate.cc` ran by default.
+   To come, each with its own pull request: router2 partitions and progress
+   lines (#260), carry DI on the bypass pin and flip-flop route-through (#263,
+   #264), imported placements (#265).
 
 ### WP5 — XDC parser improvements (small, user-visible) — 🔄 code done, build pending
 From coordinator note `drafts/00c`:
