@@ -184,7 +184,8 @@ class TimingOptimiser
                 // A cell near the edge of the grid: no tile there (getBelsByTile is not required to
                 // accept a location out of the grid; himbaechel asserts on it).
                 const int nx = curr_loc.x + dx, ny = curr_loc.y + dy;
-                if (nx < 0 || ny < 0 || nx >= ctx->getGridDimX() || ny >= ctx->getGridDimY())
+                const bool out_of_grid = nx < 0 || ny < 0 || nx >= ctx->getGridDimX() || ny >= ctx->getGridDimY();
+                if (out_of_grid)
                     continue;
                 for (auto bel : ctx->getBelsByTile(nx, ny)) {
                     if (!ctx->isValidBelForCellType(cell->type, bel))
