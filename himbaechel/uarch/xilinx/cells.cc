@@ -154,6 +154,10 @@ CellInfo *XilinxPacker::create_cell(IdString type, IdString name)
     } else if (type == id_IBUF) {
         add_port("I", PORT_IN);
         add_port("O", PORT_OUT);
+    } else if (type == id_IBUF_IBUFDISABLE) {
+        add_port("I", PORT_IN);
+        add_port("IBUFDISABLE", PORT_IN);
+        add_port("O", PORT_OUT);
     } else if (type == id_IBUF_INTERMDISABLE) {
         add_port("I", PORT_IN);
         add_port("IBUFDISABLE", PORT_IN);

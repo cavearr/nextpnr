@@ -418,7 +418,8 @@ bool XilinxPacker::can_add_ff_to_cluster(const CellInfo *lut, const CellInfo *ff
     auto process_cell = [&](const CellInfo *cell) {
         if (cell->constr_x != lut->constr_x || cell->constr_y != lut->constr_y)
             return;
-        if (cell->type == id_SLICE_LUTX && (bool_or_default(cell->attrs, id_X_LUT_AS_SRL) || bool_or_default(cell->attrs, id_X_LUT_AS_DRAM))) {
+        if (cell->type == id_SLICE_LUTX &&
+            (bool_or_default(cell->attrs, id_X_LUT_AS_SRL) || bool_or_default(cell->attrs, id_X_LUT_AS_DRAM))) {
             found_wclk = true;
             clk = cell->getPort(id_CLK);
             wclk_inv = bool_or_default(cell->params, id_IS_WCLK_INVERTED, false);
@@ -1025,8 +1026,8 @@ void XilinxPacker::pack_constants()
     // built would intern the name on a design that has no such cell and
     // shift every later id. The netlist has already interned the name
     // when a cell of this type is present, so a clock tied to zero folds
-    // the same way as on SRL16E and SRLC32E. pack_srls renames
-    // IS_CLK_INVERTED to IS_WCLK_INVERTED.
+    // the same way as on SRL16E and SRLC32E, and its open CE is tied like
+    // theirs. pack_srls renames IS_CLK_INVERTED to IS_WCLK_INVERTED.
     bool seen_srlc16e = false;
     IdString srlc16e_type;
     for (auto &cell : ctx->cells) {
@@ -1037,8 +1038,10 @@ void XilinxPacker::pack_constants()
         }
     }
     const bool any_srlc16e = seen_srlc16e;
-    if (any_srlc16e)
+    if (any_srlc16e) {
         invertible_pins[srlc16e_type].insert(id_CLK);
+        tied_pins[srlc16e_type][id_CE] = false;
+    }
     if (!ctx->cells.count(ctx->id("$PACKER_GND_DRV"))) {
         CellInfo *gnd_cell = ctx->createCell(ctx->id("$PACKER_GND_DRV"), id_PSEUDO_GND);
         gnd_cell->addOutput(id_Y);
@@ -1555,7 +1558,8 @@ void XilinxPacker::pack_inverters()
             if (!net || !net->driver.cell || net->driver.cell->type != id_INV)
                 continue;
             CellInfo *inv = net->driver.cell;
-            bool already_inverted = bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
+            bool already_inverted =
+                    bool_or_default(ci->params, ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx)), false);
             ci->disconnectPort(port.first);
             ci->connectPort(port.first, inv->getPort(id_I));
             ci->params[ctx->idf("IS_%s_INVERTED", port.first.c_str(ctx))] = Property(already_inverted ? 0 : 1);
@@ -1728,12 +1732,105 @@ void XilinxPacker::pack_inverters()
     }
 }
 
+// Logic nothing reads.  A mapped netlist can carry flip-flops, LUTs and carry chains whose outputs reach no
+// port and no primitive that is not plain logic (a register bank a parameter left unused, a duplicated
+// register that lost its loads): on legend64 959 cells, which Vivado's opt_design removes and nextpnr placed,
+// routed and timed.  -o sweep=on removes them (off by default); a KEEP or DONT_TOUCH attribute on a cell, or on
+// the net it drives, keeps the cell and what feeds it.
+static void sweep_unread_logic(Context *ctx)
+{
+    pool<IdString> plain_logic;
+    for (const char *t : {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "LUT6_2", "INV", "FDRE", "FDSE", "FDCE",
+                          "FDPE", "FDRE_1", "FDSE_1", "FDCE_1", "FDPE_1", "MUXF7", "MUXF8", "CARRY4", "MUXCY", "XORCY",
+                          "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D", "RAM128X1S", "RAM128X1D", "RAM256X1S",
+                          "RAM256X1D", "RAM512X1S", "RAM512X1D", "RAM32M", "RAM64M"})
+        plain_logic.insert(ctx->id(t));
+    const IdString keep_attrs[] = {ctx->id("KEEP"), ctx->id("keep"), ctx->id("DONT_TOUCH"), ctx->id("dont_touch")};
+    pool<IdString> live;
+    std::vector<CellInfo *> work;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        bool kept = !plain_logic.count(ci->type);
+        for (IdString k : keep_attrs)
+            kept |= ci->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(ci->name);
+            work.push_back(ci);
+        }
+    }
+    // a keep attribute on a net keeps its driver (and so what feeds it)
+    for (auto &net : ctx->nets) {
+        CellInfo *drv = net.second->driver.cell;
+        if (drv == nullptr || live.count(drv->name))
+            continue;
+        bool kept = false;
+        for (IdString k : keep_attrs)
+            kept |= net.second->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(drv->name);
+            work.push_back(drv);
+        }
+    }
+    while (!work.empty()) {
+        CellInfo *ci = work.back();
+        work.pop_back();
+        for (auto &port : ci->ports) {
+            if (port.second.type == PORT_OUT || port.second.net == nullptr)
+                continue;
+            CellInfo *drv = port.second.net->driver.cell;
+            if (drv != nullptr && live.insert(drv->name).second)
+                work.push_back(drv);
+        }
+    }
+    std::vector<IdString> dead;
+    dict<IdString, int> by_type;
+    for (auto &cell : ctx->cells)
+        if (!live.count(cell.first)) {
+            dead.push_back(cell.first);
+            by_type[cell.second->type]++;
+        }
+    if (dead.empty())
+        return;
+    for (IdString name : dead) {
+        CellInfo *ci = ctx->cells.at(name).get();
+        for (auto &port : ci->ports)
+            if (port.second.net != nullptr)
+                ci->disconnectPort(port.first);
+    }
+    for (IdString name : dead)
+        ctx->cells.erase(name);
+    std::vector<IdString> dead_nets;
+    for (auto &net : ctx->nets)
+        if (net.second->driver.cell == nullptr && net.second->users.empty())
+            dead_nets.push_back(net.first);
+    // and every alias naming one (createNet makes a net its own alias; the frontend adds the netlist's other
+    // names), or a later lookup by alias or a new net of the same name would find a net that is gone
+    pool<IdString> gone(dead_nets.begin(), dead_nets.end());
+    std::vector<IdString> dead_aliases;
+    for (auto &alias : ctx->net_aliases)
+        if (gone.count(alias.second))
+            dead_aliases.push_back(alias.first);
+    for (IdString alias : dead_aliases)
+        ctx->net_aliases.erase(alias);
+    for (IdString name : dead_nets)
+        ctx->nets.erase(name);
+    std::string types;
+    for (auto &t : by_type)
+        types += stringf(" %d %s", t.second, t.first.c_str(ctx));
+    log_info("Removed %d cells nothing reads:%s\n", int(dead.size()), types.c_str());
+}
+
 void XilinxImpl::pack()
 {
     const ArchArgs &args = ctx->args;
     if (args.options.count("xdc")) {
         parse_xdc(args.options["xdc"].as<std::string>());
     }
+    // Opt-in (-o sweep=on): the pass names the cell types and attributes it looks for, and a new IdString
+    // before packing renumbers every one made after it
+    const std::string sweep = args.options.count("sweep") ? args.options.at("sweep").as<std::string>() : "off";
+    if (sweep != "off" && sweep != "0")
+        sweep_unread_logic(ctx);
     resolve_user_bels();
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site
@@ -1752,6 +1849,7 @@ void XilinxImpl::pack()
     packer.pack_cfg();
     packer.pack_clocking();
     packer.pack_gt();
+    packer.constrain_gt_bufhs();
     packer.generate_constraints();
     packer.pack_muxfs();
     packer.pack_carries();
@@ -1770,17 +1868,134 @@ void XilinxImpl::pack()
     packer.pack_lutffs();
 
     // Now that LUT-FF clusters exist, keep the sinks of every placed regional
-    // buffer (BUFIO/BUFR) inside the clock region that buffer drives.  The
+    // buffer (BUFIO/BUFR/BUFHCE) inside the clock region that buffer drives.  The
     // placer positions a cluster by its root, so the region must land on the
     // root -- walked inside constrain_regional_clock_sinks -- not on the
     // pre-cluster FF, which is why this runs after pack_lutffs() rather than
     // in constrain_bufios() alongside the bel binding.
+    //
+    // A BUFHCE drives the one clock region it sits in, so a LOC on it is a
+    // floorplan for everything it clocks: a design that gives each block its
+    // own BUFHCE gets each block placed in its own region, which nextpnr's
+    // XDC reader (no pblocks) has no other way to say.  An unplaced BUFHCE
+    // (no LOC, placed later) constrains nothing.
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        const bool is_regional_buffer = ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR;
+        const bool is_regional_buffer =
+                ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR || ci->type == id_BUFHCE_BUFHCE;
         const bool buffer_is_placed = ci->bel != BelId();
         if (is_regional_buffer && buffer_is_placed)
             packer.constrain_regional_clock_sinks(ci);
+    }
+
+    // -o macro-region=<prefix>:<buffer>[:<rows>][,...]
+    // A regional buffer's clock region holds only what that clock reaches --
+    // the flip-flops, BRAMs and DSPs -- and leaves a block's LUTs and carries
+    // free to wander, which stretches the very paths the region was meant to
+    // keep short.  This confines every cell whose name begins with <prefix>
+    // (a block spliced in under one prefix, as synthgui's lane_macro.py does)
+    // to the region of the placed buffer <buffer>.  With <rows>, the cells the
+    // clock does not reach (LUTs, carries) may lie up to that many tile rows
+    // above or below it -- the clock sinks stay inside: packing a dense block
+    // into exactly one region can be more than the greedy legaliser settles.
+    if (args.options.count("macro-region")) {
+        std::string spec = args.options["macro-region"].as<std::string>();
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            size_t end = spec.find(',', pos);
+            if (end == std::string::npos)
+                end = spec.size();
+            std::string item = spec.substr(pos, end - pos);
+            pos = end + 1;
+            if (item.empty())
+                continue;
+            int margin = 0;
+            size_t colon = item.rfind(':');
+            if (colon != std::string::npos && colon + 1 < item.size() &&
+                item.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
+                size_t c2 = item.rfind(':', colon - 1);
+                if (c2 != std::string::npos && colon > 0) {
+                    // more rows than the die has is the whole height: clipped below, and never an int overflow
+                    const std::string rows = item.substr(colon + 1);
+                    margin = rows.size() > 6 ? ctx->getGridDimY() : std::min(std::stoi(rows), ctx->getGridDimY());
+                    item = item.substr(0, colon);
+                    colon = c2;
+                }
+            }
+            if (colon == std::string::npos || colon == 0 || colon + 1 == item.size())
+                log_error("macro-region: '%s' is not <prefix>:<buffer cell>[:<rows>]\n", item.c_str());
+            std::string prefix = item.substr(0, colon);
+            IdString buf = ctx->id(item.substr(colon + 1));
+            IdString rname = ctx->id("clkregion_" + buf.str(ctx));
+            if (!ctx->cells.count(buf))
+                log_error("macro-region: no cell '%s'\n", buf.c_str(ctx));
+            if (!ctx->region.count(rname))
+                log_error("macro-region: '%s' has no clock region (is it a placed BUFHCE/BUFR/BUFIO with sinks?)\n",
+                          buf.c_str(ctx));
+            auto has_prefix = [&](const CellInfo *c) { return c->name.str(ctx).compare(0, prefix.size(), prefix) == 0; };
+            IdString target = rname;
+            if (margin > 0) {
+                int x0 = std::numeric_limits<int>::max(), y0 = x0, x1 = -1, y1 = -1;
+                for (BelId b : ctx->region.at(rname)->bels) {
+                    Loc l = ctx->getBelLocation(b);
+                    x0 = std::min(x0, l.x);
+                    x1 = std::max(x1, l.x);
+                    y0 = std::min(y0, l.y);
+                    y1 = std::max(y1, l.y);
+                }
+                // One region per buffer and margin, made once: a second entry for the same buffer must not
+                // replace a region that cells constrained by the first entry already point to.
+                target = ctx->id(stringf("macroregion_%s_%d", buf.c_str(ctx), margin));
+                // the margin stays on the die: getBelsByTile does not check
+                if (!ctx->region.count(target))
+                    ctx->createRectangularRegion(target, x0, std::max(0, y0 - margin), x1,
+                                                 std::min(ctx->getGridDimY() - 1, y1 + margin));
+            }
+            const Region *target_region = ctx->region.at(target).get();
+            int n = 0, matched = 0, outside = 0, conflicts = 0;
+            pool<IdString> placed_outside;
+            for (auto &cell : ctx->cells) {
+                CellInfo *ci = cell.second.get();
+                if (!has_prefix(ci))
+                    continue;
+                ++matched;
+                CellInfo *tgt = ci->cluster != IdString() ? ctx->getClusterRootCell(ci->cluster) : ci;
+                // a cluster rooted outside the block stays where its root goes
+                if (!has_prefix(tgt)) {
+                    ++outside;
+                    continue;
+                }
+                if (tgt->bel != BelId()) {
+                    // placed already (a LOC): it stays, but say so when that is outside the block's region
+                    if (!target_region->bels.count(tgt->bel) && placed_outside.insert(tgt->name).second)
+                        log_warning("macro-region: '%s' is placed at %s, outside region '%s'\n", tgt->name.c_str(ctx),
+                                    ctx->nameOfBel(tgt->bel), target.c_str(ctx));
+                    continue;
+                }
+                if (tgt->region != nullptr) {
+                    // its own clock region (a sink of the buffer) lies inside
+                    // the macro region; any other region is a contradiction,
+                    // not something to pass over quietly
+                    if (tgt->region->name != rname && tgt->region->name != target) {
+                        log_warning("macro-region: '%s' is already constrained to region '%s', not to '%s'\n",
+                                    tgt->name.c_str(ctx), tgt->region->name.c_str(ctx), target.c_str(ctx));
+                        ++conflicts;
+                    }
+                    continue;
+                }
+                ctx->constrainCellToRegion(tgt->name, target);
+                ++n;
+            }
+            if (matched == 0)
+                log_error("macro-region: no cell name begins with '%s'\n", prefix.c_str());
+            if (conflicts > 0)
+                log_error("macro-region: %d cell(s) under '%s' are constrained to another region; one block, one "
+                          "region\n",
+                          conflicts, prefix.c_str());
+            log_info("    macro-region: %d cell(s) under '%s' constrained to the clock region of '%s'%s%s\n", n,
+                     prefix.c_str(), buf.c_str(ctx), margin ? stringf(" +/- %d rows", margin).c_str() : "",
+                     outside ? stringf(" (%d in clusters rooted outside it)", outside).c_str() : "");
+        }
     }
 }
 NEXTPNR_NAMESPACE_END

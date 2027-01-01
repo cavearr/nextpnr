@@ -137,6 +137,10 @@ struct XilinxPacker
     void constrain_srl_cascades();
 
     void split_carry4s();
+    // split_carry4s(): the MUXCY in position 0 of each CARRY4 that has a BEL,
+    // with that CARRY4's name and BEL, so pack_carries() can give both to the
+    // CARRY4 it builds there
+    dict<IdString, std::pair<IdString, std::string>> placed_carry4_of_muxcy;
 
     // DistRAM
     dict<IdString, XFormRule> dram_rules, dram32_6_rules, dram32_5_rules;
@@ -163,6 +167,7 @@ struct XilinxPacker
 
     // Clocking
     BelId find_bel_with_short_route(WireId source, IdString beltype, IdString belpin);
+    BelId find_bel_upstream(WireId sink, IdString beltype, IdString belpin);
     bool try_preplace(CellInfo *cell, IdString port);
     void preplace_unique(CellInfo *cell);
     void generate_constraints();
@@ -181,7 +186,10 @@ struct XC7Packer : public XilinxPacker
 
     // Carries
     bool has_illegal_fanout(NetInfo *carry);
+    void tie_open_carry_inputs();
     void pack_carries();
+    void place_chain_by_carry4_bels(const std::vector<CellInfo *> &carry4s,
+                                    const std::vector<std::pair<int, std::string>> &placed_carry4s);
 
     // IO
     CellInfo *insert_ibuf(IdString name, IdString type, NetInfo *i, NetInfo *o);
@@ -201,12 +209,15 @@ struct XC7Packer : public XilinxPacker
     SiteIndex get_ioctrl_site(BelId io_bel);
     SiteIndex get_odelay_site(BelId io_bel, const CellInfo *cell);
     SiteIndex get_idelay_site(BelId io_bel, const CellInfo *cell);
+    bool pad_can_lend_its_idelay(BelId input_bel, const CellInfo *cell);
+    void place_fabric_idelay(CellInfo *ci, dict<IdString, BelId> &iodelay_to_io);
     // OSERDESE2 masters whose OFB feeds an ISERDESE2 (loopback, no IOB anchor)
     std::unordered_set<CellInfo *> unconstrained_oserdes;
     // Call before packing constants
     void prepare_iologic();
 
     void pack_iologic();
+    void replicate_idelayctrl(CellInfo *idelayctrl, const std::set<SiteIndex> &ioctrl_sites);
     void pack_idelayctrl();
     void pack_cfg();
     // JTAG chain number -> the BSCAN bel of the site that serves it.  USER<n>
@@ -227,13 +238,21 @@ struct XC7Packer : public XilinxPacker
     void bufgmux_to_bufgctrl(CellInfo *ci);
     void prepare_clocking();
     void pack_plls();
+    void connect_internal_feedback(CellInfo *ci);
     void pack_gbs();
     void preplace_clocking();
+    // Bind the BUFIOs, BUFRs and BUFMRs a LOC or BEL places, before
+    // constrain_bufios() picks sites for the others.
+    void bind_constrained_regional_buffers();
     // Bind every pad-fed BUFIO/BUFR to the one site its pad can reach, and
     // keep each such buffer's sinks inside the clock region it drives; run
     // from pack_gbs(), after pack_io() has placed the pads.
     void constrain_bufios();
+    void constrain_bufmr_sinks();
     void constrain_regional_clock_sinks(CellInfo *buf);
+    // Move a BUFH clocking a GT channel, and its PLL/MMCM, to the GT's clock
+    // region; run after pack_gt(), which places the GT channels.
+    void constrain_gt_bufhs();
     void pack_clocking();
 
     // BRAM
