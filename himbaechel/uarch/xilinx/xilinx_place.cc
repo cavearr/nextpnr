@@ -50,6 +50,8 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
     if (lts.cells[(3 << 4) | BEL_5LUT] != nullptr && get_tags(lts.cells[(3 << 4) | BEL_5LUT])->lut.is_memory)
         small_memory = true;
     NetInfo *wclk = nullptr;
+    // polarity of the write clock: the half-slice clock inverter is shared with the flipflops
+    bool wclk_inv = false;
 
     // SLICEM-only guard, run UNCONDITIONALLY (not behind the per-eight dirty
     // cache in the loop below).  A distributed-RAM / SRL LUT (is_memory /
@@ -198,11 +200,16 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     return false;
                 }
                 if (lut6->lut.is_memory || lut6->lut.is_srl) {
-                    if (wclk == nullptr)
+                    if (wclk == nullptr) {
                         wclk = lut6->lut.wclk;
-                    else if (lut6->lut.wclk != wclk) {
-                        DBG();
-                        return false;
+                        wclk_inv = lut6->lut.wclk_inv;
+                    } else {
+                        const bool wclk_differs = lut6->lut.wclk != wclk;
+                        const bool wclk_polarity_differs = lut6->lut.wclk_inv != wclk_inv;
+                        if (wclk_differs || wclk_polarity_differs) {
+                            DBG();
+                            return false;
+                        }
                     }
                 }
                 if (lut5) {
@@ -223,19 +230,25 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         DBG();
                         return false;
                     }
-                    // If more than 5 total inputs are used, need to check number of shared input
-                    bool must_share_inputs = !srl_pair && (lut6->lut.input_count + lut5->lut.input_count) > 5;
+                    // The pair shares A1-A5 (A6 is tied high), so together they may read at most
+                    // 5 distinct nets: fixup_placement gives each one a pin.  Counted as distinct
+                    // nets, not as matching pin pairs, which a net on two pins of one LUT counts
+                    // twice (a 6-net pair then passed here and failed connectPort there).
+                    const bool must_share_inputs = !srl_pair && (lut6->lut.input_count + lut5->lut.input_count) > 5;
                     if (must_share_inputs) {
-                        int shared = 0, need_shared = (lut6->lut.input_count + lut5->lut.input_count - 5);
+                        std::set<const NetInfo *> nets;
                         for (int j = 0; j < lut6->lut.input_count; j++) {
-                            for (int k = 0; k < lut5->lut.input_count; k++) {
-                                if (lut6->lut.input_sigs[j] == lut5->lut.input_sigs[k])
-                                    shared++;
-                                if (shared >= need_shared)
-                                    break;
-                            }
+                            const bool pin_has_net = lut6->lut.input_sigs[j] != nullptr;
+                            if (pin_has_net)
+                                nets.insert(lut6->lut.input_sigs[j]);
                         }
-                        if (shared < need_shared) {
+                        for (int k = 0; k < lut5->lut.input_count; k++) {
+                            const bool pin_has_net = lut5->lut.input_sigs[k] != nullptr;
+                            if (pin_has_net)
+                                nets.insert(lut5->lut.input_sigs[k]);
+                        }
+                        const bool more_than_five_nets = nets.size() > 5;
+                        if (more_than_five_nets) {
                             DBG();
                             return false;
                         }
@@ -248,11 +261,16 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     return false; // Memory and SRLs only valid in SLICEMs
                 }
                 if (lut5->lut.is_srl) {
-                    if (wclk == nullptr)
+                    if (wclk == nullptr) {
                         wclk = lut5->lut.wclk;
-                    else if (lut5->lut.wclk != wclk) {
-                        DBG();
-                        return false;
+                        wclk_inv = lut5->lut.wclk_inv;
+                    } else {
+                        const bool wclk_differs = lut5->lut.wclk != wclk;
+                        const bool wclk_polarity_differs = lut5->lut.wclk_inv != wclk_inv;
+                        if (wclk_differs || wclk_polarity_differs) {
+                            DBG();
+                            return false;
+                        }
                     }
                 }
                 // 5LUT can use at most 5 inputs and 1 output
@@ -495,6 +513,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                             continue;
                         if (lut->lut.wclk != nullptr) {
                             wclk = lut->lut.wclk;
+                            wclk_inv = lut->lut.wclk_inv;
                             break;
                         }
                     }
@@ -509,6 +528,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // from gatecat/nextpnr-xilinx#98.)
             if (i == 0) {
                 NetInfo *we = nullptr;
+                bool we_seen = false;
                 for (int z = 4 * i; z < 4 * (i + 1); z++) {
                     for (int k = 0; k < 2; k++) {
                         auto lut = get_tags(lts.cells[z << 4 | (BEL_6LUT + k)]);
@@ -518,17 +538,15 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         bool lut_is_not_memory_or_srl = !lut->lut.is_memory && !lut->lut.is_srl;
                         if (lut_is_not_memory_or_srl)
                             continue;
-                        bool lut_has_no_we = lut->lut.we == nullptr;
-                        if (lut_has_no_we)
-                            continue;
-                        bool we_not_yet_recorded = we == nullptr;
-                        bool we_disagrees_with_recorded = we != lut->lut.we;
-                        if (we_not_yet_recorded) {
-                            we = lut->lut.we;
-                        } else if (we_disagrees_with_recorded) {
+                        // A WE that is not connected is a value of its own: beside
+                        // a cell that has one, it would obey that one.
+                        const bool we_disagrees_with_recorded = we_seen && lut->lut.we != we;
+                        if (we_disagrees_with_recorded) {
                             DBG();
                             return false;
                         }
+                        we = lut->lut.we;
+                        we_seen = true;
                     }
                 }
             }
@@ -574,7 +592,10 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         }
                     } else {
                         clk = ff->ff.clk;
-                        if (i == 0 && wclk != nullptr && clk != wclk) {
+                        const bool ff_in_the_memory_half = i == 0 && wclk != nullptr;
+                        const bool ff_clock_is_not_wclk = clk != wclk;
+                        const bool ff_polarity_is_not_wclk = ff->ff.is_clkinv != wclk_inv;
+                        if (ff_in_the_memory_half && (ff_clock_is_not_wclk || ff_polarity_is_not_wclk)) {
                             DBG();
                             return false;
                         }
@@ -597,12 +618,97 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
     return true;
 }
 
+// Validity is decided for the whole tile, so the bel a check stops at can be an empty one.  Name the
+// cells instead: those without any one of which the tile would be legal, or all of them when no single
+// cell is to blame.
+void XilinxImpl::explain_invalid_logic_tile(BelId bel) const
+{
+    // Validity is per tile and the caller asks per bel: say it once per tile.
+    const bool tile_already_explained = explained_tiles.count(bel.tile) != 0;
+    if (tile_already_explained)
+        return;
+    explained_tiles.insert(bel.tile);
+    const LogicTileStatus &lts = *tile_status.at(bel.tile).lts;
+    std::vector<CellInfo *> cells, culprits;
+    for (CellInfo *ci : lts.cells) {
+        const bool slot_is_used = ci != nullptr;
+        if (slot_is_used)
+            cells.push_back(ci);
+    }
+    for (CellInfo *ci : cells) {
+        LogicTileStatus without = lts;
+        for (auto &slot : without.cells) {
+            const bool slot_holds_this_cell = slot == ci;
+            if (slot_holds_this_cell)
+                slot = nullptr;
+        }
+        for (auto &eight : without.eights)
+            eight.dirty = true;
+        for (auto &half : without.halfs)
+            half.dirty = true;
+        const bool tile_is_legal_without_it = xc7_logic_tile_valid(bel_tile_type(bel), without);
+        if (tile_is_legal_without_it)
+            culprits.push_back(ci);
+    }
+    const bool no_single_cell_is_to_blame = culprits.empty();
+    if (no_single_cell_is_to_blame)
+        culprits = cells;
+    std::string names;
+    for (CellInfo *ci : culprits)
+        names += stringf("%s'%s' (%s)", names.empty() ? "" : ", ", ctx->nameOf(ci), ctx->nameOfBel(ci->bel));
+    // Under --force the placer goes on after a failed check and only warns; a
+    // nonfatal error here would still make the run exit with 1.
+    const bool the_run_goes_on = ctx->force;
+    if (the_run_goes_on)
+        log_warning("illegal placement in logic tile %s: %s\n", ctx->getBelName(bel)[0].c_str(ctx), names.c_str());
+    else
+        log_nonfatal_error("illegal placement in logic tile %s: %s\n", ctx->getBelName(bel)[0].c_str(ctx),
+                           names.c_str());
+}
+
 bool XilinxImpl::isBelLocationValid(BelId bel, bool explain_invalid) const
 {
+    if (prw_active) {
+        // a window cell outside the window, or any other cell inside it
+        const CellInfo *ci = ctx->getBoundBelCell(bel);
+        const bool bel_is_in_the_window = prw_tile[bel.tile] != 0;
+        if (ci != nullptr && bel_is_in_the_window != pr_window_cell(ci))
+            return false;
+    }
+    const bool tile_is_closed_to_new_cells = !frozen_tiles.empty() && frozen_tiles.count(bel.tile) != 0;
+    if (tile_is_closed_to_new_cells) {
+        // a cell that would be new in a closed tile: the design did not pin it there
+        auto would_be_a_new_cell = [&](CellInfo *ci) { return ci != nullptr && ci->attrs.count(id_BEL) == 0; };
+        const bool bel_is_in_a_logic_tile = is_logic_tile(bel);
+        const bool bel_is_in_a_bram_tile = is_bram_tile(bel);
+        if (bel_is_in_a_logic_tile) {
+            const bool the_logic_tile_has_a_status = tile_status.at(bel.tile).lts != nullptr;
+            if (the_logic_tile_has_a_status) {
+                for (CellInfo *ci : tile_status.at(bel.tile).lts->cells) {
+                    const bool this_would_be_a_new_cell = would_be_a_new_cell(ci);
+                    if (this_would_be_a_new_cell)
+                        return false;
+                }
+            }
+        } else if (bel_is_in_a_bram_tile) {
+            const bool the_bram_tile_has_a_status = tile_status.at(bel.tile).bts != nullptr;
+            if (the_bram_tile_has_a_status) {
+                for (CellInfo *ci : tile_status.at(bel.tile).bts->cells) {
+                    const bool this_would_be_a_new_cell = would_be_a_new_cell(ci);
+                    if (this_would_be_a_new_cell)
+                        return false;
+                }
+            }
+        }
+    }
     if (is_logic_tile(bel)) {
         if (!tile_status.at(bel.tile).lts)
             return true;
-        return xc7_logic_tile_valid(bel_tile_type(bel), *tile_status.at(bel.tile).lts);
+        const bool tile_is_valid = xc7_logic_tile_valid(bel_tile_type(bel), *tile_status.at(bel.tile).lts);
+        const bool explain_the_illegal_tile = !tile_is_valid && explain_invalid;
+        if (explain_the_illegal_tile)
+            explain_invalid_logic_tile(bel);
+        return tile_is_valid;
     } else if (is_bram_tile(bel)) {
         const auto &bts = tile_status.at(bel.tile).bts;
         if (!bts)
@@ -629,6 +735,216 @@ bool XilinxImpl::isBelLocationValid(BelId bel, bool explain_invalid) const
         }
     }
     return true;
+}
+
+// The bel a RAMB36E1 cascade continues on from `bel`: the chipdb wires its
+// CASCADEOUTA (site wire -> tile wire -> the next BRAM tile's CASCADEINA ->
+// site wire) to the CASCADEINA of exactly one other RAMB36, in the BRAM tile
+// above; BelId() at the top of a column.
+BelId XilinxImpl::bram_cascade_next(BelId bel) const
+{
+    IdString cascade_in = ctx->id("CASCADEINA");
+    std::vector<WireId> frontier{ctx->getBelPinWire(bel, ctx->id("CASCADEOUTA"))}, next;
+    for (int hop = 0; hop < 3; hop++) {
+        next.clear();
+        for (WireId wire : frontier) {
+            const bool no_wire = wire == WireId();
+            if (no_wire)
+                continue;
+            for (PipId pip : ctx->getPipsDownhill(wire))
+                next.push_back(ctx->getPipDstWire(pip));
+        }
+        for (WireId wire : next) {
+            for (auto bp : ctx->getWireBelPins(wire)) {
+                const bool is_next_cascade_input =
+                        bp.pin == cascade_in && bp.bel != bel && ctx->getBelType(bp.bel) == id_RAMB36E1_RAMB36E1;
+                if (is_next_cascade_input)
+                    return bp.bel;
+            }
+        }
+        frontier.swap(next);
+    }
+    return BelId();
+}
+
+bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
+                                     std::vector<std::pair<CellInfo *, BelId>> &placement) const
+{
+    CellInfo *root = getClusterRootCell(cluster);
+    const bool is_a_bram_cascade = root->type == id_RAMB36E1_RAMB36E1;
+    // A carry chain's positions are written for the first slice of a logic tile.  The second slice
+    // has the same carry column, sixty-four z positions up; Vivado uses both.
+    const bool is_a_carry_chain = carry_chains_in_both_slices() && root->type == id_CARRY4 && root->constr_abs_z;
+    if (is_a_carry_chain) {
+        Loc root_loc = ctx->getBelLocation(root_bel);
+        const int second = (root_loc.z >> 4) >= 4 ? (4 << 4) : 0;
+        {
+            static const bool dbg = getenv("NPNR_CARRY_DBG") != nullptr;
+            placement.clear();
+            root_loc.z = root->constr_z + second;
+            root_bel = ctx->getBelByLocation(root_loc);
+            const bool root_has_no_carry_bel = root_bel == BelId() || !ctx->isValidBelForCellType(root->type, root_bel);
+            if (root_has_no_carry_bel)
+                return false;
+            placement.emplace_back(root, root_bel);
+            // The packer writes block k of a chain at row -(k + k/25): one row skipped every 25 blocks, a
+            // guess at where the rows without logic fall.  Where they really fall depends on the root's
+            // row, so block k goes to the k-th CARRY4 up the column from the root (carry4_next()).
+            std::vector<BelId> carry4_of_block{root_bel};
+            auto row_for = [&](int constr_y) {
+                const int dy = -constr_y, k = dy - dy / 26;
+                while (int(carry4_of_block.size()) <= k) {
+                    const BelId below = carry4_of_block.back();
+                    carry4_of_block.push_back(below == BelId() ? BelId() : carry4_next(below, true));
+                }
+                const bool block_has_a_carry4 = carry4_of_block.at(k) != BelId();
+                return block_has_a_carry4 ? ctx->getBelLocation(carry4_of_block.at(k)).y : -1;
+            };
+            for (CellInfo *child : root->constr_children) {
+                Loc loc;
+                loc.x = root_loc.x + child->constr_x;
+                loc.y = child->constr_y <= 0 ? row_for(child->constr_y) : root_loc.y + child->constr_y;
+                const bool block_has_no_row = loc.y < 0;
+                if (block_has_no_row)
+                    return false;
+                loc.z = child->constr_abs_z ? child->constr_z + second : root_loc.z + child->constr_z;
+                BelId bel = ctx->getBelByLocation(loc);
+                const bool child_has_no_bel = bel == BelId() || !ctx->isValidBelForCellType(child->type, bel);
+                if (child_has_no_bel) {
+                    const bool explain = dbg;
+                    if (explain)
+                        log_info("carry chain %s at %s: %s %s (offset %d,%d z %d%s) has no bel at %d,%d,%d%s\n",
+                                 ctx->nameOf(root), ctx->nameOfBel(root_bel), child->type.c_str(ctx), ctx->nameOf(child),
+                                 child->constr_x, child->constr_y, child->constr_z, child->constr_abs_z ? " abs" : "",
+                                 loc.x, loc.y, loc.z, bel == BelId() ? "" : " of its type");
+                    return false;
+                }
+                placement.emplace_back(child, bel);
+            }
+            return true;
+        }
+    }
+    if (!is_a_bram_cascade)
+        return HimbaechelAPI::getClusterPlacement(cluster, root_bel, placement);
+    const bool root_bel_fits = ctx->isValidBelForCellType(root->type, root_bel);
+    if (!root_bel_fits)
+        return false;
+    placement.clear();
+    placement.emplace_back(root, root_bel);
+    BelId bel = root_bel;
+    for (CellInfo *child : root->constr_children) {
+        bel = bram_cascade_next(bel);
+        const bool the_column_continues = bel != BelId();
+        if (!the_column_continues)
+            return false;
+        placement.emplace_back(child, bel);
+    }
+    return true;
+}
+
+// -o carry-both-slices=1, or a placement given from outside (-o preplaced): a carry chain may sit in
+// either slice of a logic tile, and crosses the rows without logic where they fall.  Off by default:
+// on one trial the placer's own result was worse with the choice (60.85 against 68.23 MHz), for
+// reasons not yet found.
+bool XilinxImpl::carry_chains_in_both_slices() const
+{
+    const auto &options = ctx->args.options;
+    const bool option_is_on = options.count("carry-both-slices") &&
+                              options.at("carry-both-slices").as<std::string>() != "0" &&
+                              options.at("carry-both-slices").as<std::string>() != "off";
+    return options.count("preplaced") || option_is_on;
+}
+
+// The CARRY4 a carry chain goes on to from `bel` (up), or comes from (down), in the same column and
+// slice: the next row, or the row after it when the next one has no logic (an HCLK or BRKH row, which
+// the carry crosses).  A longer run of rows without a CARRY4 is a hard block (PCIe, the configuration
+// centre) that the carry does not cross: BelId().  On every die of the chipdbs this is where the CO3 ->
+// CIN wire of each CARRY4 leads.
+BelId XilinxImpl::carry4_next(BelId bel, bool up) const
+{
+    const Loc loc = ctx->getBelLocation(bel);
+    const int step = up ? -1 : 1;
+    for (int rows = 1; rows <= 2; rows++) {
+        const int y = loc.y + rows * step;
+        const bool row_is_on_the_grid = y >= 0 && y < ctx->getGridDimY();
+        if (!row_is_on_the_grid)
+            return BelId();
+        // A tile of the same type has the bel at the same index: no search through the tile's bels, which
+        // the legaliser would otherwise pay for on every step up every chain it tries (getClusterPlacement()).
+        BelId next(tile_by_xy(ctx->chip_info, loc.x, y), bel.index);
+        const bool tile_has_the_bel_at_its_index =
+                next.index < chip_tile_info(ctx->chip_info, next.tile).bels.ssize() &&
+                chip_bel_info(ctx->chip_info, next).z == loc.z;
+        if (!tile_has_the_bel_at_its_index)
+            next = ctx->getBelByLocation(Loc(loc.x, y, loc.z));
+        const bool row_has_a_carry4 = next != BelId() && ctx->isValidBelForCellType(id_CARRY4, next);
+        if (row_has_a_carry4)
+            return next;
+    }
+    return BelId();
+}
+
+// The runs of CARRY4s up each column and slice that a carry chain can take, one after another
+// (carry4_next()): each CARRY4 site's run and place in it, from the bottom, and the row of each place.
+void XilinxImpl::index_carry4_runs()
+{
+    carry4_run_of.clear();
+    carry4_run_rows.clear();
+    for (BelId bel : ctx->getBels()) {
+        const bool starts_a_run = ctx->isValidBelForCellType(id_CARRY4, bel) && carry4_next(bel, false) == BelId();
+        if (!starts_a_run)
+            continue;
+        std::vector<int> rows;
+        for (BelId next = bel; next != BelId(); next = carry4_next(next, true)) {
+            carry4_run_of[next] = std::make_pair(int(carry4_run_rows.size()), int(rows.size()));
+            rows.push_back(ctx->getBelLocation(next).y);
+        }
+        carry4_run_rows.push_back(std::move(rows));
+    }
+}
+
+// constr_y of a cascade block is only an estimate (5 rows per link; 6 across
+// a clock-region or BRKH row).  Once the root is placed, the offset is the
+// real one along the chipdb wires -- placer1 checks a child against this
+// offset, and with the estimate it rejected a legal pair 6 rows apart.
+// So is constr_y of a carry chain's block in both slices: once the root is
+// placed, the block's row is the one getClusterPlacement() gives it.
+Loc XilinxImpl::getClusterOffset(const CellInfo *cell) const
+{
+    CellInfo *root = getClusterRootCell(cell->cluster);
+    const bool in_a_bram_cascade = root->type == id_RAMB36E1_RAMB36E1 && root != cell;
+    const bool root_is_placed = root->bel != BelId();
+    // The runs of CARRY4s exist only with carry chains in both slices (index_carry4_runs()); the placers ask
+    // this for every member of a cluster, over and over, so it is a lookup
+    const bool in_a_carry_chain = root->type == id_CARRY4 && root->constr_abs_z && root != cell && cell->constr_y <= 0;
+    const bool rows_follow_the_carry4s = in_a_carry_chain && root_is_placed && !carry4_run_of.empty();
+    if (rows_follow_the_carry4s) {
+        const int dy = -cell->constr_y, k = dy - dy / 26;
+        auto run = carry4_run_of.find(root->bel);
+        const bool run_reaches_the_block = run != carry4_run_of.end() &&
+                                           run->second.second + k < int(carry4_run_rows.at(run->second.first).size());
+        if (run_reaches_the_block) {
+            const std::vector<int> &rows = carry4_run_rows.at(run->second.first);
+            return Loc(cell->constr_x, rows.at(run->second.second + k) - rows.at(run->second.second), 0);
+        }
+    }
+    const bool offset_follows_the_chipdb = in_a_bram_cascade && root_is_placed;
+    if (!offset_follows_the_chipdb)
+        return HimbaechelAPI::getClusterOffset(cell);
+    Loc root_loc = ctx->getBelLocation(root->bel);
+    BelId bel = root->bel;
+    for (CellInfo *child : root->constr_children) {
+        bel = bram_cascade_next(bel);
+        const bool the_column_ends = bel == BelId();
+        if (the_column_ends)
+            break;
+        const bool reached_this_block = child == cell;
+        if (reached_this_block) {
+            Loc loc = ctx->getBelLocation(bel);
+            return Loc(loc.x - root_loc.x, loc.y - root_loc.y, 0);
+        }
+    }
+    return HimbaechelAPI::getClusterOffset(cell);
 }
 
 void XilinxImpl::fixup_placement()
@@ -869,6 +1185,104 @@ void XilinxImpl::fixup_routing()
                 }
             }
         }
+    }
+
+    /*
+     * Keep each net's route consistent with the remapping above. A used permutation pip runs from physical pin j's tile wire
+     * to logical pin i's site wire; the LUT port is now physical pin j, so the route must end at j's site wire, or
+     * Context::getNetinfoRouteDelay cannot walk from the sink back to the source and STA and the SDF fall back to
+     * predictArcDelay (an estimate) for every permuted LUT input. Replace each non-identity permutation pip with the identity
+     * pip from the same tile wire: same physical pin, so the same timing class, and FASM writes no permutation pips.
+     * Unbind all first: two nets can swap pins, and each new end is the other's old one.
+     */
+    {
+        std::vector<std::pair<NetInfo *, std::pair<PipId, PlaceStrength>>> swaps;
+        for (auto &net : ctx->nets) {
+            NetInfo *ni = net.second.get();
+            for (auto &wire : ni->wires) {
+                PipId pip = wire.second.pip;
+                const bool no_pip = pip == PipId();
+                if (no_pip)
+                    continue;
+                auto &pd = chip_pip_info(ctx->chip_info, pip);
+                const bool not_permutation = pd.flags != PIP_LUT_PERMUTATION;
+                if (not_permutation)
+                    continue;
+                int cfg = reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get())->pip_config;
+                const bool already_identity = ((cfg >> 4) & 0xF) == (cfg & 0xF);
+                if (already_identity)
+                    continue;
+                swaps.push_back({ni, {pip, wire.second.strength}});
+            }
+        }
+        int unmatched = 0;
+        struct Rebind
+        {
+            NetInfo *net;
+            PipId old_pip, new_pip;
+            PlaceStrength strength;
+        };
+        std::vector<Rebind> binds;
+        for (auto &s : swaps) {
+            PipId pip = s.second.first;
+            int cfg = reinterpret_cast<const XlnxPipExtraDataPOD *>(chip_pip_info(ctx->chip_info, pip).extra_data.get())
+                              ->pip_config;
+            PipId ident;
+            for (PipId p : ctx->getPipsDownhill(ctx->getPipSrcWire(pip))) {
+                auto &qd = chip_pip_info(ctx->chip_info, p);
+                const bool not_permutation = qd.flags != PIP_LUT_PERMUTATION;
+                if (not_permutation)
+                    continue;
+                int qc = reinterpret_cast<const XlnxPipExtraDataPOD *>(qd.extra_data.get())->pip_config;
+                const bool is_identity_of_same_pin = (qc >> 8) == (cfg >> 8) &&
+                                                     ((qc >> 4) & 0xF) == ((cfg >> 4) & 0xF) &&
+                                                     (qc & 0xF) == ((cfg >> 4) & 0xF);
+                if (is_identity_of_same_pin) {
+                    ident = p;
+                    break;
+                }
+            }
+            const bool no_identity = ident == PipId();
+            if (no_identity) {
+                unmatched++;
+                continue;
+            }
+            binds.push_back({s.first, pip, ident, s.second.second});
+        }
+        for (auto &b : binds) // all old ends free before any new one is taken
+            ctx->unbindPip(b.old_pip);
+        // One physical pin can feed several logical pins of the same LUTs (a net on two inputs): its permutation pips then share
+        // one identity pip, which the net may also hold already (one of the logical pins was the physical one). Bind it once.
+        int shared = 0, conflict = 0;
+        for (auto &b : binds) {
+            NetInfo *pn = ctx->getBoundPipNet(b.new_pip);
+            const bool net_holds_it_already = pn == b.net;
+            if (net_holds_it_already) {
+                shared++;
+                continue;
+            }
+            NetInfo *wn = ctx->getBoundWireNet(ctx->getPipDstWire(b.new_pip));
+            const bool held_by_another_net = pn != nullptr || wn != nullptr;
+            if (held_by_another_net) {
+                conflict++;
+                log_warning("permuted LUT input of net '%s': identity pip %s is held by net '%s', not re-bound\n",
+                            b.net->name.c_str(ctx), ctx->nameOfPip(b.new_pip), (pn ? pn : wn)->name.c_str(ctx));
+                // The old pip was unbound above; put it back so the input keeps a route (timed as an estimate, as
+                // before this block), unless an identity pip bound earlier in this loop took its wire.
+                const bool old_end_is_free = ctx->getBoundPipNet(b.old_pip) == nullptr &&
+                                             ctx->getBoundWireNet(ctx->getPipDstWire(b.old_pip)) == nullptr;
+                if (old_end_is_free)
+                    ctx->bindPip(b.old_pip, b.net, b.strength);
+                continue;
+            }
+            ctx->bindPip(b.new_pip, b.net, b.strength);
+        }
+        // Every swapped input was moved to its physical pin above, re-bound or not, so the timing is analysed again
+        // after this whenever there was one: an input left on its old pip is timed as an estimate from here on.
+        lut_perm_remapped = int(swaps.size());
+        log_info("    %d permuted LUT inputs re-bound to the identity pip of their physical pin (%d without one, %d sharing "
+                 "one, %d held by another net)\n",
+                 int(binds.size()), unmatched, shared, conflict);
     }
 
     /*

@@ -22,6 +22,7 @@
 #include <iterator>
 #include <queue>
 #include <unordered_set>
+#include <boost/algorithm/string.hpp>
 #include "chain_utils.h"
 #include "design_utils.h"
 #include "extra_data.h"
@@ -34,6 +35,43 @@
 #include "himbaechel_constids.h"
 
 NEXTPNR_NAMESPACE_BEGIN
+
+// find_bel_with_short_route() the other way: a free bel whose belpin reaches the
+// sink wire through the clock network, nearest first.
+BelId XilinxPacker::find_bel_upstream(WireId sink, IdString beltype, IdString belpin)
+{
+    if (sink == WireId())
+        return BelId();
+    const size_t max_visit = 1000000; // effort/runtime tradeoff
+    pool<WireId> visited;
+    std::queue<WireId> visit;
+    visit.push(sink);
+    while (!visit.empty() && visited.size() < max_visit) {
+        WireId cursor = visit.front();
+        visit.pop();
+        for (auto bp : ctx->getWireBelPins(cursor))
+            if (bp.pin == belpin && ctx->getBelType(bp.bel) == beltype && ctx->checkBelAvail(bp.bel))
+                return bp.bel;
+        for (auto pip : ctx->getPipsUphill(cursor)) {
+            WireId src = ctx->getPipSrcWire(pip);
+
+            IdString intent = ctx->getWireType(src);
+            // The wire types route_clocks() refuses, as in find_bel_with_short_route().
+            const bool wire_is_not_clock_routing =
+                    intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD,
+                              id_NODE_SINGLE, id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG,
+                              id_HQUAD, id_OPTDELAY, id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+            if (wire_is_not_clock_routing)
+                continue;
+
+            if (visited.count(src))
+                continue;
+            visit.push(src);
+            visited.insert(src);
+        }
+    }
+    return BelId();
+}
 
 BelId XilinxPacker::find_bel_with_short_route(WireId source, IdString beltype, IdString belpin)
 {
@@ -54,9 +92,16 @@ BelId XilinxPacker::find_bel_with_short_route(WireId source, IdString beltype, I
 
             IdString intent = ctx->getWireType(dst);
             // log_info("%s %s\n", ctx->nameOfWire(dst), ctx->nameOf(intent));
-            if (intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD, id_NODE_SINGLE,
-                          id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG, id_HQUAD, id_OPTDELAY,
-                          id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD))
+            // The wire types route_clocks() refuses.  Without PINBOUNCE a clock
+            // with no dedicated way to a free bel walks the FAN bounce chain of
+            // the fabric down to a CLK_BUFG_IMUX, and the bel found that way is
+            // locked "based on dedicated routing" on a site its clock cannot
+            // reach through the clock network.
+            const bool wire_is_not_clock_routing =
+                    intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD,
+                              id_NODE_SINGLE, id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG,
+                              id_HQUAD, id_OPTDELAY, id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+            if (wire_is_not_clock_routing)
                 continue;
 
             if (visited.count(dst))
@@ -95,14 +140,59 @@ bool XilinxPacker::try_preplace(CellInfo *cell, IdString port)
 
 void XilinxPacker::preplace_unique(CellInfo *cell)
 {
-    if (cell->attrs.count(id_BEL) || cell->bel != BelId())
+    const bool the_design_already_placed_this_cell = cell->attrs.count(id_BEL) != 0 || cell->bel != BelId();
+    if (the_design_already_placed_this_cell)
         return;
+    // a site another cell of this type is pinned to (BEL attribute, not yet
+    // bound) is not available either
+    pool<BelId> claimed;
+    for (auto &other : ctx->cells) {
+        const bool another_cell_of_this_type_is_pinned =
+                other.second->type == cell->type && other.second->attrs.count(id_BEL) != 0;
+        if (another_cell_of_this_type_is_pinned)
+            claimed.insert(ctx->getBelByNameStr(other.second->attrs.at(id_BEL).as_string()));
+    }
+    // The configuration logic listens to the top ICAP unless CTL0.ICAP_SELECT
+    // says otherwise, and an ICAPE2 on the bottom site reads back only zeros
+    // (measured on an xc7vx485t and an xc7a50t), so the first free site is the
+    // wrong default for this one.
+    if (cell->type == id_ICAP_ICAP) {
+        for (auto bel : ctx->getBels()) {
+            const bool is_a_free_top_icap = ctx->getBelType(bel) == cell->type && claimed.count(bel) == 0 &&
+                                            ctx->checkBelAvail(bel) &&
+                                            boost::contains(std::string(ctx->nameOfBel(bel)), "ICAP_X0Y1");
+            if (is_a_free_top_icap) {
+                ctx->bindBel(bel, cell, STRENGTH_LOCKED);
+                return;
+            }
+        }
+    }
     for (auto bel : ctx->getBels()) {
-        if (ctx->checkBelAvail(bel) && ctx->getBelType(bel) == cell->type) {
+        const bool bel_is_claimed_by_a_pinned_cell = claimed.count(bel) != 0;
+        if (bel_is_claimed_by_a_pinned_cell)
+            continue;
+        const bool bel_is_free_and_of_this_type =
+                ctx->checkBelAvail(bel) && ctx->getBelType(bel) == cell->type;
+        if (bel_is_free_and_of_this_type) {
             ctx->bindBel(bel, cell, STRENGTH_LOCKED);
             return;
         }
     }
+    // Nothing was bound. When the chipdb has no site of this type at all (an XADC on a family whose database does not
+    // describe it yet), the placer used to stop later with a message that did not say why.
+    bool chipdb_has_the_site = false;
+    for (auto bel : ctx->getBels()) {
+        const bool bel_is_of_this_type = ctx->getBelType(bel) == cell->type;
+        if (bel_is_of_this_type) {
+            chipdb_has_the_site = true;
+            break;
+        }
+    }
+    const bool chipdb_lacks_the_site = !chipdb_has_the_site;
+    if (chipdb_lacks_the_site)
+        log_error("%s '%s': the chipdb of %s has no %s site, so it cannot be placed\n",
+                  str_or_default(cell->attrs, id_X_ORIG_TYPE, cell->type.str(ctx)).c_str(), ctx->nameOf(cell),
+                  ctx->args.device.c_str(), cell->type.c_str(ctx));
 }
 
 // Undo a global buffer sitting between an input pad and a PLL/MMCM reference
@@ -180,6 +270,64 @@ void XC7Packer::bypass_pll_input_buffers()
                  removed);
 }
 
+// Vivado ties IGNORE1 of a BUFG or BUFGCE high: the unused I1 is never
+// waited for. pack_constants() has tied it low, to VCC through the site
+// inverter; clearing the inverter here, instead of tying the pin in
+// prepare_clocking(), keeps the users of the VCC net in their order, and with
+// them the routing of every design.
+void XC7Packer::raise_bufg_ignore1()
+{
+    for (CellInfo *ci : bufgs_ignoring_i1)
+        ci->params[id_IS_IGNORE1_INVERTED] = Property(0);
+}
+
+// BUFGMUX, BUFGMUX_1 and BUFGMUX_CTRL on a BUFGCTRL, as Vivado builds them:
+// BUFGMUX and BUFGMUX_1 switch on the clock enables (CE1 = S, CE0 = S through
+// the site inverter, S0 = S1 = 1), BUFGMUX_CTRL on the selects (S1 = S, S0 = S
+// inverted, CE0 = CE1 = 1). IGNORE0/IGNORE1 are low, or high with CLK_SEL_TYPE
+// "ASYNC". BUFGMUX_1 idles high (INIT_OUT).
+void XC7Packer::bufgmux_to_bufgctrl(CellInfo *ci)
+{
+    const std::string type = ci->type.str(ctx);
+    for (IdString port : {id_I0, id_I1, id_S}) {
+        const bool port_has_no_net = ci->getPort(port) == nullptr;
+        if (port_has_no_net)
+            log_error("%s '%s': port %s is not connected\n", type.c_str(), ci->name.c_str(ctx), port.c_str(ctx));
+    }
+    IdString clk_sel_type = ctx->id("CLK_SEL_TYPE");
+    const std::string sel = str_or_default(ci->params, clk_sel_type, "SYNC");
+    const bool sel_is_async = sel == "ASYNC";
+    const bool sel_is_unknown = !sel_is_async && sel != "SYNC";
+    if (sel_is_unknown)
+        log_error("%s '%s': CLK_SEL_TYPE must be \"SYNC\" or \"ASYNC\", not \"%s\"\n", type.c_str(),
+                  ci->name.c_str(ctx), sel.c_str());
+    ci->params.erase(clk_sel_type);
+
+    NetInfo *s = ci->getPort(id_S);
+    ci->type = id_BUFGCTRL;
+    const bool switches_on_selects = type == "BUFGMUX_CTRL";
+    if (switches_on_selects) {
+        ci->renamePort(id_S, id_S1);
+        ci->addInput(id_S0);
+        ci->connectPort(id_S0, s);
+        ci->params[id_IS_S0_INVERTED] = Property(1);
+        tie_port(ci, "CE0", true, true);
+        tie_port(ci, "CE1", true, true);
+    } else {
+        ci->renamePort(id_S, id_CE1);
+        ci->addInput(id_CE0);
+        ci->connectPort(id_CE0, s);
+        ci->params[id_IS_CE0_INVERTED] = Property(1);
+        tie_port(ci, "S0", true, true);
+        tie_port(ci, "S1", true, true);
+    }
+    tie_port(ci, "IGNORE0", sel_is_async, true);
+    tie_port(ci, "IGNORE1", sel_is_async, true);
+    const bool idles_high = type == "BUFGMUX_1";
+    if (idles_high)
+        ci->params[id_INIT_OUT] = Property(1);
+}
+
 void XC7Packer::prepare_clocking()
 {
     log_info("Preparing clocking...\n");
@@ -200,14 +348,16 @@ void XC7Packer::prepare_clocking()
             tie_port(ci, "CE0", true, true);
             tie_port(ci, "S0", true, true);
             tie_port(ci, "S1", false, true);
-            tie_port(ci, "IGNORE0", true, true);
+            tie_port(ci, "IGNORE0", false, true);
+            bufgs_ignoring_i1.push_back(ci);
         } else if (ci->type == id_BUFGCE) {
             ci->type = id_BUFGCTRL;
             ci->renamePort(id_I, id_I0);
             ci->renamePort(id_CE, id_CE0);
             tie_port(ci, "S0", true, true);
             tie_port(ci, "S1", false, true);
-            tie_port(ci, "IGNORE0", true, true);
+            tie_port(ci, "IGNORE0", false, true);
+            bufgs_ignoring_i1.push_back(ci);
         } else if (is_horizontal_clock_buffer) {
             // BUFH is the legacy non-CE spelling; both map to the BUFHCE bel
             // with CE tied active (port of nextpnr-xilinx pack_clocking_xc7.cc)
@@ -215,6 +365,11 @@ void XC7Packer::prepare_clocking()
             bool ce_is_connected = ci->ports.count(id_CE) && ci->getPort(id_CE) != nullptr;
             if (ce_is_connected)
                 ci->disconnectPort(id_CE);
+            tie_port(ci, "CE", true, true);
+        } else if (ci->type == id_BUFMR) {
+            // BUFMR is a BUFMRCE with CE tied active: the same site, and the
+            // same bits (Vivado folds a constant CE, see prjxray 045b).
+            ci->type = id_BUFMRCE;
             tie_port(ci, "CE", true, true);
         } else if (ci->type == id_BUFR) {
             // BUFR pins (I/CE/CLR/O) match the BUFR_BUFR bel one-to-one
@@ -226,8 +381,46 @@ void XC7Packer::prepare_clocking()
             // and the run dies with "no Bels remaining of type 'BUFIO'" while
             // the BUFIO_BUFIO sites sit unused.  (Port of nextpnr-xilinx #157.)
             ci->type = id_BUFIO_BUFIO;
+        } else {
+            // The BUFGMUX names have no constid: compare the string, as a
+            // ctx->id() here would intern them for every design.
+            const std::string &type = ci->type.str(ctx);
+            const bool is_bufgmux = type == "BUFGMUX" || type == "BUFGMUX_1" || type == "BUFGMUX_CTRL";
+            if (is_bufgmux)
+                bufgmux_to_bufgctrl(ci);
         }
     }
+}
+
+// With COMPENSATION "INTERNAL", which is what nextpnr takes when a design does not give it, CLKFBIN may be open or tied
+// to a constant: the PLL or the MMCM runs on the path from CLKFBOUT to CLKFBIN inside the tile, the same a design gets
+// by connecting the two itself, so connect them.  With any other COMPENSATION Vivado builds it with no feedback at all.
+void XC7Packer::connect_internal_feedback(CellInfo *ci)
+{
+    const NetInfo *feedback = ci->getPort(id_CLKFBIN);
+    const bool has_feedback = feedback != nullptr && feedback->name != ctx->id("$PACKER_GND_NET") &&
+                              feedback->name != ctx->id("$PACKER_VCC_NET");
+    if (has_feedback)
+        return;
+    const std::string compensation = str_or_default(ci->params, id_COMPENSATION, "INTERNAL");
+    const bool is_internal = compensation == "INTERNAL";
+    if (!is_internal)
+        log_error("PLL '%s' has no clock on CLKFBIN and COMPENSATION \"%s\", so it would run without feedback; connect "
+                  "CLKFBIN, or set COMPENSATION to \"INTERNAL\"\n",
+                  ctx->nameOf(ci), compensation.c_str());
+    const IdString clkfbout = ctx->id("CLKFBOUT");
+    ci->disconnectPort(id_CLKFBIN);
+    const bool input_is_missing = ci->ports.count(id_CLKFBIN) == 0;
+    if (input_is_missing)
+        ci->addInput(id_CLKFBIN);
+    const bool output_is_missing = ci->ports.count(clkfbout) == 0;
+    if (output_is_missing)
+        ci->addOutput(clkfbout);
+    const bool output_is_open = ci->getPort(clkfbout) == nullptr;
+    if (output_is_open)
+        ci->connectPort(clkfbout, ctx->createNet(ctx->id(ci->name.str(ctx) + "$internal_feedback")));
+    ci->connectPort(id_CLKFBIN, ci->getPort(clkfbout));
+    log_info("    PLL '%s' uses its internal feedback\n", ctx->nameOf(ci));
 }
 
 void XC7Packer::pack_plls()
@@ -245,6 +438,9 @@ void XC7Packer::pack_plls()
     generic_xform(pll_rules);
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
+        const bool is_7series_pll = ci->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV);
+        if (is_7series_pll)
+            connect_internal_feedback(ci);
         if (ci->type == id_MMCM_MMCM_TOP) {
             // Fixup parameters
             for (int i = 1; i <= 2; i++)
@@ -291,10 +487,28 @@ void XC7Packer::pack_gbs()
     // but this is where the clock buffers get their bels and it has to run
     // after pack_io() has placed the pads it reads.
     constrain_bufios();
+    // The BUFIOs and BUFRs a BUFMR drives, now that the BUFMR has its site
+    // and pack_iologic() has put the I/O logic at its pads.
+    constrain_bufmr_sinks();
 }
 
 void XC7Packer::preplace_clocking()
 {
+    // The XDC's LOCs on these cells first.  Each site picked below follows
+    // from where the driver sits and from which sites are still free; a LOC
+    // applied after that (prePlace) moves the driver, or evicts a cell from
+    // the site it names, and leaves the loads chosen here on sites the clock
+    // cannot reach through the clock network.  Only when there is such a LOC:
+    // resolving one names every site of the device, and those names are
+    // IdStrings the rest of the flow would otherwise create later.
+    const pool<IdString> clocking_types{
+            id_BUFGCTRL,    id_BUFG_BUFG,           id_BUFHCE_BUFHCE,        id_MMCM_MMCM_TOP,
+            id_PLL_PLL_TOP, id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV};
+    const bool a_clocking_cell_has_a_loc = std::any_of(ctx->cells.begin(), ctx->cells.end(), [&](const auto &cell) {
+        return clocking_types.count(cell.second->type) && cell.second->attrs.count(id_LOC);
+    });
+    if (a_clocking_cell_has_a_loc)
+        uarch->apply_loc_constraints(clocking_types);
     bool did_something = false;
     do {
         did_something = false;
@@ -324,13 +538,66 @@ void XC7Packer::preplace_clocking()
 // A table of pad->site pairs would answer the same question for artix7 today
 // and be wrong for the next family; the graph is per-part data and already
 // knows.
+// A regional buffer's LOC or BEL is applied after packing, at prePlace and in
+// the placer.  Everything here that depends on the buffer's site runs before
+// that: the clock rectangle of its sinks (constrain_regional_clock_sinks) is
+// only made for a buffer that has a bel by then, so a LOC'd BUFR fed from
+// anything but a pad got none, and its sinks were placed anywhere.  A pad-fed
+// one was bound to the pad's dedicated site and then moved by its LOC,
+// leaving the rectangle on the old site.  Bind the user's sites first.
+void XC7Packer::bind_constrained_regional_buffers()
+{
+    const pool<IdString> regional_types{id_BUFIO_BUFIO, id_BUFR_BUFR, id_BUFMRCE};
+    const bool a_regional_buffer_has_a_loc = std::any_of(ctx->cells.begin(), ctx->cells.end(), [&](const auto &cell) {
+        return regional_types.count(cell.second->type) && cell.second->attrs.count(id_LOC);
+    });
+    if (a_regional_buffer_has_a_loc)
+        uarch->apply_loc_constraints(regional_types);
+
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_regional_buffer = regional_types.count(ci->type) > 0;
+        auto attr = ci->attrs.find(id_BEL);
+        const bool has_a_bel_attribute = attr != ci->attrs.end();
+        const bool nothing_to_bind = !is_regional_buffer || !has_a_bel_attribute;
+        if (nothing_to_bind)
+            continue;
+        // A bel that does not exist, is of another type or is taken is
+        // reported by the placer, which checks every BEL attribute.
+        BelId bel = ctx->getBelByNameStr(attr->second.as_string());
+        // Nothing binds a regional buffer before this but its LOC, just
+        // above: a BEL elsewhere contradicts it, and the clock region would
+        // be worked out from a site the placer then has to leave.
+        const bool is_bound = ci->bel != BelId();
+        const bool loc_and_bel_disagree = is_bound && bel != BelId() && bel != ci->bel;
+        if (loc_and_bel_disagree)
+            log_error("%s '%s' has LOC '%s' and BEL '%s', which name different bels\n", ci->type.c_str(ctx),
+                      ctx->nameOf(ci), ci->attrs.count(id_LOC) ? ci->attrs.at(id_LOC).as_string().c_str() : "?",
+                      attr->second.as_string().c_str());
+        const bool its_loc_already_bound_it = is_bound;
+        if (its_loc_already_bound_it)
+            continue;
+        const bool bel_can_take_the_cell =
+                bel != BelId() && ctx->isValidBelForCellType(ci->type, bel) && ctx->checkBelAvail(bel);
+        if (!bel_can_take_the_cell)
+            continue;
+        ctx->bindBel(bel, ci, STRENGTH_LOCKED);
+        log_info("    Constrained %s '%s' to bel '%s' (its BEL attribute)\n", ci->type.c_str(ctx), ctx->nameOf(ci),
+                 ctx->nameOfBel(bel));
+    }
+}
+
 void XC7Packer::constrain_bufios()
 {
+    bind_constrained_regional_buffers();
     const pool<IdString> inbuf_types{id_IOB33M_INBUF_EN, id_IOB33S_INBUF_EN, id_IOB33_INBUF_EN,
                                      id_IOB18_INBUF_DCIEN, id_IOB18M_INBUF_DCIEN};
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        const bool is_regional_buffer = ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR;
+        // A BUFMR's dedicated input is the clock-capable pad of its own
+        // region (HCLK_CMT_CCIO* -> BUFMR_INP*); left alone, the placer puts
+        // it anywhere and the router feeds it through the fabric.
+        const bool is_regional_buffer = ci->type.in(id_BUFIO_BUFIO, id_BUFR_BUFR, id_BUFMRCE);
         if (!is_regional_buffer)
             continue;
 
@@ -375,6 +642,121 @@ void XC7Packer::constrain_bufios()
     }
 }
 
+// Whether a clock can get from src to dst over the wires route_clocks() may
+// use: the same breadth-first walk as find_bel_with_short_route().
+static bool clock_route_exists(Context *ctx, WireId src, WireId dst)
+{
+    const size_t max_visit = 200000;
+    pool<WireId> visited;
+    std::queue<WireId> visit;
+    visit.push(src);
+    visited.insert(src);
+    while (!visit.empty() && visited.size() < max_visit) {
+        WireId cursor = visit.front();
+        visit.pop();
+        const bool reached_dst = cursor == dst;
+        if (reached_dst)
+            return true;
+        for (auto pip : ctx->getPipsDownhill(cursor)) {
+            WireId w = ctx->getPipDstWire(pip);
+            IdString intent = ctx->getWireType(w);
+            const bool wire_is_not_clock_routing =
+                    intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD,
+                              id_NODE_SINGLE, id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG,
+                              id_HQUAD, id_OPTDELAY, id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+            const bool not_to_visit = wire_is_not_clock_routing || visited.count(w);
+            if (not_to_visit)
+                continue;
+            visited.insert(w);
+            visit.push(w);
+        }
+    }
+    return false;
+}
+
+// A BUFMR reaches the BUFRs and BUFIOs of its own clock region and of the
+// regions above and below it, through the PHASER_IN reference muxes of the
+// CMT column -- and nothing else.  The placer knows none of this and puts a
+// BUFR or BUFIO it drives in any region, which the router then cannot reach.
+// So bind each such buffer, once the BUFMR has its site and pack_iologic() has
+// put the I/O logic at its pads: to a free site the BUFMR's output reaches whose own output
+// reaches the clock pins of every placed sink (a BUFIO's IDDR/ISERDES sits at
+// its data pad, so this picks the pad's region), or, when no sink is placed,
+// to the nearest such site.
+void XC7Packer::constrain_bufmr_sinks()
+{
+    for (auto &cell : ctx->cells) {
+        CellInfo *mr = cell.second.get();
+        const bool is_placed_bufmr = mr->type == id_BUFMRCE && mr->bel != BelId();
+        if (!is_placed_bufmr)
+            continue;
+        NetInfo *mr_out = mr->getPort(id_O);
+        const bool bufmr_drives_nothing = mr_out == nullptr;
+        if (bufmr_drives_nothing)
+            continue;
+        WireId mr_wire = ctx->getBelPinWire(mr->bel, id_O);
+        for (auto &usr : mr_out->users) {
+            CellInfo *ci = usr.cell;
+            const bool is_unbound_regional_buffer =
+                    ci->type.in(id_BUFIO_BUFIO, id_BUFR_BUFR) && usr.port == id_I && ci->bel == BelId();
+            if (!is_unbound_regional_buffer)
+                continue;
+
+            std::vector<WireId> sink_wires;
+            NetInfo *out = ci->getPort(id_O);
+            const bool buffer_drives_a_net = out != nullptr;
+            if (buffer_drives_a_net)
+                for (auto &s : out->users) {
+                    const bool sink_is_placed = s.cell->bel != BelId();
+                    if (sink_is_placed) {
+                        WireId w = ctx->getBelPinWire(s.cell->bel, s.port);
+                        const bool sink_pin_has_a_wire = w != WireId();
+                        if (sink_pin_has_a_wire)
+                            sink_wires.push_back(w);
+                    }
+                }
+
+            BelId chosen;
+            // Nothing placed to aim for: the nearest site, as for a pad.
+            const bool no_sink_is_placed = sink_wires.empty();
+            if (no_sink_is_placed)
+                chosen = find_bel_with_short_route(mr_wire, ci->type, id_I);
+            for (BelId b : ctx->getBels()) {
+                const bool a_site_is_chosen = chosen != BelId();
+                if (a_site_is_chosen)
+                    break;
+                const bool bel_is_not_a_free_candidate = ctx->getBelType(b) != ci->type || !ctx->checkBelAvail(b);
+                if (bel_is_not_a_free_candidate)
+                    continue;
+                WireId in = ctx->getBelPinWire(b, id_I), o = ctx->getBelPinWire(b, id_O);
+                const bool bufmr_reaches_the_site = clock_route_exists(ctx, mr_wire, in);
+                if (!bufmr_reaches_the_site)
+                    continue;
+                bool reaches_sinks = true;
+                for (auto w : sink_wires) {
+                    const bool site_reaches_the_sink = clock_route_exists(ctx, o, w);
+                    if (!site_reaches_the_sink) {
+                        reaches_sinks = false;
+                        break;
+                    }
+                }
+                if (!reaches_sinks)
+                    continue;
+                chosen = b;
+                break;
+            }
+            const bool no_site_is_reachable = chosen == BelId();
+            if (no_site_is_reachable)
+                log_error("%s '%s': no free site is reachable from BUFMR '%s' at %s that also reaches its "
+                          "placed sinks\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), ctx->nameOf(mr), ctx->nameOfBel(mr->bel));
+            ctx->bindBel(chosen, ci, STRENGTH_LOCKED);
+            log_info("    Constrained %s '%s' to bel '%s' (reached from BUFMR '%s')\n", ci->type.c_str(ctx),
+                     ctx->nameOf(ci), ctx->nameOfBel(chosen), ctx->nameOf(mr));
+        }
+    }
+}
+
 // Binding the buffer to the right site fixes the arc into it.  The arc out of
 // it is a separate problem: a regional buffer drives one clock region, and
 // nothing tells the placer that the flops it clocks have to live there.  The
@@ -416,8 +798,10 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
                 // every bel pin the walk touches returns the whole die: a wire
                 // brushing some bel's data input says nothing about the clock
                 // reaching its CLK, and the resulting rectangle was the whole
-                // die -- no constraint at all.
-                const bool pin_is_a_clock = bp.pin == id_CLK;
+                // die -- no constraint at all.  A slice flop's clock pin is
+                // CK, not CLK: counting only CLK left out every slice column
+                // past the region's last DSP, BRAM or I/O column.
+                const bool pin_is_a_clock = bp.pin == id_CLK || bp.pin == id_CK;
                 if (!pin_is_a_clock)
                     continue;
                 Loc l = ctx->getBelLocation(bp.bel);
@@ -438,6 +822,33 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
         for (WireId w : frontier)
             for (auto pip : ctx->getPipsDownhill(w)) {
                 WireId dst = ctx->getPipDstWire(pip);
+                // Only the clock network: through the fabric a clock reaches
+                // the CLK pin of any slice (an INT tile's CLK_L0 has a single
+                // among its inputs), so the walk ran on, until its effort cap,
+                // into the rows of the next region and gave them to the
+                // rectangle.  A flop placed there gets its clock over general
+                // routing, with a skew that hold fixing cannot repair.
+                IdString intent = ctx->getWireType(dst);
+                const bool wire_is_not_clock_routing = intent.in(
+                        id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD, id_NODE_SINGLE,
+                        id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG, id_HQUAD, id_OPTDELAY,
+                        id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+                if (wire_is_not_clock_routing)
+                    continue;
+                // Nor through another buffer: a regional clock can feed a
+                // BUFG or BUFH, and past one it is a different clock on the
+                // global network, which reaches the whole die.  A pip through
+                // a site (its exit) or a tile route-through leads there; the
+                // buffer's own exit from its site, at the start, does not.
+                const auto &pd = chip_pip_info(ctx->chip_info, pip);
+                const bool leaves_a_site = pd.flags == PIP_SITE_EXIT;
+                const bool is_the_buffers_own_exit = w == src;
+                const auto &pex = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+                const bool is_a_tile_routethru =
+                        pd.flags == PIP_TILE_ROUTING && (pex.pip_config & PIP_CFG_ROUTETHRU) != 0;
+                const bool passes_another_buffer = (leaves_a_site && !is_the_buffers_own_exit) || is_a_tile_routethru;
+                if (passes_another_buffer)
+                    continue;
                 const bool already_visited = visited.count(dst) > 0;
                 if (already_visited)
                     continue;
@@ -464,10 +875,115 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
         if (sink_unconstrained) {
             ctx->constrainCellToRegion(tgt->name, rname);
             ++n;
+        } else if (tgt->region->name != rname) {
+            // a cell has one region: a sink already held to another (clocked by a second regional buffer, say)
+            // keeps it, and may then end up outside this buffer's clock region
+            log_warning("%s '%s': sink '%s' is already constrained to region '%s', not to this buffer's clock "
+                        "region\n",
+                        buf->type.c_str(ctx), ctx->nameOf(buf), ctx->nameOf(tgt), tgt->region->name.c_str(ctx));
         }
     }
     log_info("    Constrained %d sink(s) of %s '%s' to its clock region x%d..%d y%d..%d\n", n, buf->type.c_str(ctx),
              ctx->nameOf(buf), x0, x1, y0, y1);
+}
+
+// A BUFH clocks its own clock region only, the GT channels in it included.
+// preplace_clocking() puts a PLL fed by a BUFG on any CMT, and its BUFHs next
+// to it, before pack_gt() has placed the GT channels: a BUFH clocking a GT
+// channel can land a clock region away from it.  HW-measured with LiteEth's
+// A7 1000BASE-X PHY (its TX PLL on two BUFHs): TXUSRCLK/TXUSRCLK2 came through
+// a LUT and the fabric, timing was met and the link never came up.  Vivado
+// puts the PLL and the BUFHs in the GT's clock region; do the same here, now
+// that the GT channels have their sites, and place the other buffers of the
+// PLL/MMCM again from its new site.
+void XC7Packer::constrain_gt_bufhs()
+{
+    for (auto &cell : ctx->cells) {
+        CellInfo *buf = cell.second.get();
+        const bool is_unpinned_bufh = buf->type == id_BUFHCE_BUFHCE && !buf->attrs.count(id_BEL);
+        if (!is_unpinned_bufh)
+            continue;
+        NetInfo *o = buf->getPort(id_O);
+        if (o == nullptr)
+            continue;
+
+        const CellInfo *gt = nullptr;
+        WireId gt_pin;
+        for (auto &usr : o->users) {
+            const bool usr_is_a_placed_gt_channel =
+                    usr.cell->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL) && usr.cell->bel != BelId();
+            if (!usr_is_a_placed_gt_channel)
+                continue;
+            gt = usr.cell;
+            gt_pin = ctx->getBelPinWire(usr.cell->bel, usr.port);
+            break;
+        }
+        const bool clocks_a_gt_channel = gt_pin != WireId();
+        if (!clocks_a_gt_channel)
+            continue;
+
+        // Its current site, if that one reaches the GT pin, else the nearest one that does.
+        BelId old_bufh = buf->bel;
+        if (old_bufh != BelId())
+            ctx->unbindBel(old_bufh);
+        BelId bufh = find_bel_upstream(gt_pin, id_BUFHCE_BUFHCE, id_O);
+        if (bufh == BelId()) {
+            if (old_bufh != BelId())
+                ctx->bindBel(old_bufh, buf, STRENGTH_LOCKED);
+            log_warning("no BUFHCE site reaches %s '%s' through the clock network\n", gt->type.c_str(ctx),
+                        ctx->nameOf(gt));
+            continue;
+        }
+        ctx->bindBel(bufh, buf, STRENGTH_LOCKED);
+        const bool bufh_moved = bufh != old_bufh;
+        if (!bufh_moved)
+            continue;
+        log_info("    Constrained %s '%s' to bel '%s' (clock region of %s '%s')\n", buf->type.c_str(ctx),
+                 ctx->nameOf(buf), ctx->nameOfBel(bufh), gt->type.c_str(ctx), ctx->nameOf(gt));
+
+        NetInfo *i = buf->getPort(id_I);
+        if (i == nullptr || i->driver.cell == nullptr)
+            continue;
+        CellInfo *drv = i->driver.cell;
+        const bool driven_by_an_unpinned_cmt =
+                drv->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) && !drv->attrs.count(id_BEL);
+        if (!driven_by_an_unpinned_cmt)
+            continue;
+        BelId old_cmt = drv->bel;
+        if (old_cmt != BelId())
+            ctx->unbindBel(old_cmt);
+        BelId cmt = find_bel_upstream(ctx->getBelPinWire(bufh, id_I), drv->type, i->driver.port);
+        if (cmt == BelId()) {
+            if (old_cmt != BelId())
+                ctx->bindBel(old_cmt, drv, STRENGTH_LOCKED);
+            log_warning("no %s site reaches '%s'\n", drv->type.c_str(ctx), ctx->nameOfBel(bufh));
+            continue;
+        }
+        ctx->bindBel(cmt, drv, STRENGTH_LOCKED);
+        const bool cmt_moved = cmt != old_cmt;
+        if (!cmt_moved)
+            continue;
+        log_info("    Constrained %s '%s' to bel '%s' (drives %s '%s')\n", drv->type.c_str(ctx), ctx->nameOf(drv),
+                 ctx->nameOfBel(cmt), buf->type.c_str(ctx), ctx->nameOf(buf));
+
+        for (auto &port : drv->ports) {
+            NetInfo *n = port.second.net;
+            if (n == nullptr || port.second.type != PORT_OUT)
+                continue;
+            for (auto &usr : n->users) {
+                CellInfo *other = usr.cell;
+                const bool is_bufh_input = other->type == id_BUFHCE_BUFHCE && usr.port == id_I;
+                const bool is_bufg_input = other->type == id_BUFGCTRL && usr.port == id_I0;
+                const bool to_place_again =
+                        other != buf && !other->attrs.count(id_BEL) && (is_bufh_input || is_bufg_input);
+                if (!to_place_again)
+                    continue;
+                if (other->bel != BelId())
+                    ctx->unbindBel(other->bel);
+                try_preplace(other, usr.port);
+            }
+        }
+    }
 }
 
 void XC7Packer::pack_clocking()
@@ -480,9 +996,24 @@ void XC7Packer::pack_clocking()
 void XilinxImpl::route_clocks()
 {
     log_info("Routing global clocks...\n");
-    // Special pass for faster routing of global clock psuedo-net
-    for (auto &net : ctx->nets) {
-        NetInfo *clk_net = net.second.get();
+    // Special pass for faster routing of global clock psuedo-net.
+    //
+    // The arc from a PLL/MMCM to a BUFH goes through the HROW muxes the global clocks take to
+    // their leaves: routed by the main router after them, it could find all those muxes locked
+    // (LiteEth's A7 1000BASE-X PHY, its TX PLL on two BUFHs: "Failed to route arc ... to
+    // BUFHCE_X0Y0.I"). It is routed here, before the other clocks.
+    auto feeds_a_bufh = [&](const NetInfo *n) {
+        return n->users.entries() == 1 && (*n->users.begin()).cell->type == id_BUFHCE_BUFHCE &&
+               (*n->users.begin()).port == id_I;
+    };
+    std::vector<NetInfo *> clock_order;
+    for (auto &net : ctx->nets)
+        if (feeds_a_bufh(net.second.get()))
+            clock_order.push_back(net.second.get());
+    for (auto &net : ctx->nets)
+        if (!feeds_a_bufh(net.second.get()))
+            clock_order.push_back(net.second.get());
+    for (NetInfo *clk_net : clock_order) {
         if (!clk_net->driver.cell)
             continue;
 
@@ -497,18 +1028,42 @@ void XilinxImpl::route_clocks()
             is_global = true;
         else if (driven_by_bufr)
             is_global = true;
+        // A BUFH output too: left to the main router, its loads got the clock
+        // through LUT route-throughs and the fabric.
+        else if (clk_net->driver.cell->type == id_BUFHCE_BUFHCE && clk_net->driver.port == id_O)
+            is_global = true;
         else if (feeds_only_a_bufr)
             is_global = true;
         else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
                  clk_net->users.entries() == 1 &&
                  ((*clk_net->users.begin()).cell->type.in(id_BUFGCTRL, id_BUFCE_BUFCE, id_BUFGCE_DIV_BUFGCE_DIV)))
             is_global = true;
+        else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
+                 feeds_a_bufh(clk_net))
+            is_global = true;
         else if (clk_net->users.entries() == 1 &&
                  (*clk_net->users.begin()).cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
                  (*clk_net->users.begin()).port == id_CLKIN1)
             is_global = true;
+        else if (clk_net->driver.cell->type.str(ctx) == "PARTPIN_IN") {
+            // A window build's clock enters on a partition pin (an HROW line
+            // node): keep it on the dedicated tree, as a BUFG's net would be,
+            // or the router spreads it over the fabric and skews every flop.
+            // Compared as a string: ctx->id() would intern the name on every build.
+            for (auto &usr : clk_net->users)
+                if (usr.port.in(id_CK, id_CLK, id_C))
+                    is_global = true;
+        }
         if (!is_global)
             continue;
+
+        // A buffer output with no loads must stay unbound: router1 treats any
+        // wire on a sinkless net as a stub, and nothing needs the source wire.
+        const bool clock_has_no_sinks = clk_net->users.empty();
+        if (clock_has_no_sinks) {
+            log_info("    clock '%s' has no sinks; nothing to route\n", clk_net->name.c_str(ctx));
+            continue;
+        }
 
         log_info("    routing clock '%s'\n", clk_net->name.c_str(ctx));
         ctx->bindWire(ctx->getNetinfoSourceWire(clk_net), clk_net, STRENGTH_LOCKED);
@@ -536,7 +1091,7 @@ void XilinxImpl::route_clocks()
                     break;
                 }
                 for (auto uh : ctx->getPipsUphill(curr)) {
-                    if (!ctx->checkPipAvail(uh))
+                    if (!ctx->checkPipAvailForNet(uh, clk_net))
                         continue;
                     WireId src = ctx->getPipSrcWire(uh);
                     if (backtrace.count(src))
@@ -570,7 +1125,7 @@ void XilinxImpl::route_clocks()
                             break;
                         }
                         for (auto uh : ctx->getPipsUphill(curr)) {
-                            if (!ctx->checkPipAvail(uh))
+                            if (!ctx->checkPipAvailForNet(uh, clk_net))
                                 continue;
                             WireId src = ctx->getPipSrcWire(uh);
                             if (backtrace.count(src))
@@ -647,6 +1202,67 @@ double float_or_default(CellInfo *ci, IdString p, double def)
     else
         return prop.as_int64();
 }
+
+// The clocks that have no frequency on purpose (a ring oscillator, say): the nets with the attribute untimed_clock,
+// and what they drive through the clock buffers a constraint is copied through, never a PLL or an MMCM. The name of
+// the attribute is looked up, not interned: a design without it keeps its IdString table.
+pool<IdString> untimed_clock_nets(Context *ctx)
+{
+    pool<IdString> untimed;
+    auto known = ctx->idstring_str_to_idx->find("untimed_clock");
+    const bool design_has_the_attribute = known != ctx->idstring_str_to_idx->end();
+    if (!design_has_the_attribute)
+        return untimed;
+    const IdString attribute(known->second);
+    for (auto &net : ctx->nets) {
+        NetInfo *ni = net.second.get();
+        auto found = ni->attrs.find(attribute);
+        const bool has_attribute = found != ni->attrs.end();
+        if (!has_attribute)
+            continue;
+        const bool is_text = found->second.is_string;
+        const std::string text = is_text ? found->second.as_string() : "";
+        const bool is_bool_text =
+                text == "0" || text == "1" || boost::iequals(text, "false") || boost::iequals(text, "true");
+        const bool is_another_text = is_text && !is_bool_text;
+        if (is_another_text)
+            log_error("Net '%s': the attribute untimed_clock is '%s'; it takes 1, 0, \"true\" or \"false\".\n",
+                      ni->name.c_str(ctx), text.c_str());
+        const bool is_marked = boolstr_or_default(ni->attrs, attribute);
+        if (is_marked)
+            untimed.insert(ni->name);
+    }
+    // A BUFGCTRL passes the mark on only when every input it has connected carries it: with a forgotten clock on the
+    // other input, the warning stays.
+    auto marked = [&](const NetInfo *net) { return net != nullptr && untimed.count(net->name) != 0; };
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            const bool is_bufgctrl = ci->type == id_BUFGCTRL;
+            const bool is_clock_buffer = ci->type.in(id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE, id_BUFR_BUFR);
+            const bool is_input_buffer = ci->type.in(id_IOB33M_INBUF_EN, id_IOB33S_INBUF_EN, id_IOB33_INBUF_EN,
+                                                     id_IOB18_INBUF_DCIEN, id_IOB18M_INBUF_DCIEN);
+            const bool is_buffer = is_bufgctrl || is_clock_buffer || is_input_buffer;
+            if (!is_buffer)
+                continue;
+            const NetInfo *i0 = ci->getPort(id_I0), *i1 = ci->getPort(id_I1);
+            const bool no_other_clock = (i0 == nullptr || marked(i0)) && (i1 == nullptr || marked(i1));
+            const bool bufgctrl_passes = is_bufgctrl && (marked(i0) || marked(i1)) && no_other_clock;
+            const bool clock_buffer_passes = is_clock_buffer && marked(ci->getPort(id_I));
+            const bool input_buffer_passes = is_input_buffer && marked(ci->getPort(id_PAD));
+            const NetInfo *out = ci->getPort(is_input_buffer ? id_OUT : id_O);
+            const bool marks_its_output =
+                    (bufgctrl_passes || clock_buffer_passes || input_buffer_passes) && out != nullptr && !marked(out);
+            if (marks_its_output) {
+                untimed.insert(out->name);
+                grew = true;
+            }
+        }
+    }
+    return untimed;
+}
 } // namespace
 
 void XilinxPacker::generate_constraints()
@@ -698,7 +1314,7 @@ void XilinxPacker::generate_constraints()
             if (!equals_epsilon_constr(*to->clkconstr, *constr) && user_constrained.count(to->name))
                 log_warning("    Overriding derived constraint of %.1f MHz on net %s with user-specified constraint of "
                             "%.1f MHz.\n",
-                            MHz(to->clkconstr->period.min_delay), to->name.c_str(ctx), MHz(constr->period.min_delay));
+                            MHz(constr->period.min_delay), to->name.c_str(ctx), MHz(to->clkconstr->period.min_delay));
             return;
         }
         to->clkconstr = std::move(constr);
@@ -719,8 +1335,8 @@ void XilinxPacker::generate_constraints()
                 user_constrained.count(to->name))
                 log_warning("    Overriding derived constraint of %.1f MHz on net %s with user-specified constraint of "
                             "%.1f MHz.\n",
-                            MHz(to->clkconstr->period.minDelay()), to->name.c_str(ctx),
-                            MHz(delay_t(from->clkconstr->period.minDelay() / ratio)));
+                            MHz(delay_t(from->clkconstr->period.minDelay() / ratio)), to->name.c_str(ctx),
+                            MHz(to->clkconstr->period.minDelay()));
             return;
         }
         to->clkconstr = std::unique_ptr<ClockConstraint>(new ClockConstraint());
@@ -777,10 +1393,33 @@ void XilinxPacker::generate_constraints()
                          MHz(period_in));
                 double period_in_div = period_in * int_or_default(ci->params, id_DIVCLK_DIVIDE, 1);
 
+                // The feedback net is normally driven by the PLL itself, but
+                // Vivado's clocking wizard always puts a global buffer between
+                // CLKFBOUT and CLKFBIN (BUFG clkf_buf), so follow clock buffers
+                // back to the PLL's own output port instead of assuming a direct
+                // connection: without this the whole PLL is skipped and the
+                // design is timed at the default frequency.
                 const NetInfo *clkfb = ci->getPort(id_CLKFBIN);
-                if (!clkfb || clkfb->driver.cell != ci)
+                if (clkfb == nullptr || clkfb->driver.cell == nullptr)
                     continue;
-                const std::string &clkfb_port = clkfb->driver.port.str(ctx);
+                CellInfo *fb_driver = clkfb->driver.cell;
+                IdString fb_port = clkfb->driver.port;
+                for (int hop = 0; fb_driver != ci && hop < 8; hop++) {
+                    if (!fb_driver->type.in(id_BUFGCTRL, id_BUFG, id_BUFG_BUFG, id_BUFH, id_BUFHCE, id_BUFHCE_BUFHCE,
+                                            id_BUFIO, id_BUFIO_BUFIO, id_BUFMRCE))
+                        break;
+                    NetInfo *upstream =
+                            fb_driver->ports.count(id_I0) ? fb_driver->getPort(id_I0) : fb_driver->getPort(id_I);
+                    if (upstream == nullptr && fb_driver->ports.count(id_I1))
+                        upstream = fb_driver->getPort(id_I1);
+                    if (upstream == nullptr || upstream->driver.cell == nullptr)
+                        break;
+                    fb_driver = upstream->driver.cell;
+                    fb_port = upstream->driver.port;
+                }
+                if (fb_driver != ci)
+                    continue;
+                const std::string &clkfb_port = fb_port.str(ctx);
                 double feedback_div = 0;
                 if (clkfb_port == "CLKFBOUT") {
                     feedback_div = float_or_default(
@@ -834,7 +1473,70 @@ void XilinxPacker::generate_constraints()
                 if (ci->type == id_MMCME2_ADV_MMCME2_ADV)
                     set_constraint(ci, ctx->id("CLKFBOUTB"), simple_clk_contraint(vco_period));
             }
+            // IBUFDS_GTE2 is the reference-clock buffer of a GTP/GTX pad.
+            // A create_clock on that pad constrains the net on I (or IB);
+            // the fabric clock is the buffer's O, or ODIV2 at half the rate.
+            // The port name is taken from the cell so this does not intern a
+            // new id on a design that has no such buffer.
+            const bool is_ibufds_gte2 = ci->type == id_IBUFDS_GTE2;
+            if (is_ibufds_gte2) {
+                copy_constraint(ci, id_I, id_O, 1.0);
+                copy_constraint(ci, id_IB, id_O, 1.0);
+                IdString odiv2;
+                bool have_odiv2 = false;
+                for (auto const &p : ci->ports) {
+                    const bool port_is_odiv2 = p.first.str(ctx) == "ODIV2";
+                    if (port_is_odiv2) {
+                        odiv2 = p.first;
+                        have_odiv2 = true;
+                    }
+                }
+                if (have_odiv2) {
+                    // ratio is output/input frequency: 0.5 doubles the period.
+                    copy_constraint(ci, id_I, odiv2, 0.5);
+                    copy_constraint(ci, id_IB, odiv2, 0.5);
+                }
+            }
         }
     }
+
+    // A clock with no constraint is timed at the default target and the
+    // report says PASS at that frequency. Say so, once per net, while the
+    // flip-flops still carry their clock on port C (pack_ffs runs later).
+    // A clock marked untimed_clock is left out of the warning, and one line names them all.
+    const float target_mhz = ctx->setting<float>("target_freq") / 1e6f;
+    const pool<IdString> untimed = untimed_clock_nets(ctx);
+    std::vector<std::string> untimed_names;
+    pool<IdString> warned;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_fabric_ff =
+                ci->type.in(id_FDRE, id_FDRE_1, id_FDCE, id_FDCE_1, id_FDPE, id_FDPE_1, id_FDSE, id_FDSE_1);
+        if (!is_fabric_ff)
+            continue;
+        NetInfo *clk = ci->getPort(id_C);
+        const bool clk_absent = clk == nullptr;
+        if (clk_absent)
+            continue;
+        const bool already_constrained = clk->clkconstr != nullptr;
+        if (already_constrained)
+            continue;
+        const bool already_warned = warned.count(clk->name) != 0;
+        if (already_warned)
+            continue;
+        warned.insert(clk->name);
+        const bool untimed_on_purpose = untimed.count(clk->name) != 0;
+        if (untimed_on_purpose) {
+            untimed_names.push_back(clk->name.str(ctx));
+            continue;
+        }
+        log_warning("Clock net '%s' has no timing constraint and will be timed at the default %.2f MHz.\n",
+                    clk->name.c_str(ctx), target_mhz);
+    }
+    std::sort(untimed_names.begin(), untimed_names.end());
+    const bool some_are_untimed = !untimed_names.empty();
+    if (some_are_untimed)
+        log_info("Clock nets marked untimed_clock, not constrained on purpose and timed at the default %.2f MHz: %s\n",
+                 target_mhz, boost::algorithm::join(untimed_names, ", ").c_str());
 }
 NEXTPNR_NAMESPACE_END

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <map>
 #include <queue>
 #include <unordered_set>
 #include "design_utils.h"
@@ -99,6 +100,13 @@ std::pair<CellInfo *, PortRef> XilinxPacker::insert_pad_and_buf(CellInfo *npnr_i
     // Copy IO attributes to pad
     for (auto &attr : npnr_io->attrs)
         pad_cell->attrs[attr.first] = attr.second;
+    // Vivado takes these in any case
+    for (IdString property : {id_IOSTANDARD, id_SLEW}) {
+        auto attr = pad_cell->attrs.find(property);
+        const bool has_text = attr != pad_cell->attrs.end() && attr->second.is_string;
+        if (has_text)
+            attr->second = boost::to_upper_copy(attr->second.as_string());
+    }
     NetInfo *ionet = nullptr;
     PortRef iobuf;
     iobuf.cell = nullptr;
@@ -167,12 +175,34 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
     bool is_se_iobuf = xil_iob->type.in(id_IOBUF, id_IOBUF_DCIEN, id_IOBUF_INTERMDISABLE);
     bool is_se_obuf = xil_iob->type.in(id_OBUF, id_OBUFT);
 
+    // IBUFDISABLE and DCITERMDISABLE tied low are the site's own default.
+    // Vivado does not route such a pin and leaves its .I feature off.
+    const bool has_dcien = xil_iob->type.in(id_IOBUF_DCIEN, id_IOBUFDS_DCIEN);
+    const bool has_disable_pins = has_dcien || xil_iob->type == id_IBUF_IBUFDISABLE;
+    if (has_disable_pins) {
+        for (IdString port : {id_IBUFDISABLE, id_DCITERMDISABLE}) {
+            const NetInfo *net = xil_iob->getPort(port);
+            const bool tied_low = net != nullptr && net->constant_value == id_GND;
+            if (tied_low)
+                xil_iob->disconnectPort(port);
+        }
+    }
+
     auto pad_site = [&](NetInfo *n) {
         for (auto user : n->users)
             if (user.cell->type == id_PAD)
                 return uarch->get_bel_site(ctx->getBelByNameStr(user.cell->attrs[id_BEL].as_string()));
         NPNR_ASSERT_FALSE(("can't find PAD for net " + n->name.str(ctx)).c_str());
     };
+    const bool needs_hp_bank = has_dcien;
+    if (needs_hp_bank) {
+        NetInfo *pad_net = xil_iob->getPort(id_IO);
+        NPNR_ASSERT(pad_net != nullptr);
+        const bool on_hr_bank = !boost::contains(ctx->get_tile_type(pad_site(pad_net).tile).str(ctx), "IOB18");
+        if (on_hr_bank)
+            log_error("%s '%s' is on a high-range bank, but only high-performance banks have DCITERMDISABLE.\n",
+                      xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob));
+    }
 
     if (is_se_ibuf || is_se_iobuf) {
         log_info("Generating input buffer for '%s'\n", xil_iob->name.c_str(ctx));
@@ -223,21 +253,26 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
     }
 
     bool is_diff_ibuf = xil_iob->type.in(id_IBUFDS, id_IBUFGDS, id_IBUFDS_INTERMDISABLE, id_IBUFDS);
+    // Complementary output OB is the N-side input buffer of the same pair.
+    // These three are not IBUFDS: packing only the master leaves OB undriven
+    // and the flow used to exit 0 with no input buffer in the bitstream.
+    const bool is_diff_out_ibuf =
+            xil_iob->type.in(id_IBUFDS_DIFF_OUT, id_IBUFDS_DIFF_OUT_IBUFDISABLE, id_IBUFDS_DIFF_OUT_INTERMDISABLE);
     bool is_diff_iobuf = xil_iob->type.in(id_IOBUFDS, id_IOBUFDS_DCIEN);
-    bool is_diff_out_iobuf =
-            xil_iob->type.in(id_IOBUFDS_DIFF_OUT, id_IOBUFDS_DIFF_OUT_DCIEN, id_IOBUFDS_DIFF_OUT_INTERMDISABLE);
     bool is_diff_obuf = xil_iob->type.in(id_OBUFDS, id_OBUFTDS);
 
-    if (is_diff_ibuf || is_diff_iobuf) {
-        NetInfo *pad_p_net = xil_iob->getPort((is_diff_iobuf || is_diff_out_iobuf) ? id_IO : id_I);
+    const bool packs_diff_input = is_diff_ibuf || is_diff_out_ibuf || is_diff_iobuf;
+    if (packs_diff_input) {
+        NetInfo *pad_p_net = xil_iob->getPort(is_diff_iobuf ? id_IO : id_I);
         NPNR_ASSERT(pad_p_net != nullptr);
         auto site_p = pad_site(pad_p_net);
-        NetInfo *pad_n_net = xil_iob->getPort((is_diff_iobuf || is_diff_out_iobuf) ? id_IOB : id_IB);
+        NetInfo *pad_n_net = xil_iob->getPort(is_diff_iobuf ? id_IOB : id_IB);
         NPNR_ASSERT(pad_n_net != nullptr);
         std::string tile_p = ctx->get_tile_type(site_p.tile).str(ctx);
         bool is_iob18 = boost::contains(tile_p, "IOB18");
 
-        if (!is_diff_iobuf && !is_diff_out_iobuf) {
+        const bool disconnect_diff_inputs = !is_diff_iobuf;
+        if (disconnect_diff_inputs) {
             xil_iob->disconnectPort(id_I);
             xil_iob->disconnectPort(id_IB);
         }
@@ -245,31 +280,176 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         NetInfo *top_out = xil_iob->getPort(id_O);
         xil_iob->disconnectPort(id_O);
 
-        IdString ibuf_type = id_IBUFDS;
+        // Stay on IBUFDS for every DIFF_OUT variant. That rule maps IB to
+        // DIFFI_IN. IBUFDS_INTERMDISABLE_INT's rule does not, so the N pad
+        // would not reach the differential input. IBUFDISABLE and
+        // INTERMDISABLE are bel ports of those names and survive the IBUFDS
+        // transform. There is no constid for an IBUFDISABLE-only diff cell.
+        const IdString ibuf_type = id_IBUFDS;
         CellInfo *inbuf = insert_diffibuf(int_name(xil_iob->name, "IBUF", is_se_iobuf), ibuf_type,
                                           {pad_p_net, pad_n_net}, top_out);
+        auto diff_term = xil_iob->params.find(id_DIFF_TERM);
+        const bool has_diff_term = diff_term != xil_iob->params.end();
+        if (has_diff_term)
+            inbuf->params[id_DIFF_TERM] = diff_term->second;
         if (is_iob18) {
+            // Compared as text: a new id here would shift every later one.
+            for (auto &param : xil_iob->params) {
+                const bool is_ibuf_low_pwr = param.first.str(ctx) == "IBUF_LOW_PWR";
+                if (is_ibuf_low_pwr)
+                    inbuf->params[param.first] = param.second;
+            }
             ctx->bindBel(uarch->get_site_bel(site_p, ctx->id("IOB18M.INBUF_DCIEN")), inbuf, STRENGTH_LOCKED);
             inbuf->attrs[id_X_IOB_SITE_TYPE] = std::string("IOB18M");
         } else {
             ctx->bindBel(uarch->get_site_bel(site_p, ctx->id("IOB33M.INBUF_EN")), inbuf, STRENGTH_LOCKED);
             inbuf->attrs[id_X_IOB_SITE_TYPE] = std::string("IOB33M");
         }
+
+        // OB is a second differential receiver on the N site, with I and IB
+        // swapped against the master. Vivado expands IBUFDS_DIFF_OUT that way
+        // (master IOB33M.INBUF_EN I=P IB=N, slave IOB33S.INBUF_EN I=N IB=P)
+        // and the complement leaves the tile on IOB_IBUF1. A single-ended
+        // buffer on the N pad is not that receiver. The bel names below are
+        // created only on this path: an unconditional id would shift every
+        // later id and move place and route of every design.
+        // IOBUFDS_DCIEN has the same two receivers, with nothing on OB, and
+        // its IBUFDISABLE goes to both.
+        const bool dcien_disables_input = has_dcien && xil_iob->getPort(id_IBUFDISABLE) != nullptr;
+        const bool has_complement = is_diff_out_ibuf || dcien_disables_input;
+        if (has_complement) {
+            // IOB18 INBUF_DCIEN has IBUFDISABLE and no INTERMDISABLE port.
+            // Dropping the port would build a buffer that ignores it.
+            const bool hp_interm_unsupported = is_iob18 && xil_iob->type == id_IBUFDS_DIFF_OUT_INTERMDISABLE;
+            if (hp_interm_unsupported)
+                log_error("%s '%s' has no packer on a high-performance bank: the IOB18 input buffer has no "
+                          "INTERMDISABLE port.\n",
+                          xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob));
+            NetInfo *top_ob = xil_iob->getPort(id_OB);
+            xil_iob->disconnectPort(id_OB);
+            const bool complement_drives = top_ob != nullptr && top_ob->users.entries() > 0;
+            log_info("Generating complementary input buffer for '%s'\n", xil_iob->name.c_str(ctx));
+            auto site_n = pad_site(pad_n_net);
+            const bool same_tile = site_p.tile == site_n.tile;
+            IdString slave_bel_name;
+            const bool n_side_is_hp = is_iob18;
+            if (n_side_is_hp)
+                slave_bel_name = ctx->id("IOB18S.INBUF_DCIEN");
+            else
+                slave_bel_name = ctx->id("IOB33S.INBUF_EN");
+            BelId slave_bel = uarch->get_site_bel(site_n, slave_bel_name);
+            const bool slave_inbuf_present = slave_bel != BelId();
+            const bool complement_placeable = same_tile && slave_inbuf_present;
+            const bool complement_unplaceable = !complement_placeable;
+            if (complement_unplaceable)
+                log_error("%s '%s' cannot be placed: OB is the input buffer of the N pin, and %s.\n"
+                          "       Constrain I to an IO_L<n>P_... pin and IB to the matching IO_L<n>N_... pin\n"
+                          "       of the same pair (see package_pins.csv for the part).\n",
+                          xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob),
+                          !same_tile ? "the two pins are not the two halves of one differential pair"
+                                     : "its N side is constrained to a P (master) pin");
+            // I = N pad, IB = P pad. insert_diffibuf takes {I, IB}.
+            // An unused OB still has the N-site receiver; its OUT stays open,
+            // which is how Vivado leaves the cell when nothing reads OB.
+            NetInfo *slave_out = complement_drives ? top_ob : nullptr;
+            CellInfo *slave = insert_diffibuf(int_name(xil_iob->name, "IBUF_N", true), ibuf_type,
+                                              {pad_n_net, pad_p_net}, slave_out);
+            ctx->bindBel(slave_bel, slave, STRENGTH_LOCKED);
+            const bool slave_attr_is_hp = is_iob18;
+            if (slave_attr_is_hp)
+                slave->attrs[id_X_IOB_SITE_TYPE] = std::string("IOB18S");
+            else
+                slave->attrs[id_X_IOB_SITE_TYPE] = std::string("IOB33S");
+            // Vivado ties IBUFDISABLE and INTERMDISABLE to both halves.
+            // One half alone leaves IBUFDISABLE.I / INTERMDISABLE.I off the other.
+            xil_iob->movePortTo(id_IBUFDISABLE, inbuf, id_IBUFDISABLE);
+            xil_iob->movePortTo(id_INTERMDISABLE, inbuf, id_INTERMDISABLE);
+            auto share_input = [&](IdString port) {
+                NetInfo *net = inbuf->getPort(port);
+                const bool no_net = net == nullptr;
+                if (no_net)
+                    return;
+                const bool slave_missing_port = !slave->ports.count(port);
+                if (slave_missing_port) {
+                    slave->ports[port].name = port;
+                    slave->ports[port].type = PORT_IN;
+                }
+                slave->connectPort(port, net);
+            };
+            share_input(id_IBUFDISABLE);
+            share_input(id_INTERMDISABLE);
+        }
     }
 
-    if (is_diff_obuf || is_diff_out_iobuf || is_diff_iobuf) {
+    const bool packs_diff_output = is_diff_obuf || is_diff_iobuf;
+    if (packs_diff_output) {
         // FIXME: true diff outputs
-        NetInfo *pad_p_net = xil_iob->getPort((is_diff_iobuf || is_diff_out_iobuf) ? id_IO : id_O);
+        NetInfo *pad_p_net = xil_iob->getPort(is_diff_iobuf ? id_IO : id_O);
         NPNR_ASSERT(pad_p_net != nullptr);
         auto site_p = pad_site(pad_p_net);
-        NetInfo *pad_n_net = xil_iob->getPort((is_diff_iobuf || is_diff_out_iobuf) ? id_IOB : id_OB);
+        NetInfo *pad_n_net = xil_iob->getPort(is_diff_iobuf ? id_IOB : id_OB);
         NPNR_ASSERT(pad_n_net != nullptr);
         auto site_n = pad_site(pad_n_net);
         std::string tile_p = ctx->get_tile_type(site_p.tile).str(ctx);
         bool is_iob18 = boost::contains(tile_p, "IOB18");
 
-        xil_iob->disconnectPort((is_diff_iobuf || is_diff_out_iobuf) ? id_IO : id_O);
-        xil_iob->disconnectPort((is_diff_iobuf || is_diff_out_iobuf) ? id_IOB : id_OB);
+        // Name a pad the way the user wrote it, so a placement complaint can be traced
+        // back to a line of XDC rather than to a site number. (port of nextpnr-xilinx
+        // 0ebf6394)
+        auto pad_desc = [&](NetInfo *n, SiteIndex site) {
+            for (auto user : n->users) {
+                bool is_pad_cell = user.cell->type == id_PAD;
+                if (!is_pad_cell)
+                    continue;
+                std::string d = "'" + user.cell->name.str(ctx) + "'";
+                bool has_package_pin = user.cell->attrs.count(id_PACKAGE_PIN);
+                bool has_loc = user.cell->attrs.count(id_LOC);
+                if (has_package_pin)
+                    d += " (package pin " + user.cell->attrs.at(id_PACKAGE_PIN).as_string() + ")";
+                else if (has_loc)
+                    d += " (package pin " + user.cell->attrs.at(id_LOC).as_string() + ")";
+                return d + " at site " + uarch->get_site_name(site).str(ctx);
+            }
+            return std::string("<unknown pad>");
+        };
+
+        // A differential pair is the master (P) and slave (N) site of one IOB tile, and
+        // only the master site carries the M bels.  Constraining P to an N pin, or
+        // splitting the pair across two tiles, therefore failed much later as an
+        // uncaught std::out_of_range out of bindBel -- no pin names, no hint of the
+        // swap.  Check it up front and say what is wrong.
+        //
+        // Each site is classified by its OWN tile type: a split pair can put P in an
+        // IOB33 tile and N in an IOB18 one, and judging N by P's tile type would look
+        // for an IOB33S bel in an IOB18 site and misreport a valid slave as a master.
+        auto site_is_iob18 = [&](SiteIndex site) {
+            return boost::contains(ctx->get_tile_type(site.tile).str(ctx), "IOB18");
+        };
+        auto check_diff_pair = [&](NetInfo *p_net, NetInfo *n_net, SiteIndex p_site, SiteIndex n_site) {
+            IdString m_bel = site_is_iob18(p_site) ? ctx->id("IOB18M.OUTBUF_DCIEN") : ctx->id("IOB33M.OUTBUF");
+            IdString s_bel = site_is_iob18(n_site) ? ctx->id("IOB18S.O_ININV") : ctx->id("IOB33S.O_ININV");
+            bool p_is_master = uarch->get_site_bel(p_site, m_bel) != BelId();
+            bool n_is_slave = uarch->get_site_bel(n_site, s_bel) != BelId();
+            bool same_tile = p_site.tile == n_site.tile;
+            bool is_valid_pair = p_is_master && n_is_slave && same_tile;
+            if (is_valid_pair)
+                return;
+            const char *why = !p_is_master ? "its P side is constrained to the N (slave) pin of a pair"
+                            : !n_is_slave ? "its N side is constrained to a P (master) pin"
+                                          : "the two pins are not the two halves of one differential pair";
+            log_error("%s '%s' cannot be placed: %s.\n"
+                      "       P side: %s\n"
+                      "       N side: %s\n"
+                      "       Constrain the P port to an IO_L<n>P_... pin and the N port to the matching\n"
+                      "       IO_L<n>N_... pin of the same pair (see package_pins.csv for the part).\n",
+                      xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob), why,
+                      pad_desc(p_net, p_site).c_str(), pad_desc(n_net, n_site).c_str());
+        };
+
+        check_diff_pair(pad_p_net, pad_n_net, site_p, site_n);
+
+        xil_iob->disconnectPort(is_diff_iobuf ? id_IO : id_O);
+        xil_iob->disconnectPort(is_diff_iobuf ? id_IOB : id_OB);
 
         NetInfo *inv_i = create_internal_net(xil_iob->name, is_diff_obuf ? "I_B" : "OBUFTDS$subnet$I_B");
         CellInfo *inv = insert_outinv(int_name(xil_iob->name, is_diff_obuf ? "INV" : "OBUFTDS$subcell$INV"),
@@ -284,11 +464,10 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
 
         bool has_dci = xil_iob->type.in(id_IOBUFDS_DCIEN, id_IOBUFDSE3);
 
-        CellInfo *obuf_p = insert_obuf(int_name(xil_iob->name, is_diff_obuf ? "P" : "OBUFTDS$subcell$P"),
-                                       (is_diff_iobuf || is_diff_out_iobuf || (xil_iob->type == id_OBUFTDS))
-                                               ? (has_dci ? id_OBUFT_DCIEN : id_OBUFT)
-                                               : id_OBUF,
-                                       xil_iob->getPort(id_I), pad_p_net, xil_iob->getPort(id_T));
+        CellInfo *obuf_p = insert_obuf(
+                int_name(xil_iob->name, is_diff_obuf ? "P" : "OBUFTDS$subcell$P"),
+                (is_diff_iobuf || (xil_iob->type == id_OBUFTDS)) ? (has_dci ? id_OBUFT_DCIEN : id_OBUFT) : id_OBUF,
+                xil_iob->getPort(id_I), pad_p_net, xil_iob->getPort(id_T));
 
         if (is_iob18) {
             ctx->bindBel(uarch->get_site_bel(site_p, ctx->id("IOB18M.OUTBUF_DCIEN")), obuf_p, STRENGTH_LOCKED);
@@ -299,11 +478,10 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         }
         obuf_p->connectPort(id_DCITERMDISABLE, xil_iob->getPort(id_DCITERMDISABLE));
 
-        CellInfo *obuf_n = insert_obuf(int_name(xil_iob->name, is_diff_obuf ? "N" : "OBUFTDS$subcell$N"),
-                                       (is_diff_iobuf || is_diff_out_iobuf || (xil_iob->type == id_OBUFTDS))
-                                               ? (has_dci ? id_OBUFT_DCIEN : id_OBUFT)
-                                               : id_OBUF,
-                                       inv_i, pad_n_net, xil_iob->getPort(id_T));
+        CellInfo *obuf_n = insert_obuf(
+                int_name(xil_iob->name, is_diff_obuf ? "N" : "OBUFTDS$subcell$N"),
+                (is_diff_iobuf || (xil_iob->type == id_OBUFTDS)) ? (has_dci ? id_OBUFT_DCIEN : id_OBUFT) : id_OBUF,
+                inv_i, pad_n_net, xil_iob->getPort(id_T));
 
         if (is_iob18) {
             ctx->bindBel(uarch->get_site_bel(site_n, ctx->id("IOB18S.OUTBUF_DCIEN")), obuf_n, STRENGTH_LOCKED);
@@ -316,7 +494,36 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
 
         xil_iob->disconnectPort(id_DCITERMDISABLE);
     }
+
+    // pins.cc accepts several primitives this function does not decompose.
+    // Deleting the cell afterwards used to leave a bitstream with no buffer
+    // and a zero exit status.  Say so instead.
+    const bool iob_was_decomposed = is_se_ibuf || is_se_iobuf || is_se_obuf || is_diff_ibuf || is_diff_out_ibuf ||
+                                    is_diff_iobuf || is_diff_obuf;
+    const bool primitive_is_unpacked = !iob_was_decomposed;
+    if (primitive_is_unpacked)
+        log_error("%s '%s' has no packer. The design would otherwise build with this primitive deleted and no "
+                  "buffer in the bitstream.\n",
+                  xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob));
 }
+
+// The fabric clock buffers an IBUFDS_GTE2 output can drive, through the
+// buffer's one wire to the fabric (MGTCLKOUT).  pack_io runs before
+// prepare_clocking(), so the users are still the primitives of the design:
+// BUFGCE, BUFGCTRL and the BUFGMUX family have not become BUFGCTRL yet.  The
+// BUFGMUX names have no constid, so the type is compared as a string, as
+// prepare_clocking() does; that interns no id.
+static const std::vector<std::string> ibufds_gte2_fabric_buffers{
+        "BUFG", "BUFGCE", "BUFGCTRL", "BUFGMUX", "BUFGMUX_1", "BUFGMUX_CTRL", "BUFH", "BUFHCE", "BUFR"};
+
+static bool is_ibufds_gte2_fabric_buffer(const Context *ctx, IdString type)
+{
+    const std::string &name = type.str(ctx);
+    return std::find(ibufds_gte2_fabric_buffers.begin(), ibufds_gte2_fabric_buffers.end(), name) !=
+           ibufds_gte2_fabric_buffers.end();
+}
+
+static std::string ibufds_gte2_fabric_buffer_list() { return boost::algorithm::join(ibufds_gte2_fabric_buffers, "/"); }
 
 void XC7Packer::pack_io()
 {
@@ -338,11 +545,35 @@ void XC7Packer::pack_io()
     flush_cells();
     pool<BelId> used_io_bels;
     dict<std::string, std::string> io_bel_owner; // bel name -> IO cell name
+    // The XDC may set IBUF_LOW_PWR on either port of a pair, as it may IOSTANDARD (below), and wins over the parameter
+    // of the buffer, in Vivado too. Compared as text: a new id here would shift every later one.
+    pool<IdString> low_pwr_from_xdc; // names of the buffers
+    for (auto &iob : pad_and_buf) {
+        CellInfo *pad = iob.first, *buf = iob.second.cell;
+        for (auto &attr : pad->attrs) {
+            const bool is_ibuf_low_pwr = attr.first.str(ctx) == "IBUF_LOW_PWR";
+            if (!is_ibuf_low_pwr)
+                continue;
+            const bool ports_differ = low_pwr_from_xdc.count(buf->name) && buf->params.at(attr.first) != attr.second;
+            if (ports_differ)
+                log_error("%s '%s': its two ports have different values of IBUF_LOW_PWR\n", buf->type.c_str(ctx),
+                          ctx->nameOf(buf));
+            buf->params[attr.first] = attr.second;
+            low_pwr_from_xdc.insert(buf->name);
+        }
+    }
     for (auto &iob : pad_and_buf) {
         CellInfo *pad = iob.first;
+        for (auto &param : iob.second.cell->params) {
+            const bool is_ibuf_low_pwr = param.first.str(ctx) == "IBUF_LOW_PWR";
+            if (is_ibuf_low_pwr)
+                pad->attrs[param.first] = param.second;
+        }
         // Process location constraints
         if (pad->attrs.count(id_PACKAGE_PIN)) {
-            pad->attrs[id_LOC] = pad->attrs.at(id_PACKAGE_PIN);
+            // Copy first: inserting LOC can reallocate the dict that the reference points into.
+            const Property package_pin = pad->attrs.at(id_PACKAGE_PIN);
+            pad->attrs[id_LOC] = package_pin;
         }
         if (pad->attrs.count(id_LOC)) {
             std::string loc = pad->attrs.at(id_LOC).to_string();
@@ -375,6 +606,158 @@ void XC7Packer::pack_io()
                 io_bel_owner.emplace(bel_name, pad->name.str(ctx));
             }
             used_io_bels.insert(ctx->getBelByNameStr(bel_name));
+        }
+    }
+    // A differential buffer with only one of its two ports on a package pin:
+    // the other port goes on the other pin of the pair, as Vivado does (with P
+    // alone, and with N alone). A pair is the master (P) and the slave (N) site
+    // of one IOB tile, as check_diff_pair() below has it. Only a pad nothing
+    // constrained gets here, so a design that sets both ports, or has no
+    // differential buffer, is not affected.
+    auto is_n_port = [&](const PortRef &buf) {
+        const bool is_ibuf_n = buf.port == id_IB && buf.cell->type.in(id_IBUFDS, id_IBUFGDS, id_IBUFDS_INTERMDISABLE);
+        const bool is_iobuf_n =
+                buf.port == id_IOB && buf.cell->type.in(id_IOBUFDS, id_IOBUFDS_DCIEN, id_IOBUFDS_DIFF_OUT,
+                                                        id_IOBUFDS_DIFF_OUT_DCIEN, id_IOBUFDS_DIFF_OUT_INTERMDISABLE);
+        const bool is_obuf_n = buf.port == id_OB && buf.cell->type.in(id_OBUFDS, id_OBUFTDS);
+        return is_ibuf_n || is_iobuf_n || is_obuf_n;
+    };
+    auto is_p_port = [&](const PortRef &buf) {
+        const bool is_ibuf_p = buf.port == id_I && buf.cell->type.in(id_IBUFDS, id_IBUFGDS, id_IBUFDS_INTERMDISABLE);
+        const bool is_iobuf_p =
+                buf.port == id_IO && buf.cell->type.in(id_IOBUFDS, id_IOBUFDS_DCIEN, id_IOBUFDS_DIFF_OUT,
+                                                       id_IOBUFDS_DIFF_OUT_DCIEN, id_IOBUFDS_DIFF_OUT_INTERMDISABLE);
+        const bool is_obuf_p = buf.port == id_O && buf.cell->type.in(id_OBUFDS, id_OBUFTDS);
+        return is_ibuf_p || is_iobuf_p || is_obuf_p;
+    };
+    auto other_port = [&](IdString port) {
+        return port == id_IB    ? id_I
+               : port == id_IOB ? id_IO
+               : port == id_OB  ? id_O
+               : port == id_I   ? id_IB
+               : port == id_IO  ? id_IOB
+                                : id_OB;
+    };
+    auto package_pin_of = [&](BelId bel) {
+        const PadInfoPOD *pin = ctx->get_bel_package_pin(bel);
+        return pin ? IdString(pin->package_pin).str(ctx) : std::string();
+    };
+    for (auto &iob : pad_and_buf) {
+        CellInfo *pad = iob.first;
+        const bool pad_is_placed = pad->attrs.count(id_BEL) != 0;
+        const bool pad_is_n = !pad_is_placed && is_n_port(iob.second);
+        const bool pad_is_p = !pad_is_placed && !pad_is_n && is_p_port(iob.second);
+        const bool pad_is_half_of_a_pair = pad_is_n || pad_is_p;
+        if (!pad_is_half_of_a_pair)
+            continue;
+        const IdString partner_port = other_port(iob.second.port);
+        CellInfo *partner = nullptr;
+        for (auto &other : pad_and_buf) {
+            const bool is_the_partner = other.second.cell == iob.second.cell && other.second.port == partner_port;
+            if (is_the_partner)
+                partner = other.first;
+        }
+        const bool partner_is_placed = partner != nullptr && partner->attrs.count(id_BEL) != 0;
+        if (!partner_is_placed)
+            continue; // reported below as an unconstrained IO
+        const char *side = pad_is_n ? "N" : "P";
+        const char *partner_side = pad_is_n ? "P" : "N";
+        const BelId partner_bel = ctx->getBelByNameStr(partner->attrs.at(id_BEL).as_string());
+        const std::string partner_pin = package_pin_of(partner_bel);
+        const std::string partner_bel_in_site = uarch->bel_name_in_site(partner_bel).str(ctx);
+        const std::string bank = partner_bel_in_site.substr(0, 5); // IOB33 or IOB18
+        const std::string partner_wants = bank + (pad_is_n ? "M.PAD" : "S.PAD");
+        const bool partner_is_on_its_side_of_a_pair = partner_bel_in_site == partner_wants;
+        if (!partner_is_on_its_side_of_a_pair)
+            log_error("%s '%s': the %s port '%s' has no package pin, and the %s port '%s' is on %s, which is not the "
+                      "%s pin of a differential pair. Give the %s port its pin, or put the %s port on an "
+                      "IO_L<n>%s_... pin.\n",
+                      iob.second.cell->type.c_str(ctx), ctx->nameOf(iob.second.cell), side, ctx->nameOf(pad),
+                      partner_side, ctx->nameOf(partner), partner_pin.c_str(), partner_side, side, partner_side,
+                      partner_side);
+        const std::string wanted_bel_in_site = bank + (pad_is_n ? "S.PAD" : "M.PAD");
+        BelId bel;
+        const auto &tile_data = chip_tile_info(ctx->chip_info, partner_bel.tile);
+        for (int32_t i = 0; i < tile_data.bels.ssize(); i++) {
+            const BelId candidate(partner_bel.tile, i);
+            const bool is_the_other_pad = uarch->bel_name_in_site(candidate).str(ctx) == wanted_bel_in_site;
+            if (is_the_other_pad)
+                bel = candidate;
+        }
+        const std::string pin = bel != BelId() ? package_pin_of(bel) : std::string();
+        const bool package_bonds_the_pin = !pin.empty();
+        if (!package_bonds_the_pin)
+            log_error("%s '%s': the %s port '%s' has no package pin, and the %s site of the pair of '%s' on %s has "
+                      "no pin in this package. Give the %s port its pin.\n",
+                      iob.second.cell->type.c_str(ctx), ctx->nameOf(iob.second.cell), side, ctx->nameOf(pad), side,
+                      ctx->nameOf(partner), partner_pin.c_str(), side);
+        const bool pin_is_taken = used_io_bels.count(bel) != 0;
+        if (pin_is_taken)
+            log_error("%s '%s': the %s port '%s' has no package pin, and %s, the %s pin of the pair of '%s' on %s, "
+                      "is already used by IO '%s'.\n",
+                      iob.second.cell->type.c_str(ctx), ctx->nameOf(iob.second.cell), side, ctx->nameOf(pad),
+                      pin.c_str(), side, ctx->nameOf(partner), partner_pin.c_str(),
+                      io_bel_owner.at(ctx->nameOfBel(bel)).c_str());
+        log_info("    Constraining '%s' to pad '%s' (%s, the %s pin of the pair of '%s' on %s)\n", ctx->nameOf(pad),
+                 ctx->nameOfBel(bel), pin.c_str(), side, ctx->nameOf(partner), partner_pin.c_str());
+        pad->attrs[id_PACKAGE_PIN] = pin;
+        pad->attrs[id_LOC] = pin;
+        pad->attrs[id_BEL] = std::string(ctx->nameOfBel(bel));
+        used_io_bels.insert(bel);
+        io_bel_owner.emplace(ctx->nameOfBel(bel), pad->name.str(ctx));
+    }
+    // The two ports of a differential buffer share one standard, and the XDC
+    // may give it to either of them, as Vivado takes it: a port without one
+    // takes its partner's (every pad needs one, check_valid_pad). Two
+    // different standards are an error: decomposing the buffer mixed them,
+    // and Vivado keeps the one set last, an order the netlist does not have.
+    for (auto &iob : pad_and_buf) {
+        const bool pad_is_n = is_n_port(iob.second);
+        if (!pad_is_n)
+            continue;
+        CellInfo *pad = iob.first;
+        const IdString partner_port = other_port(iob.second.port);
+        CellInfo *partner = nullptr;
+        for (auto &other : pad_and_buf) {
+            const bool is_the_partner = other.second.cell == iob.second.cell && other.second.port == partner_port;
+            if (is_the_partner)
+                partner = other.first;
+        }
+        const bool pair_has_no_p_port = partner == nullptr;
+        if (pair_has_no_p_port)
+            continue;
+        const bool pad_has_an_iostandard = pad->attrs.count(id_IOSTANDARD) != 0;
+        const bool partner_has_an_iostandard = partner->attrs.count(id_IOSTANDARD) != 0;
+        const bool only_the_partner_has_one = partner_has_an_iostandard && !pad_has_an_iostandard;
+        if (only_the_partner_has_one)
+            pad->attrs[id_IOSTANDARD] = partner->attrs.at(id_IOSTANDARD);
+        const bool only_the_pad_has_one = pad_has_an_iostandard && !partner_has_an_iostandard;
+        if (only_the_pad_has_one)
+            partner->attrs[id_IOSTANDARD] = pad->attrs.at(id_IOSTANDARD);
+        const bool standards_differ = pad_has_an_iostandard && partner_has_an_iostandard &&
+                                      pad->attrs.at(id_IOSTANDARD) != partner->attrs.at(id_IOSTANDARD);
+        if (standards_differ)
+            log_error("%s '%s': its P port '%s' has IOSTANDARD %s and its N port '%s' has %s; the two ports of a "
+                      "differential pair have one standard.\n",
+                      iob.second.cell->type.c_str(ctx), ctx->nameOf(iob.second.cell), ctx->nameOf(partner),
+                      partner->attrs.at(id_IOSTANDARD).as_string().c_str(), ctx->nameOf(pad),
+                      pad->attrs.at(id_IOSTANDARD).as_string().c_str());
+    }
+    // A buffer may give the standard, the drive strength and the slew rate of its port as parameters. The XDC wins
+    // over them, as in Vivado, and "DEFAULT" is the same as no parameter. An LVDS or TMDS output has no slew rate.
+    for (auto &iob : pad_and_buf) {
+        CellInfo *pad = iob.first;
+        const CellInfo *buf = iob.second.cell;
+        for (IdString property : {id_IOSTANDARD, id_DRIVE, id_SLEW}) {
+            auto param = buf->params.find(property);
+            const bool buffer_sets_it = param != buf->params.end() && param->second != Property("DEFAULT");
+            const std::string iostandard = str_or_default(pad->attrs, id_IOSTANDARD);
+            const bool is_lvds_or_tmds = boost::contains(iostandard, "LVDS") || boost::starts_with(iostandard, "TMDS");
+            const bool means_nothing = property == id_SLEW && is_lvds_or_tmds;
+            const bool port_takes_it = buffer_sets_it && !means_nothing && !pad->attrs.count(property);
+            if (port_takes_it)
+                pad->attrs[property] =
+                        param->second.is_string ? Property(boost::to_upper_copy(param->second.str)) : param->second;
         }
     }
     // Constrain unconstrained IO
@@ -410,21 +793,61 @@ void XC7Packer::pack_io()
                 log_error("IBUFDS_GTE2 pad %s is not constrained\n", pad_cell->name.c_str(ctx));
             constrain_ibufds_gt_site(buf_cell, pad_bel);
             NetInfo *net = buf_cell->getPort(id_O);
-            if (net == nullptr)
-                log_error("IBUFDS_GTE2 instance %s output port is not connected\n", buf_cell->name.c_str(ctx));
+            // ODIV2 is the reference clock divided by two.  The port name is
+            // taken from the cell, as in pack_clocking, so this does not intern
+            // a new id.
+            NetInfo *odiv2 = nullptr;
+            for (auto &port : buf_cell->ports) {
+                const bool port_is_odiv2 = port.first.str(ctx) == "ODIV2";
+                if (port_is_odiv2)
+                    odiv2 = port.second.net;
+            }
+            const bool no_output_connected = net == nullptr && odiv2 == nullptr;
+            if (no_output_connected)
+                log_error("IBUFDS_GTE2 instance %s has neither O nor ODIV2 connected\n", buf_cell->name.c_str(ctx));
             // Accepted silicon-legal consumers: GTPE2/GTXE2_COMMON (QPLL
             // clustering), GTXE2_CHANNEL direct (CPLL mode), or a fabric
-            // clock buffer (MGT REFCLK straight into BUFG/BUFH/BUFR).
+            // clock buffer (MGT REFCLK straight into one of
+            // ibufds_gte2_fabric_buffers).
             CellInfo *gt_common = nullptr;
             bool has_gtxe2_channel_direct = false, has_bufg_direct = false;
-            for (auto &usr : net->users) {
-                if (usr.cell->type.in(id_GTPE2_COMMON, id_GTXE2_COMMON))
-                    gt_common = usr.cell;
-else if (usr.cell->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL))
-                    has_gtxe2_channel_direct = true;
-                else if (usr.cell->type.in(id_BUFG, id_BUFH, id_BUFHCE, id_BUFR))
-                    has_bufg_direct = true;
+            const bool o_connected = net != nullptr;
+            if (o_connected) {
+                for (auto &usr : net->users) {
+                    const bool is_gt_common = usr.cell->type.in(id_GTPE2_COMMON, id_GTXE2_COMMON);
+                    const bool is_gt_channel = usr.cell->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL);
+                    const bool is_fabric_clock_buffer = is_ibufds_gte2_fabric_buffer(ctx, usr.cell->type);
+                    if (is_gt_common)
+                        gt_common = usr.cell;
+                    else if (is_gt_channel)
+                        has_gtxe2_channel_direct = true;
+                    else if (is_fabric_clock_buffer)
+                        has_bufg_direct = true;
+                }
             }
+            // ODIV2 has no path to a transceiver: its only pip in the GT
+            // common tile goes to the buffer's MGTCLKOUT wire, which leads to
+            // the fabric clock network.
+            bool odiv2_drives_fabric = false;
+            const bool odiv2_connected = odiv2 != nullptr;
+            if (odiv2_connected) {
+                for (auto &usr : odiv2->users) {
+                    const bool is_fabric_clock_buffer = is_ibufds_gte2_fabric_buffer(ctx, usr.cell->type);
+                    if (!is_fabric_clock_buffer)
+                        log_error("IBUFDS_GTE2 instance %s output ODIV2 can only drive a %s, not %s\n",
+                                  buf_cell->name.c_str(ctx), ibufds_gte2_fabric_buffer_list().c_str(),
+                                  usr.cell->type.c_str(ctx));
+                    odiv2_drives_fabric = true;
+                }
+            }
+            // O reaches the fabric through that same MGTCLKOUT wire, so only
+            // one of the two outputs can drive fabric clock buffers.  Vivado
+            // leaves the second net unrouted (Route 35-54).
+            const bool both_outputs_drive_fabric = has_bufg_direct && odiv2_drives_fabric;
+            if (both_outputs_drive_fabric)
+                log_error("IBUFDS_GTE2 instance %s drives fabric clock buffers from both O and ODIV2, but the "
+                          "buffer has a single wire to the fabric (MGTCLKOUT); use one of the two outputs\n",
+                          buf_cell->name.c_str(ctx));
             // The buffer is KEPT, not packed away.  constrain_ibufds_gt_site
             // has just bound it to a real IBUFDS_GTE2 site, and that site has
             // configuration of its own -- IN_USE, CLKCM_CFG, CLKRCV_TRST and
@@ -445,13 +868,15 @@ else if (usr.cell->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL))
                         constrain_gt(pad_cell, usr.cell);
                 }
             }
-            bool drives_a_legal_consumer = has_gtxe2_channel_direct || has_bufg_direct;
+            // With O open, ODIV2 is the output in use and was checked above.
+            const bool drives_a_legal_consumer =
+                    has_gtxe2_channel_direct || has_bufg_direct || (!o_connected && odiv2_drives_fabric);
             if (drives_a_legal_consumer) {
                 continue;
             }
             log_error("IBUFDS_GTE2 instance %s output port must be connected to a GTPE2_COMMON, GTXE2_COMMON, "
-                      "GTXE2_CHANNEL, or BUFG/BUFH/BUFR\n",
-                      buf_cell->name.c_str(ctx));
+                      "GTXE2_CHANNEL, or %s\n",
+                      buf_cell->name.c_str(ctx), ibufds_gte2_fabric_buffer_list().c_str());
         }
 
         // This OBUF is integrated into the GTP/GTX channel pad and does not need placing
@@ -509,6 +934,7 @@ else if (usr.cell->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL))
     hpiobuf_rules[id_OBUF].port_xform[id_O] = id_OUT;
     hpiobuf_rules[id_OBUF].port_xform[id_T] = id_TRI;
     hpiobuf_rules[id_OBUFT] = XFormRule(hpiobuf_rules[id_OBUF]);
+    hpiobuf_rules[id_OBUFT_DCIEN] = XFormRule(hpiobuf_rules[id_OBUF]);
 
     hpiobuf_rules[id_IBUF].new_type = id_IOB18_INBUF_DCIEN;
     hpiobuf_rules[id_IBUF].port_xform[id_I] = id_PAD;
@@ -580,12 +1006,60 @@ else if (usr.cell->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL))
     }
 }
 
+// The directions (I input, O output, B bidirectional) in which write_io_config() gives a pad of each standard the bits
+// Vivado gives it, on a high-range and on a high-performance bank. It writes only what it has a row for, so a pad of
+// any other standard would come out without its input buffer, its drive or its reference, and nothing would say so.
+struct IoStandardDirections
+{
+    const char *high_range;
+    const char *high_performance;
+};
+// clang-format off
+static const std::map<std::string, IoStandardDirections> io_standard_directions = {
+        {"LVCMOS12", {"IOB", "IOB"}},
+        {"LVCMOS15", {"IOB", "IOB"}},
+        {"LVCMOS18", {"IOB", "IOB"}},
+        {"LVCMOS25", {"IOB", ""}},
+        {"LVCMOS33", {"IOB", ""}},
+        {"LVTTL", {"IOB", ""}},
+        {"LVDS", {"", "IOB"}},
+        {"LVDS_25", {"IOB", ""}},
+        {"TMDS_33", {"IO", ""}},
+        {"BLVDS_25", {"IOB", ""}},
+        {"SSTL12", {"", "IOB"}},
+        {"SSTL135", {"IOB", "IOB"}},
+        {"SSTL135_R", {"IOB", ""}},
+        {"SSTL15", {"IOB", "IOB"}},
+        {"SSTL15_R", {"IOB", ""}},
+        {"SSTL18_I", {"IO", "I"}},
+        {"SSTL18_II", {"IOB", "I"}},
+        {"HSTL_I", {"IO", "I"}},
+        {"HSTL_I_18", {"IO", "I"}},
+        {"HSTL_II", {"IOB", "I"}},
+        {"HSTL_II_18", {"IOB", "I"}},
+        {"HSUL_12", {"IOB", "I"}},
+        {"MOBILE_DDR", {"IOB", ""}},
+        {"HSTL_I_12", {"", "I"}},
+        {"DIFF_SSTL12", {"", "IOB"}},
+        {"DIFF_SSTL135", {"IOB", "IOB"}},
+        {"DIFF_SSTL135_R", {"IOB", ""}},
+        {"DIFF_SSTL15", {"IOB", "IOB"}},
+        {"DIFF_SSTL15_R", {"IOB", ""}},
+        {"DIFF_SSTL18_I", {"IO", "I"}},
+        {"DIFF_SSTL18_II", {"IOB", "I"}},
+        {"DIFF_HSTL_I", {"IO", "I"}},
+        {"DIFF_HSTL_I_18", {"IO", "I"}},
+        {"DIFF_HSTL_II", {"IOB", "I"}},
+        {"DIFF_HSTL_II_18", {"IOB", "I"}},
+        {"DIFF_HSUL_12", {"IOB", "I"}},
+        {"DIFF_MOBILE_DDR", {"IOB", ""}}};
+// clang-format on
+
 void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
 {
     // GT pads (OPAD/IPAD sites) don't need IOSTANDARD constraints
+    const std::string belname = ci->bel != BelId() ? ctx->nameOfBel(ci->bel) : str_or_default(ci->attrs, id_BEL);
     {
-        std::string belname = ci->bel != BelId() ? ctx->nameOfBel(ci->bel)
-                                                 : str_or_default(ci->attrs, id_BEL);
         bool is_gt_pad = boost::contains(belname, "OPAD") || boost::contains(belname, "IPAD");
         if (is_gt_pad)
             return;
@@ -593,18 +1067,63 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
     auto iostandard_id = id_IOSTANDARD;
     auto iostandard_attr = ci->attrs.find(iostandard_id);
     if (iostandard_attr == ci->attrs.end())
-        log_error("port %s has no IOSTANDARD property", ci->name.c_str(ctx));
+        log_error("port %s has no IOSTANDARD property\n", ci->name.c_str(ctx));
 
     auto iostandard = iostandard_attr->second.as_string();
+
+    const bool is_hp_bank = boost::contains(belname, "IOB18");
+    const NetInfo *net = ci->getPort(id_PAD);
+    bool is_input = false;
+    for (auto &user : net->users)
+        is_input |= boost::contains(user.cell->type.str(ctx), "INBUF");
+    const bool is_driven = net->driver.cell != nullptr;
+    const char direction = !is_driven ? 'I' : is_input ? 'B' : 'O';
+    // DCI is written, or dropped with a warning, on top of the standard without its suffix
+    std::string standard = iostandard;
+    for (const std::string suffix : {"_T_DCI", "_DCI"}) {
+        const bool has_suffix = boost::ends_with(standard, suffix);
+        if (has_suffix)
+            standard.erase(standard.size() - suffix.size());
+    }
+    auto directions = io_standard_directions.find(standard);
+    const bool known_standard = directions != io_standard_directions.end();
+    const std::string supported = !known_standard ? ""
+                                  : is_hp_bank    ? directions->second.high_performance
+                                                  : directions->second.high_range;
+    // The input-only standards of a high-performance bank have not been measured on Virtex-7
+    const bool not_measured = supported == "I" && is_hp_bank && boost::starts_with(ctx->args.device, "xc7v");
+    const bool unsupported_standard = not_measured || supported.find(direction) == std::string::npos;
+    if (unsupported_standard)
+        log_error("unsupported IO standard %s for port %s, %s on a high %s bank\n", iostandard.c_str(),
+                  ci->name.c_str(ctx),
+                  direction == 'I'   ? "an input"
+                  : direction == 'O' ? "an output"
+                                     : "bidirectional",
+                  is_hp_bank ? "performance" : "range");
+
     if (!boost::starts_with(iostandard, "LVTTL") && !boost::starts_with(iostandard, "LVCMOS"))
         return;
+
+    // The cell type is "PAD" here, so the bank type comes from the site the pad
+    // sits on.  Testing the type never matched and sent every pad down the
+    // high-performance branch below.
+    bool is_iob33 = boost::contains(belname, "IOB33");
+    const bool is_virtex7 = boost::starts_with(ctx->args.device, "xc7v");
+    const NetInfo *pad_net = ci->getPort(id_PAD);
+    const bool is_output = pad_net != nullptr && pad_net->driver.cell != nullptr;
+
+    // None of the LVCMOS12 drive codes of Virtex-7 has been seen in a Vivado
+    // bitstream, and the one row write_io_config has for them is not the code
+    // of any strength on the parts where they could be measured.
+    const bool lvcmos12_code_unknown = is_virtex7 && !is_iob33 && is_output && iostandard == "LVCMOS12";
+    if (lvcmos12_code_unknown)
+        log_error("port %s: LVCMOS12 outputs are not supported on Virtex-7\n", ci->name.c_str(ctx));
 
     // no drive strength attribute: use default
     if (!ci->attrs.count(id_DRIVE))
         return;
     auto drive = int_or_default(ci->attrs, id_DRIVE, 0);
 
-    bool is_iob33 = boost::starts_with(type, "IOB33");
     if (is_iob33) {
         if (drive == 4 || drive == 8 || drive == 12)
             return;
@@ -613,16 +1132,32 @@ void XC7Packer::check_valid_pad(CellInfo *ci, std::string type)
         if ((iostandard == "LVCMOS18" || iostandard == "LVTTL") && drive == 24)
             return;
     } else { // IOB18
+        // Of the LVCMOS15 and LVCMOS18 drive codes of Virtex-7 only the 12 mA
+        // ones have been seen in a Vivado bitstream, and write_io_config has no
+        // other to write: any other strength would come out as LVCMOS18's 12 mA.
+        const bool is_lvcmos15_or_18 = iostandard == "LVCMOS15" || iostandard == "LVCMOS18";
+        const bool drive_code_unknown = is_virtex7 && is_output && is_lvcmos15_or_18 && drive != 12;
+        if (drive_code_unknown)
+            log_error("unsupported DRIVE strength %d for port %s: %s on Virtex-7 is supported at 12 mA only\n", drive,
+                      ci->name.c_str(ctx), iostandard.c_str());
         if (drive == 2 || drive == 4 || drive == 6 || drive == 8)
             return;
         if (iostandard != "LVCMOS12" && (drive == 12 || drive == 16))
             return;
     }
 
-    log_error("unsupported DRIVE strength %d for port %s", drive, ci->name.c_str(ctx));
+    log_error("unsupported DRIVE strength %d for port %s\n", drive, ci->name.c_str(ctx));
 }
 
-SiteIndex XC7Packer::get_ologic_site(BelId io_bel)
+// The IOB and IOI tiles of an IO column (LIOB*/RIOB*, LIOI*/RIOI*): the only
+// tiles a walk from a pad to its IOLOGIC or IODELAY site needs.
+static bool is_io_column_tile(const Context *ctx, int tile)
+{
+    const std::string type = ctx->get_tile_type(tile).str(ctx);
+    return boost::starts_with(type, "LIO") || boost::starts_with(type, "RIO");
+}
+
+SiteIndex XC7Packer::get_ologic_site(BelId io_bel, const CellInfo *cell)
 {
     BelId ibc_bel;
     if (boost::contains(uarch->bel_name_in_site(io_bel).str(ctx), "IOB18"))
@@ -631,8 +1166,17 @@ SiteIndex XC7Packer::get_ologic_site(BelId io_bel)
         ibc_bel = uarch->get_site_bel(uarch->get_bel_site(io_bel), ctx->id("IOB33.OUTBUF"));
     NPNR_ASSERT(ibc_bel != BelId());
 
+    // The site is in the IOI tile next to the pad: the walk stays in the IO
+    // column and queues each wire once. Without these limits, a pad whose site
+    // is not wired to it in the chipdb led the walk out through an IOLOGIC
+    // route-through (OLOGIC D1 -> OQ) into the fabric, where it re-queued wires
+    // until memory ran out; with a visited set alone it ended minutes later on
+    // an OLOGIC of another bank.
     std::queue<WireId> visit;
-    visit.push(ctx->getBelPinWire(ibc_bel, id_IN));
+    pool<WireId> queued;
+    WireId start = ctx->getBelPinWire(ibc_bel, id_IN);
+    visit.push(start);
+    queued.insert(start);
 
     while (!visit.empty()) {
         WireId cursor = visit.front();
@@ -642,13 +1186,23 @@ SiteIndex XC7Packer::get_ologic_site(BelId io_bel)
             if (boost::starts_with(uarch->get_site_name(site).str(ctx), "OLOGIC"))
                 return site;
         }
-        for (auto pip : ctx->getPipsUphill(cursor))
-            visit.push(ctx->getPipSrcWire(pip));
+        for (auto pip : ctx->getPipsUphill(cursor)) {
+            WireId next = ctx->getPipSrcWire(pip);
+            const bool already_queued = queued.count(next) > 0;
+            if (already_queued)
+                continue;
+            queued.insert(next);
+            const bool next_in_io_column = is_io_column_tile(ctx, next.tile);
+            if (!next_in_io_column)
+                continue;
+            visit.push(next);
+        }
     }
-    NPNR_ASSERT_FALSE("failed to find OLOGIC");
+    log_error("%s '%s': no OLOGIC site is connected to the pad at site %s in this device's chipdb\n",
+              cell->type.c_str(ctx), ctx->nameOf(cell), uarch->get_site_name(uarch->get_bel_site(io_bel)).c_str(ctx));
 }
 
-SiteIndex XC7Packer::get_ilogic_site(BelId io_bel)
+SiteIndex XC7Packer::get_ilogic_site(BelId io_bel, const CellInfo *cell)
 {
     BelId ibc_bel;
     if (boost::contains(uarch->bel_name_in_site(io_bel).str(ctx), "IOB18"))
@@ -658,8 +1212,12 @@ SiteIndex XC7Packer::get_ilogic_site(BelId io_bel)
 
     NPNR_ASSERT(ibc_bel != BelId());
 
+    // The walk stays in the IO column and queues each wire once, as in get_ologic_site().
     std::queue<WireId> visit;
-    visit.push(ctx->getBelPinWire(ibc_bel, id_OUT));
+    pool<WireId> queued;
+    WireId start = ctx->getBelPinWire(ibc_bel, id_OUT);
+    visit.push(start);
+    queued.insert(start);
 
     while (!visit.empty()) {
         WireId cursor = visit.front();
@@ -669,13 +1227,23 @@ SiteIndex XC7Packer::get_ilogic_site(BelId io_bel)
             if (boost::starts_with(uarch->get_site_name(site).str(ctx), "ILOGIC"))
                 return site;
         }
-        for (auto pip : ctx->getPipsDownhill(cursor))
-            visit.push(ctx->getPipDstWire(pip));
+        for (auto pip : ctx->getPipsDownhill(cursor)) {
+            WireId next = ctx->getPipDstWire(pip);
+            const bool already_queued = queued.count(next) > 0;
+            if (already_queued)
+                continue;
+            queued.insert(next);
+            const bool next_in_io_column = is_io_column_tile(ctx, next.tile);
+            if (!next_in_io_column)
+                continue;
+            visit.push(next);
+        }
     }
-    NPNR_ASSERT_FALSE("failed to find ILOGIC");
+    log_error("%s '%s': no ILOGIC site is connected to the pad at site %s in this device's chipdb\n",
+              cell->type.c_str(ctx), ctx->nameOf(cell), uarch->get_site_name(uarch->get_bel_site(io_bel)).c_str(ctx));
 }
 
-SiteIndex XC7Packer::get_idelay_site(BelId io_bel)
+SiteIndex XC7Packer::get_idelay_site(BelId io_bel, const CellInfo *cell)
 {
     BelId ibc_bel;
     if (boost::contains(uarch->bel_name_in_site(io_bel).str(ctx), "IOB18"))
@@ -685,8 +1253,12 @@ SiteIndex XC7Packer::get_idelay_site(BelId io_bel)
 
     NPNR_ASSERT(ibc_bel != BelId());
 
+    // The walk stays in the IO column and queues each wire once, as in get_ologic_site().
     std::queue<WireId> visit;
-    visit.push(ctx->getBelPinWire(ibc_bel, id_OUT));
+    pool<WireId> queued;
+    WireId start = ctx->getBelPinWire(ibc_bel, id_OUT);
+    visit.push(start);
+    queued.insert(start);
 
     while (!visit.empty()) {
         WireId cursor = visit.front();
@@ -696,13 +1268,23 @@ SiteIndex XC7Packer::get_idelay_site(BelId io_bel)
             if (boost::starts_with(uarch->get_site_name(site).str(ctx), "IDELAY"))
                 return site;
         }
-        for (auto pip : ctx->getPipsDownhill(cursor))
-            visit.push(ctx->getPipDstWire(pip));
+        for (auto pip : ctx->getPipsDownhill(cursor)) {
+            WireId next = ctx->getPipDstWire(pip);
+            const bool already_queued = queued.count(next) > 0;
+            if (already_queued)
+                continue;
+            queued.insert(next);
+            const bool next_in_io_column = is_io_column_tile(ctx, next.tile);
+            if (!next_in_io_column)
+                continue;
+            visit.push(next);
+        }
     }
-    NPNR_ASSERT_FALSE("failed to find IDELAY");
+    log_error("%s '%s': no IDELAY site is connected to the pad at site %s in this device's chipdb\n",
+              cell->type.c_str(ctx), ctx->nameOf(cell), uarch->get_site_name(uarch->get_bel_site(io_bel)).c_str(ctx));
 }
 
-SiteIndex XC7Packer::get_odelay_site(BelId io_bel)
+SiteIndex XC7Packer::get_odelay_site(BelId io_bel, const CellInfo *cell)
 {
     BelId obc_bel;
     if (boost::contains(uarch->bel_name_in_site(io_bel).str(ctx), "IOB18"))
@@ -711,8 +1293,12 @@ SiteIndex XC7Packer::get_odelay_site(BelId io_bel)
         log_error("BEL %s is located on a high range bank. High range banks do not have ODELAY\n",
                   ctx->nameOfBel(io_bel));
 
+    // The walk stays in the IO column and queues each wire once, as in get_ologic_site().
     std::queue<WireId> visit;
-    visit.push(ctx->getBelPinWire(obc_bel, id_IN));
+    pool<WireId> queued;
+    WireId start = ctx->getBelPinWire(obc_bel, id_IN);
+    visit.push(start);
+    queued.insert(start);
 
     while (!visit.empty()) {
         WireId cursor = visit.front();
@@ -722,10 +1308,20 @@ SiteIndex XC7Packer::get_odelay_site(BelId io_bel)
             if (boost::starts_with(uarch->get_site_name(site).str(ctx), "ODELAY"))
                 return site;
         }
-        for (auto pip : ctx->getPipsUphill(cursor))
-            visit.push(ctx->getPipSrcWire(pip));
+        for (auto pip : ctx->getPipsUphill(cursor)) {
+            WireId next = ctx->getPipSrcWire(pip);
+            const bool already_queued = queued.count(next) > 0;
+            if (already_queued)
+                continue;
+            queued.insert(next);
+            const bool next_in_io_column = is_io_column_tile(ctx, next.tile);
+            if (!next_in_io_column)
+                continue;
+            visit.push(next);
+        }
     }
-    NPNR_ASSERT_FALSE("failed to find ODELAY");
+    log_error("%s '%s': no ODELAY site is connected to the pad at site %s in this device's chipdb\n",
+              cell->type.c_str(ctx), ctx->nameOf(cell), uarch->get_site_name(uarch->get_bel_site(io_bel)).c_str(ctx));
 }
 
 SiteIndex XC7Packer::get_ioctrl_site(BelId io_bel)
@@ -751,27 +1347,147 @@ void XC7Packer::fold_inverter(CellInfo *cell, std::string port)
     CellInfo *drv = net->driver.cell;
     if (!drv)
         return;
+    // The folded inverter toggles the pin's inversion, so that one already
+    // requested with IS_<port>_INVERTED cancels it.
     if (drv->type == id_LUT1 && int_or_default(drv->params, id_INIT, 0) == 1) {
+        IdString inverted = ctx->idf("IS_%s_INVERTED", port.c_str());
         cell->disconnectPort(p);
         NetInfo *preinv = drv->getPort(id_I0);
         cell->connectPort(p, preinv);
-        cell->params[ctx->idf("IS_%s_INVERTED", port.c_str())] = 1;
+        cell->params[inverted] = int_or_default(cell->params, inverted, 0) ? 0 : 1;
         if (net->users.empty())
             packed_cells.insert(drv->name);
     } else if (drv->type == id_INV) {
+        IdString inverted = ctx->idf("IS_%s_INVERTED", port.c_str());
         cell->disconnectPort(p);
         NetInfo *preinv = drv->getPort(id_I);
         cell->connectPort(p, preinv);
-        cell->params[ctx->idf("IS_%s_INVERTED", port.c_str())] = 1;
+        cell->params[inverted] = int_or_default(cell->params, inverted, 0) ? 0 : 1;
         if (net->users.empty())
             packed_cells.insert(drv->name);
     }
+}
+
+// Can this pad lend its IDELAYE2 to a delay fed from the fabric? The delayed signal leaves the I/O column through the
+// ILOGIC of the pad, so the pad's own input must be unused too.
+bool XC7Packer::pad_can_lend_its_idelay(BelId input_bel, const CellInfo *cell)
+{
+    SiteIndex site = uarch->get_bel_site(input_bel);
+    // A site has one input buffer bel for each kind of pad: alone, or either half of a pair
+    for (const char *name : {"IOB33.INBUF_EN", "IOB33M.INBUF_EN", "IOB33S.INBUF_EN", "IOB18.INBUF_DCIEN",
+                             "IOB18M.INBUF_DCIEN", "IOB18S.INBUF_DCIEN"}) {
+        BelId bel = uarch->get_site_bel(site, ctx->id(name));
+        const bool pad_input_is_used = bel != BelId() && !ctx->checkBelAvail(bel);
+        if (pad_input_is_used)
+            return false;
+    }
+    BelId idelay_bel = uarch->get_site_bel(get_idelay_site(input_bel, cell), id_IDELAYE2);
+    return idelay_bel != BelId() && ctx->checkBelAvail(idelay_bel);
+}
+
+// An IDELAYE2 with DELAY_SRC "DATAIN" takes its input from the fabric, so no pad fixes its place. When it delays the
+// clock of an ODDR (a forwarded clock) it goes next to the pad that ODDR drives. Any other goes to the first free pad,
+// in a clock region that already has a delay if there is one: each region with delays needs an IDELAYCTRL.
+void XC7Packer::place_fabric_idelay(CellInfo *ci, dict<IdString, BelId> &iodelay_to_io)
+{
+    NetInfo *datain = ci->getPort(ctx->id("DATAIN"));
+    const bool has_no_input = datain == nullptr || datain->driver.cell == nullptr;
+    if (has_no_input)
+        log_error("%s '%s' has DELAY_SRC DATAIN and a disconnected DATAIN input\n", ci->type.c_str(ctx),
+                  ctx->nameOf(ci));
+    // The pad input is not used. A constant on it has no route, and a 0 has become a 1 and an inverter by now
+    ci->disconnectPort(id_IDATAIN);
+    ci->params.erase(id_IS_IDATAIN_INVERTED);
+
+    auto input_bel_of = [&](BelId io_bel) {
+        const bool is_hp = boost::contains(uarch->bel_name_in_site(io_bel).str(ctx), "IOB18");
+        return uarch->get_site_bel(uarch->get_bel_site(io_bel), ctx->id(is_hp ? "IOB18.INBUF_DCIEN" : "IOB33.INBUF_EN"));
+    };
+
+    BelId io_bel;
+    NetInfo *dataout = ci->getPort(id_DATAOUT);
+    const bool has_dataout = dataout != nullptr;
+    if (has_dataout) {
+        for (auto &usr : dataout->users) {
+            const bool clocks_an_oddr = usr.cell->type == id_ODDR && usr.port == id_C;
+            NetInfo *q = clocks_an_oddr ? usr.cell->getPort(id_Q) : nullptr;
+            const bool drives_nothing = q == nullptr;
+            if (drives_nothing)
+                continue;
+            for (auto &q_usr : q->users) {
+                const bool is_a_pad_output =
+                        boost::contains(q_usr.cell->type.str(ctx), "OUTBUF") && q_usr.cell->bel != BelId();
+                if (!is_a_pad_output)
+                    continue;
+                BelId input_bel = input_bel_of(q_usr.cell->bel);
+                const bool pad_is_free = pad_can_lend_its_idelay(input_bel, ci);
+                if (pad_is_free)
+                    io_bel = input_bel;
+            }
+        }
+    }
+    const bool no_pad_chosen = io_bel == BelId();
+    if (no_pad_chosen) {
+        pool<int> regions_with_delays;
+        for (auto &delay : iodelay_to_io)
+            regions_with_delays.insert(uarch->hclk_for_iob(delay.second));
+        for (BelId bel : ctx->getBels()) {
+            const bool is_pad_input = ctx->getBelType(bel).in(id_IOB33_INBUF_EN, id_IOB18_INBUF_DCIEN);
+            if (!is_pad_input)
+                continue;
+            const bool in_a_region_with_delays = regions_with_delays.count(uarch->hclk_for_iob(bel)) > 0;
+            const bool is_no_better = io_bel != BelId() && !in_a_region_with_delays;
+            if (is_no_better)
+                continue;
+            const bool pad_is_free = pad_can_lend_its_idelay(bel, ci);
+            if (!pad_is_free)
+                continue;
+            io_bel = bel;
+            const bool nothing_better_to_find = in_a_region_with_delays || regions_with_delays.empty();
+            if (nothing_better_to_find)
+                break;
+        }
+    }
+    const bool no_free_pad = io_bel == BelId();
+    if (no_free_pad)
+        log_error("%s '%s' has DELAY_SRC DATAIN, and no pad with an unused input has a free IDELAYE2 for it\n",
+                  ci->type.c_str(ctx), ctx->nameOf(ci));
+
+    BelId idelay_bel = uarch->get_site_bel(get_idelay_site(io_bel, ci), id_IDELAYE2);
+    log_info("   binding fabric delay cell '%s' to bel '%s'\n", ctx->nameOf(ci), ctx->nameOfBel(idelay_bel));
+    ctx->bindBel(idelay_bel, ci, STRENGTH_LOCKED);
+    ci->attrs[id_X_IO_BEL] = ctx->getBelName(io_bel).str(ctx);
+    iodelay_to_io[ci->name] = io_bel;
 }
 
 void XC7Packer::pack_iologic()
 {
     log_info("Packing IOLOGIC...\n");
     dict<IdString, BelId> iodelay_to_io;
+    // The I/O logic's flip-flop has one set/reset pin, SR, which both an IDDR's or ODDR's S and R become: one of them
+    // tied low is no set or reset at all (Xilinx's DDR3 PHY ties S of its DQS phase detector so) and is dropped, so
+    // the other is the one SR carries.  Both driven is a cell the site cannot be.
+    {
+        const IdString gnd = ctx->id("$PACKER_GND_NET");
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            const bool not_a_ddr_register = !ci->type.in(id_IDDR, id_ODDR);
+            if (not_a_ddr_register)
+                continue;
+            NetInfo *set = ci->getPort(id_S), *reset = ci->getPort(id_R);
+            const bool has_one_at_most = set == nullptr || reset == nullptr;
+            if (has_one_at_most)
+                continue;
+            const bool set_idle = set->name == gnd, reset_idle = reset->name == gnd;
+            const bool drives_both = !set_idle && !reset_idle;
+            if (drives_both)
+                log_error("%s '%s' drives both S and R; its site's flip-flop has one set/reset pin.\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci));
+            const IdString drop = set_idle ? id_S : id_R;
+            ci->disconnectPort(drop);
+            ci->ports.erase(drop);
+        }
+    }
     dict<IdString, XFormRule> iologic_rules;
 
     // IDDR
@@ -779,6 +1495,9 @@ void XC7Packer::pack_iologic()
     iologic_rules[id_IDDR].port_multixform[id_C] = {id_CK, id_CKB};
     iologic_rules[id_IDDR].port_xform[id_S] = id_SR;
     iologic_rules[id_IDDR].port_xform[id_R] = id_SR;
+    // The library calls the clock inversion IS_C_INVERTED, the FASM writer
+    // IS_CLK_INVERTED, as for the SERDES cells.
+    iologic_rules[id_IDDR].param_xform[id_IS_C_INVERTED] = id_IS_CLK_INVERTED;
 
     // SERDES
     iologic_rules[id_ISERDESE2].new_type = id_ISERDESE2_ISERDESE2;
@@ -817,9 +1536,15 @@ void XC7Packer::pack_iologic()
         return outbuf;
     };
 
+    std::vector<CellInfo *> fabric_idelays;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type == id_IDELAYE2) {
+        const bool is_idelay = ci->type == id_IDELAYE2;
+        const bool is_fed_from_the_fabric =
+                is_idelay && str_or_default(ci->params, id_DELAY_SRC, "IDATAIN") == "DATAIN";
+        if (is_fed_from_the_fabric) {
+            fabric_idelays.push_back(ci);
+        } else if (is_idelay) {
             NetInfo *d = ci->getPort(id_IDATAIN);
             if (!d || !d->driver.cell)
                 log_error("%s '%s' has disconnected IDATAIN input\n", ci->type.c_str(ctx), ctx->nameOf(ci));
@@ -830,7 +1555,7 @@ void XC7Packer::pack_iologic()
             else
                 log_error("%s '%s' has IDATAIN input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                           ctx->nameOf(ci), drv->type.c_str(ctx));
-            SiteIndex iol_site = get_idelay_site(io_bel);
+            SiteIndex iol_site = get_idelay_site(io_bel, ci);
 
             BelId idelay_bel = uarch->get_site_bel(iol_site, id_IDELAYE2);
             NPNR_ASSERT(idelay_bel != BelId());
@@ -851,14 +1576,18 @@ void XC7Packer::pack_iologic()
                 // OBUFDS has the negative pin connected to an inverter
                 if (no_users == 2 && user_type == "INVERTER")
                     continue;
-                if (boost::contains(user_type, "OUTBUF_EN") || boost::contains(user_type, "OUTBUF_DCIEN"))
+                // yosys emits a plain IOB33_OUTBUF (no tristate/DCI suffix) when
+                // an output's tristate is constant-enabled, and ODELAYE2's
+                // DATAOUT legitimately drives that shape as well as the
+                // OUTBUF_EN/OUTBUF_DCIEN ones.
+                if (boost::contains(user_type, "OUTBUF"))
                     io_bel = user->bel;
                 else
                     // TODO: support SIGNAL_PATTERN = CLOCK
                     log_error("%s '%s' has DATAOUT connected to unsupported cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), user_type.c_str());
             }
-            SiteIndex iol_site = get_odelay_site(io_bel);
+            SiteIndex iol_site = get_odelay_site(io_bel, ci);
 
             BelId odelay_bel = uarch->get_site_bel(iol_site, id_ODELAYE2);
             NPNR_ASSERT(odelay_bel != BelId());
@@ -869,6 +1598,32 @@ void XC7Packer::pack_iologic()
             iodelay_to_io[ci->name] = io_bel;
         }
     }
+
+    // After the delays that a pad fixes, so that none of these takes a site one of them needs
+    for (CellInfo *ci : fabric_idelays)
+        place_fabric_idelay(ci, iodelay_to_io);
+
+    // An ILOGIC has one inverter for the pad's undelayed input, on its way to the
+    // IDDR or ISERDESE2 and to the fabric alike.  Vivado stops on the two at once
+    // too (DRC PDRC-158, "DINV uses more than one arc").
+    auto check_inverted_d = [&](CellInfo *ci, NetInfo *d) {
+        const bool inverts_d = bool_or_default(ci->params, id_IS_D_INVERTED, false);
+        if (!inverts_d)
+            return;
+        CellInfo *drv = d->driver.cell;
+        const bool comes_delayed = drv->type == id_IDELAYE2;
+        NetInfo *input = comes_delayed ? drv->getPort(id_IDATAIN) : d;
+        const bool has_no_pad_input = input == nullptr; // a delay fed from the fabric
+        if (has_no_pad_input)
+            return;
+        for (auto &usr : input->users) {
+            const bool needs_it_as_it_is = usr.cell != ci && usr.cell->type != id_IDELAYE2;
+            if (needs_it_as_it_is)
+                log_error("%s '%s' has IS_D_INVERTED, but its input also goes to '%s': the ILOGIC cannot invert it for "
+                          "one only\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), ctx->nameOf(usr.cell));
+        }
+    };
 
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
@@ -882,7 +1637,7 @@ void XC7Packer::pack_iologic()
                 io_bel = ob->bel;
             else
                 log_error("%s '%s' has illegal fanout on Q output\n", ci->type.c_str(ctx), ctx->nameOf(ci));
-            SiteIndex ol_site = get_ologic_site(io_bel);
+            SiteIndex ol_site = get_ologic_site(io_bel, ci);
 
             PortRef dest_port = *q->users.begin();
             auto is_tristate = dest_port.port == id_TRI;
@@ -895,6 +1650,11 @@ void XC7Packer::pack_iologic()
             oddr_rules[id_ODDR].port_xform[id_C] = id_CK;
             oddr_rules[id_ODDR].port_xform[id_S] = id_SR;
             oddr_rules[id_ODDR].port_xform[id_R] = id_SR;
+            oddr_rules[id_ODDR].param_xform[id_IS_C_INVERTED] = id_IS_CLK_INVERTED;
+            // An inverted clock goes into the site's clock inverter, as in
+            // Vivado; as a fabric LUT it would take the clock off the clock
+            // network.
+            fold_inverter(ci, "C");
             xform_cell(oddr_rules, ci);
 
             BelId oddr_bel = uarch->get_site_bel(ol_site, is_tristate ? ctx->id("TFF") : ctx->id("OUTFF"));
@@ -902,6 +1662,7 @@ void XC7Packer::pack_iologic()
             log_info("   binding output DDR cell '%s' to bel '%s'\n", ctx->nameOf(ci), ctx->nameOfBel(oddr_bel));
             ctx->bindBel(oddr_bel, ci, STRENGTH_LOCKED);
         } else if (ci->type == id_OSERDESE2) {
+            fold_inverter(ci, "CLK");
 
             NetInfo *shiftin1 = ci->getPort(id_SHIFTIN1), *shiftin2 = ci->getPort(id_SHIFTIN2),
                     *tbytein = ci->getPort(id_TBYTEIN);
@@ -947,7 +1708,7 @@ void XC7Packer::pack_iologic()
                     log_error("%s '%s' has illegal fanout on OQ or OFB output\n", ci->type.c_str(ctx), ctx->nameOf(ci));
                 }
 
-                SiteIndex ol_site = get_ologic_site(io_bel);
+                SiteIndex ol_site = get_ologic_site(io_bel, ci);
 
                 BelId oserdes_bel = uarch->get_site_bel(ol_site, id_OSERDESE2);
                 NPNR_ASSERT(oserdes_bel != BelId());
@@ -998,6 +1759,16 @@ void XC7Packer::pack_iologic()
         } else if (ci->type == id_IDDR) {
             fold_inverter(ci, "C");
 
+            // The SR wire has no default and reads as 1, so with R and S both open the IDDR would stay in reset.
+            // IDDR.IN_USE includes the bit that makes it use SR: tie SR low, as a design does with R and S at 0.
+            const bool sr_is_open = ci->getPort(id_R) == nullptr && ci->getPort(id_S) == nullptr;
+            if (sr_is_open) {
+                const bool has_no_r = ci->ports.count(id_R) == 0;
+                if (has_no_r)
+                    ci->addInput(id_R);
+                ci->connectPort(id_R, ctx->nets.at(ctx->id("$PACKER_GND_NET")).get());
+            }
+
             BelId io_bel;
             NetInfo *d = ci->getPort(id_D);
             if (!d || !d->driver.cell)
@@ -1010,16 +1781,64 @@ void XC7Packer::pack_iologic()
             else
                 log_error("%s '%s' has D input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                           ctx->nameOf(ci), drv->type.c_str(ctx));
+            check_inverted_d(ci, d);
 
-            SiteIndex il_site = get_ilogic_site(io_bel);
+            SiteIndex il_site = get_ilogic_site(io_bel, ci);
 
             BelId iddr_bel = uarch->get_site_bel(il_site, ctx->id("IFF"));
             NPNR_ASSERT(iddr_bel != BelId());
             log_info("   binding input DDR cell '%s' to bel '%s'\n", ctx->nameOf(ci), ctx->nameOfBel(iddr_bel));
             ctx->bindBel(iddr_bel, ci, STRENGTH_LOCKED);
         } else if (ci->type == id_ISERDESE2) {
+            fold_inverter(ci, "CLK");
             fold_inverter(ci, "CLKB");
             fold_inverter(ci, "OCLKB");
+
+            // A constant on SHIFTIN1/2, OCLK or OCLKB cannot be routed: the
+            // SHIFTINs are reachable only from the master's SHIFTOUTs, and the
+            // site's OCLK and OCLKB inverters only from a clock.  A master
+            // ignores its SHIFTINs, and in NETWORKING mode OCLK is unused, so
+            // treat such a pin as unconnected.  The tie-off pass has turned
+            // a 0 on OCLK/OCLKB into VCC plus an IS_..._INVERTED, so that
+            // parameter goes too.  The MEMORY and OVERSAMPLE modes capture
+            // on OCLK, so there a constant one is an error.
+            auto is_constant = [&](NetInfo *net) {
+                return net != nullptr && (net->name == ctx->id("$PACKER_GND_NET") ||
+                                          net->name == ctx->id("$PACKER_VCC_NET"));
+            };
+            const bool is_slave = str_or_default(ci->params, id_SERDES_MODE, "MASTER") == "SLAVE";
+            for (IdString port : {id_SHIFTIN1, id_SHIFTIN2}) {
+                const bool shiftin_is_not_constant = !is_constant(ci->getPort(port));
+                if (shiftin_is_not_constant)
+                    continue;
+                const bool shiftin_requires_master = is_slave;
+                if (shiftin_requires_master)
+                    log_error("%s '%s' is a SLAVE with %s tied to a constant; it must come from the master's "
+                              "SHIFTOUT%c\n",
+                              ci->type.c_str(ctx), ctx->nameOf(ci), port.c_str(ctx), port.str(ctx).back());
+                ci->disconnectPort(port);
+            }
+            const std::string interface_type = str_or_default(ci->params, id_INTERFACE_TYPE, "NETWORKING");
+            for (IdString port : {id_OCLK, id_OCLKB}) {
+                const bool oclk_is_not_constant = !is_constant(ci->getPort(port));
+                if (oclk_is_not_constant)
+                    continue;
+                const bool interface_uses_oclk = interface_type != "NETWORKING";
+                if (interface_uses_oclk)
+                    log_error("%s '%s' has %s tied to a constant, but INTERFACE_TYPE %s needs a clock on it\n",
+                              ci->type.c_str(ctx), ctx->nameOf(ci), port.c_str(ctx), interface_type.c_str());
+                ci->disconnectPort(port);
+                // Found by name rather than with ctx->idf, which would intern a
+                // new IdString and shift every id created after it.
+                const std::string inverted = "IS_" + port.str(ctx) + "_INVERTED";
+                for (auto it = ci->params.begin(); it != ci->params.end(); ++it) {
+                    const bool is_inverted_parameter = it->first.str(ctx) == inverted;
+                    if (is_inverted_parameter) {
+                        ci->params.erase(it);
+                        break;
+                    }
+                }
+            }
 
             // OFB loopback: the data path is the partner OSERDESE2's OFB
             // output, so the cell has no IOB / IDELAYE2 to anchor on and is
@@ -1056,6 +1875,12 @@ void XC7Packer::pack_iologic()
                 else
                     log_error("%s '%s' has DDLY input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), drv->type.c_str(ctx));
+                // The delayed input does not pass the inverter, but D does when it
+                // is connected too.
+                NetInfo *undelayed = ci->getPort(id_D);
+                const bool d_is_connected_too = undelayed != nullptr && undelayed == drv->getPort(id_IDATAIN);
+                if (d_is_connected_too)
+                    check_inverted_d(ci, undelayed);
             } else if (iobdelay == "NONE") {
                 NetInfo *d = ci->getPort(id_D);
                 if (!d || !d->driver.cell)
@@ -1067,12 +1892,13 @@ void XC7Packer::pack_iologic()
                 else
                     log_error("%s '%s' has D input connected to illegal cell type %s\n", ci->type.c_str(ctx),
                               ctx->nameOf(ci), drv->type.c_str(ctx));
+                check_inverted_d(ci, d);
             } else {
                 log_error("%s '%s' has unsupported IOBDELAY value '%s'\n", ci->type.c_str(ctx), ctx->nameOf(ci),
                           iobdelay.c_str());
             }
 
-            SiteIndex il_site = get_ilogic_site(io_bel);
+            SiteIndex il_site = get_ilogic_site(io_bel, ci);
 
             BelId iserdes_bel = uarch->get_site_bel(il_site, id_ISERDESE2);
             NPNR_ASSERT(iserdes_bel != BelId());
@@ -1082,13 +1908,70 @@ void XC7Packer::pack_iologic()
     }
 
     // OFB-loopback pairs: an OSERDESE2 whose OFB feeds an ISERDESE2 has no
-    // IOB to anchor on, so bind the pair to a free OSERDES/ISERDES site pair.
+    // IOB to anchor on, so bind the pair to a free OSERDES/ISERDES site pair
+    // -- one whose tile can actually carry the feedback, and the bel the
+    // design pinned if it pinned one.
+    // The two cells only work as a pair -- the feedback runs inside one tile --
+    // so a pin on either decides where both go, and a pin that would separate
+    // them is reported instead of honoured.
     // (Port of nextpnr-xilinx unconstrained-OSERDESE2 support.)
+    //
+    // A pinned bel is resolved by name and checked to be of the type the cell
+    // needs: a name that resolves to another site type would otherwise be bound
+    // to a cell that cannot sit there.
+    auto pinned_bel = [&](CellInfo *cell, IdString expected_type) {
+        const std::string name = cell->attrs.at(id_BEL).as_string();
+        BelId bel = BelId();
+        try {
+            bel = ctx->getBelByNameStr(name);
+        } catch (const std::out_of_range &) {
+            // a name whose tile is not on this device throws instead of
+            // returning an empty bel
+        }
+        const bool bel_exists = (bel != BelId());
+        if (!bel_exists)
+            log_error("%s '%s' is pinned to a bel this device does not have ('%s')\n", cell->type.c_str(ctx),
+                      ctx->nameOf(cell), name.c_str());
+        const bool bel_is_the_type_the_cell_needs = ctx->getBelType(bel) == expected_type;
+        if (!bel_is_the_type_the_cell_needs)
+            log_error("%s '%s' is pinned to bel '%s', which is a %s, not a %s\n", cell->type.c_str(ctx),
+                      ctx->nameOf(cell), name.c_str(), ctx->getBelType(bel).c_str(ctx), expected_type.c_str(ctx));
+        return bel;
+    };
+
     for (auto ci : unconstrained_oserdes) {
-        BelId oserdes_bel;
-        for (auto bel : ctx->getBels()) {
-            bool is_free_oserdes_bel = ctx->getBelType(bel) == id_OSERDESE2_OSERDESE2 && ctx->checkBelAvail(bel);
-            if (is_free_oserdes_bel) {
+        NetInfo *ofb = ci->getPort(id_OFB);
+        NPNR_ASSERT(ofb != nullptr && ofb->users.entries() == 1);
+        CellInfo *iserdes = (*ofb->users.begin()).cell;
+        NPNR_ASSERT(iserdes->type == id_ISERDESE2);
+
+        const bool oserdes_was_pinned = ci->attrs.count(id_BEL) != 0;
+        const bool iserdes_was_pinned = iserdes->attrs.count(id_BEL) != 0;
+
+        BelId oserdes_bel = BelId();
+        if (oserdes_was_pinned) {
+            oserdes_bel = pinned_bel(ci, id_OSERDESE2_OSERDESE2);
+        } else if (iserdes_was_pinned) {
+            // The OSERDESE2 has to land in the OLOGIC half of whatever tile the
+            // ISERDESE2 was pinned into.
+            BelId pinned_iserdes_bel = pinned_bel(iserdes, id_ISERDESE2_ISERDESE2);
+            SiteIndex ol_site = get_ologic_site_for_ilogic(uarch->get_bel_site(pinned_iserdes_bel));
+            oserdes_bel = uarch->get_site_bel(ol_site, id_OSERDESE2);
+        } else {
+            for (auto bel : ctx->getBels()) {
+                bool is_free_oserdes_bel = ctx->getBelType(bel) == id_OSERDESE2_OSERDESE2 && ctx->checkBelAvail(bel);
+                if (!is_free_oserdes_bel)
+                    continue;
+                // A _SING I/O tile carries a single IOLOGIC/OLOGIC pair and the
+                // database has no feedback pips for it, so a pair placed there
+                // captures nothing: the DDR3 PHY's read-training ISERDES then
+                // sits in BITSLIP_DQS_TRAIN_1 for ever and the controller never
+                // reaches DONE_CALIBRATE.  Measured on an Arty S7 (xc7s50): the
+                // pair the placer put in LIOI3_SING_X0Y149 never saw the
+                // training pattern, the one in LIOI3_X0Y147 did.
+                const bool tile_has_no_feedback_pips = boost::contains(uarch->tile_name(bel.tile), "_SING");
+                if (tile_has_no_feedback_pips)
+                    continue;
                 oserdes_bel = bel;
                 break;
             }
@@ -1096,16 +1979,33 @@ void XC7Packer::pack_iologic()
         if (oserdes_bel == BelId())
             log_error("IO placer ran out of available OSERDESE2 bels (%d unconstrained)\n",
                       int(unconstrained_oserdes.size()));
+        const bool oserdes_bel_is_taken = !ctx->checkBelAvail(oserdes_bel);
+        if (oserdes_bel_is_taken)
+            log_error("OSERDESE2 '%s' cannot take bel '%s': '%s' holds it\n", ctx->nameOf(ci), ctx->nameOfBel(oserdes_bel),
+                      ctx->nameOf(ctx->getBoundBelCell(oserdes_bel)));
         ctx->bindBel(oserdes_bel, ci, STRENGTH_LOCKED);
 
-        NetInfo *ofb = ci->getPort(id_OFB);
-        NPNR_ASSERT(ofb != nullptr && ofb->users.entries() == 1);
-        CellInfo *iserdes = (*ofb->users.begin()).cell;
-        NPNR_ASSERT(iserdes->type == id_ISERDESE2);
-        SiteIndex il_site = get_ilogic_site_for_ologic(uarch->get_bel_site(oserdes_bel));
-        BelId iserdes_bel = uarch->get_site_bel(il_site, id_ISERDESE2);
+        BelId iserdes_bel = BelId();
+        if (iserdes_was_pinned) {
+            iserdes_bel = pinned_bel(iserdes, id_ISERDESE2_ISERDESE2);
+        } else {
+            SiteIndex il_site = get_ilogic_site_for_ologic(uarch->get_bel_site(oserdes_bel));
+            iserdes_bel = uarch->get_site_bel(il_site, id_ISERDESE2);
+        }
         NPNR_ASSERT(iserdes_bel != BelId());
+        // The feedback the pair exists for runs between the two sites of one
+        // tile, so a pin that puts them in different tiles cannot work.
+        const bool pair_is_split_across_tiles = iserdes_bel.tile != oserdes_bel.tile;
+        if (pair_is_split_across_tiles)
+            log_error("OFB loopback pair '%s'/'%s' is pinned into two tiles ('%s' and '%s')\n", ctx->nameOf(ci),
+                      ctx->nameOf(iserdes), ctx->nameOfBel(oserdes_bel), ctx->nameOfBel(iserdes_bel));
+        const bool iserdes_bel_is_taken = !ctx->checkBelAvail(iserdes_bel);
+        if (iserdes_bel_is_taken)
+            log_error("ISERDESE2 '%s' cannot take bel '%s': '%s' holds it\n", ctx->nameOf(iserdes),
+                      ctx->nameOfBel(iserdes_bel), ctx->nameOf(ctx->getBoundBelCell(iserdes_bel)));
         ctx->bindBel(iserdes_bel, iserdes, STRENGTH_LOCKED);
+        log_info("   binding OFB loopback pair '%s'/'%s' to bels '%s' and '%s'\n", ctx->nameOf(ci),
+                 ctx->nameOf(iserdes), ctx->nameOfBel(oserdes_bel), ctx->nameOfBel(iserdes_bel));
     }
 
     flush_cells();
@@ -1127,30 +2027,107 @@ SiteIndex XC7Packer::get_ilogic_site_for_ologic(SiteIndex ologic_site)
     NPNR_ASSERT_FALSE("failed to find sibling ILOGIC site for OSERDESE2");
 }
 
-void XC7Packer::pack_idelayctrl()
+SiteIndex XC7Packer::get_ologic_site_for_ilogic(SiteIndex ilogic_site)
 {
-    CellInfo *idelayctrl = nullptr;
-    for (auto &cell : ctx->cells) {
-        CellInfo *ci = cell.second.get();
-        if (ci->type == id_IDELAYCTRL) {
-            if (idelayctrl)
-                log_error("Found more than one IDELAYCTRL cell!\n");
-            idelayctrl = ci;
-        }
+    const auto &sites = uarch->tile_extra_data(ilogic_site.tile)->sites;
+    const auto &idata = sites[ilogic_site.site];
+    for (int32_t i = 0; i < int32_t(sites.ssize()); i++) {
+        const auto &s = sites[i];
+        bool is_sibling_ologic = boost::starts_with(IdString(s.name_prefix).str(ctx), "OLOGIC") &&
+                                 s.site_x == idata.site_x && s.site_y == idata.site_y;
+        if (is_sibling_ologic)
+            return SiteIndex(ilogic_site.tile, i);
     }
-    if (!idelayctrl)
-        return;
-    std::set<SiteIndex> ioctrl_sites;
-    for (auto &cell : ctx->cells) {
-        CellInfo *ci = cell.second.get();
-        if (ci->type.in(id_IDELAYE2_IDELAYE2, id_ODELAYE2_ODELAYE2)) {
-            if (ci->bel == BelId())
-                continue;
-            ioctrl_sites.insert(get_ioctrl_site(ctx->getBelByNameStr(ci->attrs.at(id_X_IO_BEL).as_string())));
-        }
+    NPNR_ASSERT_FALSE("failed to find sibling OLOGIC site for ISERDESE2");
+}
+
+// The IODELAY_GROUP of an IDELAYCTRL or of an I/ODELAY, empty when it has none.
+static std::string iodelay_group(Context *ctx, const CellInfo *ci)
+{
+    auto group = ci->attrs.find(ctx->id("IODELAY_GROUP"));
+    const bool has_a_group = group != ci->attrs.end() && group->second.is_string;
+    return has_a_group ? group->second.as_string() : std::string();
+}
+
+// Several IDELAYCTRLs of one IODELAY_GROUP, as when two interfaces each bring
+// their own, become one: the per-region copies made below serve every I/ODELAY
+// of the group anyway.  They must share a REFCLK; differing resets are ORed,
+// so any of them resets the copies, and every RDY is the AND of all the
+// copies.  The first cell stands for the others, whose names are kept in
+// X_MERGED_IDELAYCTRLS for the placement dump.
+void XC7Packer::merge_idelayctrls(const std::vector<CellInfo *> &idelayctrls)
+{
+    CellInfo *keep = idelayctrls.front();
+    NetInfo *refclk = keep->getPort(id_REFCLK);
+    for (CellInfo *other : idelayctrls) {
+        const bool refclk_differs = other->getPort(id_REFCLK) != refclk;
+        if (refclk_differs)
+            log_error("IDELAYCTRL cells '%s' and '%s' are in the same IODELAY_GROUP '%s' and have different REFCLK "
+                      "nets\n",
+                      ctx->nameOf(keep), ctx->nameOf(other), iodelay_group(ctx, keep).c_str());
     }
-    if (ioctrl_sites.empty())
-        log_error("Found IDELAYCTRL but no I/ODELAYs\n");
+
+    // A reset tied low resets nothing, so it does not take part in the OR.
+    std::vector<NetInfo *> resets;
+    for (CellInfo *ci : idelayctrls) {
+        NetInfo *rst = ci->getPort(id_RST);
+        const bool resets_something = rst != nullptr && rst->name != ctx->id("$PACKER_GND_NET");
+        const bool reset_is_new = resets_something && std::find(resets.begin(), resets.end(), rst) == resets.end();
+        if (reset_is_new)
+            resets.push_back(rst);
+    }
+    NetInfo *merged_rst = resets.empty() ? nullptr : resets.front();
+    for (size_t j = 1; j < resets.size(); j++) {
+        NetInfo *ored = create_internal_net(keep->name, "MERGED_RST_" + std::to_string(j), false);
+        create_lut(keep->name.str(ctx) + "/RST_OR_LUT_" + std::to_string(j), {merged_rst, resets.at(j)}, ored,
+                   Property(14));
+        merged_rst = ored;
+    }
+    const bool keep_needs_merged_rst = merged_rst != nullptr && keep->getPort(id_RST) != merged_rst;
+    if (keep_needs_merged_rst) {
+        keep->disconnectPort(id_RST);
+        keep->connectPort(id_RST, merged_rst);
+    }
+
+    NetInfo *rdy = keep->getPort(id_RDY);
+    std::vector<std::string> merged_names;
+    for (CellInfo *other : idelayctrls) {
+        const bool is_the_kept_one = other == keep;
+        if (is_the_kept_one)
+            continue;
+        merged_names.push_back(other->name.str(ctx));
+        NetInfo *other_rdy = other->getPort(id_RDY);
+        other->disconnectPort(id_RDY);
+        const bool nothing_to_move = other_rdy == nullptr || other_rdy == rdy;
+        if (nothing_to_move) {
+            // nothing to move
+        } else {
+            const bool keep_has_no_rdy = rdy == nullptr;
+            if (keep_has_no_rdy) {
+                keep->connectPort(id_RDY, other_rdy);
+                rdy = other_rdy;
+            } else {
+                std::vector<PortRef> users;
+                for (const PortRef &usr : other_rdy->users)
+                    users.push_back(usr);
+                for (const PortRef &usr : users) {
+                    usr.cell->disconnectPort(usr.port);
+                    usr.cell->connectPort(usr.port, rdy);
+                }
+            }
+        }
+        other->disconnectPort(id_REFCLK);
+        other->disconnectPort(id_RST);
+        packed_cells.insert(other->name);
+    }
+    keep->attrs[ctx->id("X_MERGED_IDELAYCTRLS")] = boost::algorithm::join(merged_names, " ");
+    log_info("Merged %d IDELAYCTRL cells into '%s'\n", int(idelayctrls.size()), ctx->nameOf(keep));
+}
+
+// Gives every clock region with an I/ODELAY of the group its own copy of the
+// IDELAYCTRL, and ANDs the RDY of the copies.
+void XC7Packer::replicate_idelayctrl(CellInfo *idelayctrl, const std::set<SiteIndex> &ioctrl_sites)
+{
     NetInfo *rdy = idelayctrl->getPort(id_RDY);
     idelayctrl->disconnectPort(id_RDY);
     std::vector<NetInfo *> dup_rdys;
@@ -1160,6 +2137,9 @@ void XC7Packer::pack_idelayctrl()
                 create_cell(id_IDELAYCTRL, int_name(idelayctrl->name, "CTRL_DUP_" + std::to_string(i), false));
         dup_idc->connectPort(id_REFCLK, idelayctrl->getPort(id_REFCLK));
         dup_idc->connectPort(id_RST, idelayctrl->getPort(id_RST));
+        const bool has_merged_names = idelayctrl->attrs.count(ctx->id("X_MERGED_IDELAYCTRLS"));
+        if (has_merged_names)
+            dup_idc->attrs[ctx->id("X_MERGED_IDELAYCTRLS")] = idelayctrl->attrs.at(ctx->id("X_MERGED_IDELAYCTRLS"));
         if (rdy) {
             NetInfo *dup_rdy =
                     (ioctrl_sites.size() == 1)
@@ -1192,11 +2172,123 @@ void XC7Packer::pack_idelayctrl()
     }
 
     packed_cells.insert(idelayctrl->name);
+}
+
+void XC7Packer::pack_idelayctrl()
+{
+    std::map<std::string, std::vector<CellInfo *>> idelayctrls_by_group;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_idelayctrl = ci->type == id_IDELAYCTRL;
+        if (is_idelayctrl)
+            idelayctrls_by_group[iodelay_group(ctx, ci)].push_back(ci);
+    }
+    const bool no_idelayctrl = idelayctrls_by_group.empty();
+    if (no_idelayctrl)
+        return;
+
+    // The clock regions each group has to serve.  A delay of a group no
+    // IDELAYCTRL has is served by the only one there is when one of the two
+    // names no group, as a flow that dropped the attribute leaves it.  Two
+    // different names are an error: the delay would be calibrated from the
+    // REFCLK of another group.
+    std::map<std::string, std::set<SiteIndex>> sites_by_group;
+    std::map<SiteIndex, std::string> group_of_site;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_io_delay = ci->type.in(id_IDELAYE2_IDELAYE2, id_ODELAYE2_ODELAYE2);
+        const bool has_no_region_to_serve = !is_io_delay || ci->bel == BelId();
+        if (has_no_region_to_serve)
+            continue;
+        std::string group = iodelay_group(ctx, ci);
+        const bool no_idelayctrl_has_the_group = idelayctrls_by_group.count(group) == 0;
+        if (no_idelayctrl_has_the_group) {
+            const bool only_one_group = idelayctrls_by_group.size() == 1;
+            const bool a_group_is_unnamed = group.empty() || idelayctrls_by_group.begin()->first.empty();
+            const bool nothing_can_serve_it = !only_one_group || !a_group_is_unnamed;
+            if (nothing_can_serve_it)
+                log_error("%s '%s' is in IODELAY_GROUP '%s', which no IDELAYCTRL is in\n", ci->type.c_str(ctx),
+                          ctx->nameOf(ci), group.c_str());
+            group = idelayctrls_by_group.begin()->first;
+        }
+        SiteIndex site = get_ioctrl_site(ctx->getBelByNameStr(ci->attrs.at(id_X_IO_BEL).as_string()));
+        auto owner = group_of_site.find(site);
+        const bool site_is_of_another_group = owner != group_of_site.end() && owner->second != group;
+        if (site_is_of_another_group) {
+            // A clock region has one IDELAYCTRL.  When both groups have the same
+            // REFCLK, the one already there serves this delay too, which is what
+            // Vivado does with a delay of no group.
+            const bool refclk_differs = idelayctrls_by_group.at(group).front()->getPort(id_REFCLK) !=
+                                        idelayctrls_by_group.at(owner->second).front()->getPort(id_REFCLK);
+            if (refclk_differs)
+                log_error("%s '%s' of IODELAY_GROUP '%s' is in a clock region whose IDELAYCTRL serves IODELAY_GROUP "
+                          "'%s', with another REFCLK\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), group.c_str(), owner->second.c_str());
+            group = owner->second;
+        }
+        group_of_site[site] = group;
+        sites_by_group[group].insert(site);
+    }
+
+    for (auto &group_entry : idelayctrls_by_group) {
+        std::vector<CellInfo *> &idelayctrls = group_entry.second;
+        const bool several_idelayctrls = idelayctrls.size() > 1;
+        if (several_idelayctrls)
+            merge_idelayctrls(idelayctrls);
+        CellInfo *idelayctrl = idelayctrls.front();
+        auto sites = sites_by_group.find(group_entry.first);
+        const bool group_has_no_iodelays = sites == sites_by_group.end();
+        if (group_has_no_iodelays) {
+            // An IDELAYCTRL with no I/ODELAYs is useless but legal -- Vivado
+            // places it and drives RDY rather than rejecting the design, and a
+            // design can legitimately arrive in that state after optimisation
+            // removed the last delay element. Warn and leave it as it is, so it
+            // still gets placed. (port of nextpnr-xilinx 06769c05)
+            //
+            // Replicating it would leave dup_rdys empty, and the RDY-AND tree
+            // calls dup_rdys.front().
+            log_warning("Found IDELAYCTRL '%s' but no I/ODELAYs; leaving it unreplicated\n", ctx->nameOf(idelayctrl));
+            continue;
+        }
+        replicate_idelayctrl(idelayctrl, sites->second);
+    }
     flush_cells();
 
     ioctrl_rules[id_IDELAYCTRL].new_type = id_IDELAYCTRL_IDELAYCTRL;
 
     generic_xform(ioctrl_rules);
+}
+
+// The BSCAN bel of every site that serves a user JTAG chain, keyed by the
+// chain number.
+//
+// USER<n> is served by site BSCAN_X0Y<n-1>.  The site is not just an address
+// the cell could have taken: its pins *are* that chain's SEL, CAPTURE, SHIFT
+// and DRCK wires, so a BSCAN bound elsewhere sees the other chain, however
+// its JTAG_CHAIN parameter reads -- that parameter only drives the
+// JTAG_CHAIN_<n> bit, a device-wide configuration, not the routing.
+//
+// A site's name is what says which chain it serves, and the name comes from
+// the architecture rather than from text matched against a bel name: this is
+// a lookup of the site serving a chain, so a device database whose names do
+// not match must give an error, not leave the instance to be placed anywhere.
+dict<int, BelId> XC7Packer::bscan_bels_by_chain()
+{
+    const std::string bscan_site_prefix = "BSCAN_X0Y";
+    dict<int, BelId> by_chain;
+    for (BelId bel : ctx->getBels()) {
+        bool is_bscan_bel = ctx->getBelType(bel) == id_BSCAN;
+        if (!is_bscan_bel)
+            continue;
+        std::string site_name = uarch->get_site_name(uarch->get_bel_site(bel)).str(ctx);
+        bool is_bscan_site = boost::starts_with(site_name, bscan_site_prefix);
+        if (!is_bscan_site)
+            continue;
+        // BSCAN_X0Y<chain-1> serves USER<chain>.
+        int chain = std::stoi(site_name.substr(bscan_site_prefix.size())) + 1;
+        by_chain[chain] = bel;
+    }
+    return by_chain;
 }
 
 void XC7Packer::pack_cfg()
@@ -1211,7 +2303,12 @@ void XC7Packer::pack_cfg()
     cfg_rules[id_FRAME_ECCE2].new_type = id_FRAME_ECC_FRAME_ECC;
     cfg_rules[id_STARTUPE2].new_type = id_STARTUP_STARTUP;
     cfg_rules[id_USR_ACCESSE2].new_type = id_USR_ACCESS_USR_ACCESS;
+    cfg_rules[id_XADC].new_type = id_XADC_XADC;
     generic_xform(cfg_rules);
+
+    // Read once: which site serves which chain is a property of the device,
+    // not of any one instance.
+    dict<int, BelId> bscan_bel_for_chain = bscan_bels_by_chain();
 
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
@@ -1221,14 +2318,61 @@ void XC7Packer::pack_cfg()
             if (!chain_in_range)
                 log_error("Instance '%s': Invalid JTAG_CHAIN number of '%d'. Allowed values are: 1-4.\n",
                           ci->name.c_str(ctx), chain);
+            // Pin the instance to the site its chain selects, unless the
+            // design pinned the bel itself.
+            bool design_left_the_bel_unset = !ci->attrs.count(id_BEL) && ci->bel == BelId();
+            if (design_left_the_bel_unset) {
+                auto found = bscan_bel_for_chain.find(chain);
+                bool device_has_no_site_for_this_chain = found == bscan_bel_for_chain.end();
+                if (device_has_no_site_for_this_chain)
+                    log_error("Instance '%s': this device has no BSCAN site for JTAG_CHAIN %d.\n",
+                              ci->name.c_str(ctx), chain);
+                BelId chain_bel = found->second;
+                bool site_is_taken_by_another_cell = !ctx->checkBelAvail(chain_bel);
+                if (site_is_taken_by_another_cell)
+                    log_error("Instance '%s': site %s for JTAG_CHAIN %d is taken by '%s'.\n", ci->name.c_str(ctx),
+                              ctx->nameOfBel(chain_bel), chain, ctx->nameOf(ctx->getBoundBelCell(chain_bel)));
+                ctx->bindBel(chain_bel, ci, STRENGTH_LOCKED);
+            }
         }
         // These configuration primitives each live in a single dedicated
         // site; the placer cannot discover that site on its own, so without
         // preplacement it aborts with "Unable to find legal placement for
         // cell".  (Port of nextpnr-xilinx d42d6c9b.)
-        bool is_single_site_config_primitive =
-                ci->type.in(id_BSCAN, id_DCIRESET_DCIRESET, id_DNA_PORT_DNA_PORT, id_EFUSE_USR_EFUSE_USR,
-                            id_ICAP_ICAP, id_FRAME_ECC_FRAME_ECC, id_STARTUP_STARTUP, id_USR_ACCESS_USR_ACCESS);
+        // A BSCAN is not one of them: it is bound to the site its JTAG_CHAIN
+        // selects, above -- leaving it to take any free BSCAN site is the bug
+        // that binding exists to prevent.
+        // The analog inputs of the XADC (VP/VN, VAUXP/VAUXN) have dedicated analog routing, not
+        // reachable from the fabric: tied to a constant, they are left unconnected, as Vivado
+        // does (LiteX's S7SystemMonitor ties the unused ones to 0).
+        const bool is_xadc = ci->type == id_XADC_XADC;
+        if (is_xadc) {
+            std::vector<IdString> analog_tied_to_constant;
+            for (auto &port : ci->ports) {
+                const std::string name = port.first.str(ctx);
+                const bool is_analog = name == "VP" || name == "VN" || boost::starts_with(name, "VAUXP") ||
+                                       boost::starts_with(name, "VAUXN");
+                const NetInfo *net = port.second.net;
+                const bool skip_port = !is_analog || net == nullptr;
+                if (skip_port)
+                    continue;
+                const bool is_constant = net->name == ctx->id("$PACKER_GND_NET") ||
+                                         net->name == ctx->id("$PACKER_VCC_NET") ||
+                                         (net->driver.cell != nullptr &&
+                                          net->driver.cell->type.in(id_GND, id_VCC, id_PSEUDO_GND, id_PSEUDO_VCC));
+                if (is_constant)
+                    analog_tied_to_constant.push_back(port.first);
+                else
+                    log_error("XADC '%s': analog input %s driven by '%s' is not supported (dedicated analog "
+                              "routing).\n",
+                              ci->name.c_str(ctx), name.c_str(), net->name.c_str(ctx));
+            }
+            for (auto port : analog_tied_to_constant)
+                ci->disconnectPort(port);
+        }
+        const bool is_single_site_config_primitive =
+                ci->type.in(id_DCIRESET_DCIRESET, id_DNA_PORT_DNA_PORT, id_EFUSE_USR_EFUSE_USR, id_ICAP_ICAP,
+                            id_FRAME_ECC_FRAME_ECC, id_STARTUP_STARTUP, id_USR_ACCESS_USR_ACCESS, id_XADC_XADC);
         if (is_single_site_config_primitive)
             preplace_unique(ci);
     }
@@ -1421,60 +2565,106 @@ void XC7Packer::pack_gt()
                             port_net->name != ctx->id("$PACKER_GND_NET");
                 bool internal_refclk = false;
 
+                // GTEAST/GTWESTREFCLK0/1 (GTP) and GTNORTH/GTSOUTHREFCLK0/1 (GTX)
+                // are dedicated clock inputs from a neighbouring quad.
+                const bool is_neighbour_refclk = boost::starts_with(port_name, "GTEASTREFCLK") ||
+                                                 boost::starts_with(port_name, "GTWESTREFCLK") ||
+                                                 boost::starts_with(port_name, "GTNORTHREFCLK") ||
+                                                 boost::starts_with(port_name, "GTSOUTHREFCLK");
+                const bool tied_to_constant_net =
+                        port_net != nullptr &&
+                        (port_net->name == ctx->id("$PACKER_GND_NET") || port_net->name == ctx->id("$PACKER_VCC_NET"));
+                const bool neighbour_refclk_tied_to_constant = is_neighbour_refclk && tied_to_constant_net;
+
                 if (port_name == "DRPCLK") {
                     ci->params[ctx->id("_DRPCLK_USED")] = Property(used);
-                } else if (boost::starts_with(port_name, "GTREFCLK")) {
-                    if (port_net == nullptr)
-                        continue;
-                    CellInfo *driver = port_net->driver.cell;
-                    if (driver == nullptr)
-                        log_error("Port %s connected to net %s has no driver!\n", port_name.c_str(),
-                                  port_net->name.c_str(ctx));
-                    bool refclk_tied_to_constant =
-                            !used || driver->type == id_PSEUDO_GND || driver->type == id_PSEUDO_VCC;
-                    if (refclk_tied_to_constant) {
-                        // unused, not a clock
-                        ci->disconnectPort(port.first);
-                        continue;
-                    }
-                    if (driver->type != id_IBUFDS_GTE2) {
-                        if (driver->type != id_BUFGCTRL)
-                            log_error("%s COMMON GTREFCLK connected to unsupported cell type %s\n",
-                                      is_gtp ? "GTPE2" : "GTXE2", driver->type.c_str(ctx));
-                        // Vivado internally always connects to GTGREFCLK0
-                        auto gtg_port = is_gtp ? id_GTGREFCLK0 : id_GTGREFCLK;
-                        log_warning("Internal REFCLK is used for instance '%s', which is not recommended. "
-                                    "Connecting refclock to port %s instead.\n",
-                                    ci->name.c_str(ctx), gtg_port.c_str(ctx));
-                        to_rename.emplace_back(port.first, gtg_port);
-                        internal_refclk = true;
-                        ci->params[ctx->id("_GTGREFCLK_USED")] = Property(1, 1);
-                    } else { // driver is IBUFDS_GTE2
-                        if (used) {
-                            int64_t rel_buf_y = ci->params.count(ctx->id("_REL_BUF_Y"))
-                                                        ? 0
-                                                        : int_or_default(driver->params, ctx->id("_REL_BUF_Y"), 0);
-                            // GTREFCLK0 is hardwired to the lower IBUFDS_GTE2,
-                            // GTREFCLK1 to the upper: disconnect (no routing
-                            // needed) and mark the used input
+                } else if (neighbour_refclk_tied_to_constant) {
+                    // The Vivado wizard ties these inputs to ground. They have
+                    // no route from the fabric, so leave them unconnected, as
+                    // for a GTREFCLK tied to a constant.
+                    ci->disconnectPort(port.first);
+                } else {
+                    const bool is_gtgrefclk = boost::starts_with(port_name, "GTGREFCLK");
+                    if (is_gtgrefclk) {
+                        // A fabric reference clock given as Vivado takes it, on GTGREFCLK (the
+                        // unused one tied to a constant): the input is enabled as for a clock
+                        // given on GTREFCLK from a BUFG, which is renamed to it below. Only
+                        // GTGREFCLK0 of a GTPE2_COMMON has an enable in the database, and Vivado
+                        // routes a fabric reference clock to it.
+                        const bool no_port_net = port_net == nullptr;
+                        if (no_port_net)
+                            continue;
+                        const bool gtgrefclk_tied_to_constant = !used;
+                        if (gtgrefclk_tied_to_constant) {
                             ci->disconnectPort(port.first);
-                            if (rel_buf_y == 1) {
-                                refclk1_used = true;
-                                ci->params[refclk1_used_attr] = Property(1, 1);
-                            } else {
-                                refclk0_used = true;
-                                ci->params[refclk0_used_attr] = Property(1, 1);
-                            }
                             continue;
                         }
-                    }
-                    if (!internal_refclk) {
-                        if (boost::ends_with(port_name, "0")) {
-                            refclk0_used = used;
-                            ci->params[refclk0_used_attr] = Property(used);
-                        } else {
-                            refclk1_used = used;
-                            ci->params[refclk1_used_attr] = Property(used);
+                        const bool is_gtgrefclk1 = is_gtp && port_name == "GTGREFCLK1";
+                        if (is_gtgrefclk1) {
+                            const NetInfo *gtgrefclk0 = ci->getPort(id_GTGREFCLK0);
+                            const bool gtgrefclk0_has_a_clock = gtgrefclk0 != nullptr &&
+                                                                gtgrefclk0->name != ctx->id("$PACKER_GND_NET") &&
+                                                                gtgrefclk0->name != ctx->id("$PACKER_VCC_NET");
+                            if (gtgrefclk0_has_a_clock)
+                                log_error("GTPE2_COMMON '%s': GTGREFCLK0 and GTGREFCLK1 both have a clock, only one "
+                                          "fabric reference clock is supported\n",
+                                          ci->name.c_str(ctx));
+                            to_rename.emplace_back(port.first, id_GTGREFCLK0);
+                        }
+                        ci->params[ctx->id("_GTGREFCLK_USED")] = Property(1, 1);
+                    } else if (boost::starts_with(port_name, "GTREFCLK")) {
+                        if (port_net == nullptr)
+                            continue;
+                        CellInfo *driver = port_net->driver.cell;
+                        if (driver == nullptr)
+                            log_error("Port %s connected to net %s has no driver!\n", port_name.c_str(),
+                                      port_net->name.c_str(ctx));
+                        bool refclk_tied_to_constant =
+                                !used || driver->type == id_PSEUDO_GND || driver->type == id_PSEUDO_VCC;
+                        if (refclk_tied_to_constant) {
+                            // unused, not a clock
+                            ci->disconnectPort(port.first);
+                            continue;
+                        }
+                        if (driver->type != id_IBUFDS_GTE2) {
+                            if (driver->type != id_BUFGCTRL)
+                                log_error("%s COMMON GTREFCLK connected to unsupported cell type %s\n",
+                                          is_gtp ? "GTPE2" : "GTXE2", driver->type.c_str(ctx));
+                            // Vivado internally always connects to GTGREFCLK0
+                            auto gtg_port = is_gtp ? id_GTGREFCLK0 : id_GTGREFCLK;
+                            log_warning("Internal REFCLK is used for instance '%s', which is not recommended. "
+                                        "Connecting refclock to port %s instead.\n",
+                                        ci->name.c_str(ctx), gtg_port.c_str(ctx));
+                            to_rename.emplace_back(port.first, gtg_port);
+                            internal_refclk = true;
+                            ci->params[ctx->id("_GTGREFCLK_USED")] = Property(1, 1);
+                        } else { // driver is IBUFDS_GTE2
+                            if (used) {
+                                int64_t rel_buf_y = ci->params.count(ctx->id("_REL_BUF_Y"))
+                                                            ? 0
+                                                            : int_or_default(driver->params, ctx->id("_REL_BUF_Y"), 0);
+                                // GTREFCLK0 is hardwired to the lower IBUFDS_GTE2,
+                                // GTREFCLK1 to the upper: disconnect (no routing
+                                // needed) and mark the used input
+                                ci->disconnectPort(port.first);
+                                if (rel_buf_y == 1) {
+                                    refclk1_used = true;
+                                    ci->params[refclk1_used_attr] = Property(1, 1);
+                                } else {
+                                    refclk0_used = true;
+                                    ci->params[refclk0_used_attr] = Property(1, 1);
+                                }
+                                continue;
+                            }
+                        }
+                        if (!internal_refclk) {
+                            if (boost::ends_with(port_name, "0")) {
+                                refclk0_used = used;
+                                ci->params[refclk0_used_attr] = Property(used);
+                            } else {
+                                refclk1_used = used;
+                                ci->params[refclk1_used_attr] = Property(used);
+                            }
                         }
                     }
                 }

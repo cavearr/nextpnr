@@ -41,7 +41,7 @@ packers + FASM-via-Vivado), not part of a bugfix-grade port.
 | MUXF9 | ✗ **also a hard error on xc7** (`pack.cc:648`: `if (ctx->xc7) log_error("MUXF9 is not supported on xc7!")`); F9MUX exists for xcup only | ✗ hard error (`pack.cc:441`) | **not a gap** — both sides reject MUXF9 on xc7; the fork's SELMUX2_1 mapping is F7/F8 only. Drop from the plan (earlier claim corrected) |
 | CARRY4 | ✓ atomic packer + legacy split + carry-O relocation | ✓ (MUXCY/XORCY reassembly) | upstream packer is simpler; fork's carry-O relocation & legality (doc 03) are the big gap |
 | CARRY8 | xcup only | constids only | in xcup package |
-| SRL16E/SRLC32E | ✓ + cascade placement | ✓ (Q31 ✗ both sides; fork cascade placement rules = gap) | cascade legalisation (`pack.cc:763`, `697e293b`) |
+| SRL16E/SRLC16E/SRLC32E | ✓ SRL16E/SRLC32E + cascade placement | ✅ all three; SRLC32E Q31 cascades in D,C,B,A of one slice; an off-slice Q31 moves onto Q when Q is unused or already reads bit 31, otherwise it leaves the A LUT through `DOUTMUX` | ✅ cascade legalisation ported (WP3.4, `constrain_srl_cascades`, `pack.cc:789`; fork `697e293b`) |
 | Distributed RAM | RAM32M/64M + 32/64/128/256×1S/D (same set as upstream) | RAM32M/64M + 64X1S/D, 32X1D, 128X1S/D, 256X1S/D | **not a gap** (WP3.3 verified): the fork's three fixes are already upstream (`c0194daf` scalar A0..A6 special-case at pack_dram.cc:240; `363c055d`/`b390e9c9` m256 zoffset 0 at pack_dram.cc:464); RAM512X1S/D, RAM32M16, RAM64M8, RAM64X2S, RAM64X8SW are declared-but-unpacked on BOTH sides |
 | BRAM RAMB18/36E1 | ✓ TDP+SDP+registered+widths | ✓ TDP+SDP (L/U splitting, 36-bit modes) | fork fixes to port: SDP opposite-port width (`f1c77134`,`11f9b694`), 36-wide marker collision (`1b7d51b9`), ZINV_REGCLK* (`e71acda2`) |
 | FIFO18/36, RAMBFIFO | constids only | ✗ (FIFO36E1 explicitly skipped in dbgen) | low priority (declare) |
@@ -97,7 +97,7 @@ items to port (each maps to a fork commit):
 | Item | Fork | Upstream |
 |---|---|---|
 | Delay model | per-BEL SDF from prjxray timings/ (slicel/m, BRAM, carry4) | chipdb pip/node/cell timing; **LUT/FF stubbed** in gen; BRAM SDF-imported |
-| Speed grades | real parts' grades | **single `DEFAULT` grade** (`xilinx_gen.py:387`) |
+| Speed grades | real parts' grades | single `DEFAULT` grade. Every grade (`1`, `2`, `2L`, `3`) is in its own timing directory (`HIMBAECHEL_XILINX_TIMING`, `gen/xilinx_timing.py`) |
 | DSP48E1 comb model | ✓ (`dsp48e1IsCombinational`) | ? (verify in doc 01 §5) |
 | Multicycle | `NEXTPNR_MCP_SETUP` in timing walk | upstream SDC path (verify) |
 | Final timing after router2 | ✓ (`7ea51730`) | ⚠ router2 hooks (doc 03 will confirm) |

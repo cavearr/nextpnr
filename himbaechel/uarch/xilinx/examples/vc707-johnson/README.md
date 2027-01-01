@@ -60,7 +60,8 @@ pin-constrained to identical sites, the sets are directly comparable.
 The **input** side matches: `RIOB18_X312Y287` (the LVDS clock) and
 `LIOB18_X81Y128` (the reset) carry the same features in both, including
 `IBUFDS_BANK_GLUE`, `DIFF.ZIBUF_LOW_PWR`, `IBUF_HP_BANK_GLUE` and the
-partner-half `PULLTYPE.PULLDOWN`.
+partner-half `PULLTYPE.PULLDOWN`.  The legacy flow also writes two second
+names for bits the clock's other features set.
 
 The **output** side still does not.  The remaining delta is now five features:
 four the legacy flow writes on the `LIOB18_SING_X81Y51.IOB_Y1` LED half and

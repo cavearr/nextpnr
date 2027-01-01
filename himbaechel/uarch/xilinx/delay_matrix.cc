@@ -70,8 +70,15 @@ int XilinxImpl::measure_from(WireId src, int sx, int sy, std::vector<delay_t> &o
 
     dict<WireId, delay_t> best;
     std::priority_queue<QueuedWire> queue;
-    queue.push(QueuedWire{src, 0});
-    best[src] = 0;
+    // The table is the interconnect's: what the source pays to leave its own slice is predictDelay's to add
+    delay_t leaving_the_slice = 0;
+    for (auto bp : ctx->getWireBelPins(src)) {
+        const bool is_the_driver = ctx->getBelPinType(bp.bel, bp.pin) == PORT_OUT;
+        if (is_the_driver)
+            leaving_the_slice = output_mux_delay(ctx->getBelLocation(bp.bel), bp.pin, Loc(), IdString());
+    }
+    queue.push(QueuedWire{src, -leaving_the_slice});
+    best[src] = -leaving_the_slice;
 
     int filled = 0, popped = 0;
     while (!queue.empty()) {
@@ -113,7 +120,8 @@ int XilinxImpl::measure_from(WireId src, int sx, int sy, std::vector<delay_t> &o
 
         for (auto pip : ctx->getPipsDownhill(qw.wire)) {
             WireId dst = ctx->getPipDstWire(pip);
-            delay_t nd = qw.delay + ctx->getPipDelay(pip).maxDelay();
+            // As router2 costs a step: the pip and the node it enters.
+            delay_t nd = qw.delay + ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(dst).maxDelay();
             auto prev = best.find(dst);
             bool already_reached_as_fast = prev != best.end() && prev->second <= nd;
             if (already_reached_as_fast)

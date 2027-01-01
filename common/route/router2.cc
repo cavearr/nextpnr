@@ -38,6 +38,10 @@
 #include <queue>
 #include <set>
 
+#ifndef NPNR_DISABLE_THREADS
+#include <thread>
+#endif
+
 #include "log.h"
 #include "nextpnr.h"
 #include "nextpnr_assertions.h"
@@ -71,6 +75,10 @@ struct Router2
         WireId src_wire;
         dict<WireId, std::pair<PipId, int>> wires;
         std::vector<std::vector<PerArcData>> arcs;
+        // an arc of this net once needed the unbounded search: the source's
+        // exit lies outside the box (a BSCAN, whose pins leave the CFG_CENTER
+        // tile far from where it sits), so the box only wastes the other arcs' time
+        bool bb_useless = false;
         dict<GroupId, NetResourceData> resources;
         BoundingBox bb;
         // Coordinates of the center of the net, used for the weight-to-average
@@ -89,7 +97,6 @@ struct Router2
 
     struct WireScore
     {
-        float delay;
         float cost;
         float togo_cost;
         float total() const { return cost + togo_cost; }
@@ -102,16 +109,15 @@ struct Router2
         // Historical congestion cost
         int curr_cong = 0;
         float hist_cong_cost = 1.0;
-        // Wire is unavailable as locked to another arc
-        bool unavailable = false;
         // This wire has to be used for this net
         int reserved_net = -1;
+        static constexpr int RESERVED_UNAVAILABLE = -2;
         // The notional location of the wire, to guarantee thread safety
         int16_t x = 0, y = 0;
         // Visit data
         PipId pip_fwd, pip_bwd;
-        bool visited_fwd = false, visited_bwd = false;
-        float cost_fwd = 0.0, cost_bwd = 0.0;
+        static constexpr float NOT_VISITED = std::numeric_limits<float>::max();
+        float cost_fwd = NOT_VISITED, cost_bwd = NOT_VISITED;
     };
 
     struct PerResourceData
@@ -195,8 +201,15 @@ struct Router2
                 nets.at(i).cx += usr_loc.x;
                 nets.at(i).cy += usr_loc.y;
             }
-            nets.at(i).hpwl = std::max(
-                    std::abs(nets.at(i).bb.y1 - nets.at(i).bb.y0) + std::abs(nets.at(i).bb.x1 - nets.at(i).bb.x0), 1);
+            const bool bb_was_updated = nets.at(i).bb.x0 <= nets.at(i).bb.x1 && nets.at(i).bb.y0 <= nets.at(i).bb.y1;
+            if (bb_was_updated) {
+                nets.at(i).hpwl = std::max(std::abs(nets.at(i).bb.y1 - nets.at(i).bb.y0) +
+                                                   std::abs(nets.at(i).bb.x1 - nets.at(i).bb.x0),
+                                           1);
+            } else {
+                // No arc updated the bounding box (INT_MAX..INT_MIN), its extent would overflow int
+                nets.at(i).hpwl = 1;
+            }
             nets.at(i).cx /= int(ni->users.entries() + 1);
             nets.at(i).cy /= int(ni->users.entries() + 1);
             if (ctx->debug)
@@ -213,15 +226,42 @@ struct Router2
         }
     }
 
+#ifdef ARCH_HIMBAECHEL
+    static constexpr uint32_t invalid_index = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> tile_offset;
+    std::vector<uint32_t> tile_wire_index;
+#else
     dict<WireId, int> wire_to_idx;
+#endif
     std::vector<PerWireData> flat_wires;
 
-    PerWireData &wire_data(WireId w) { return flat_wires[wire_to_idx.at(w)]; }
+    inline uint32_t wire_index(WireId w)
+    {
+#ifdef ARCH_HIMBAECHEL
+        return tile_wire_index[tile_offset[w.tile] + w.index];
+#else
+        return wire_to_idx.at(w);
+#endif
+    }
+
+
+    PerWireData &wire_data(WireId w) { return flat_wires[wire_index(w)]; }
 
     void setup_wires()
     {
         // Set up per-wire structures, so that MT parts don't have to do any memory allocation
         // This is possibly quite wasteful and not cache-optimal; further consideration necessary
+
+#ifdef ARCH_HIMBAECHEL
+        uint32_t num_tiles = ctx->chip_info->tile_insts.size();
+        tile_offset.resize(num_tiles);
+        for (uint32_t tile = 0; tile < num_tiles; tile++) {
+            tile_offset[tile] = tile_wire_index.size();
+            auto &tile_data = chip_tile_info(ctx->chip_info, tile);
+            tile_wire_index.resize(tile_wire_index.size() + tile_data.wires.size(), invalid_index);
+        }
+#endif
+
         for (auto wire : ctx->getWires()) {
             PerWireData pwd;
             pwd.w = wire;
@@ -232,10 +272,16 @@ struct Router2
                     auto &nd = nets.at(bound->udata);
                     nd.wires[wire] = std::make_pair(bound->wires.at(wire).pip, 0);
                     pwd.curr_cong = 1;
-                    if (bound->wires.at(wire).strength == STRENGTH_PLACER) {
+                    const bool wire_is_reserved_for_this_net = bound->wires.at(wire).strength >= STRENGTH_PLACER;
+                    if (wire_is_reserved_for_this_net) {
+                        // Reserved for its net: no other net may enter, and the
+                        // net itself may only use it through its bound pip
+                        // (checked on expansion), but the net's remaining sinks
+                        // can branch off it -- a locked tree (a pre-routed net,
+                        // a routed clock) would otherwise be a dead end for a
+                        // sink added since, whose only way out of the source is
+                        // through a locked wire.
                         pwd.reserved_net = bound->udata;
-                    } else if (bound->wires.at(wire).strength > STRENGTH_PLACER) {
-                        pwd.unavailable = true;
                     }
                 }
             }
@@ -244,7 +290,11 @@ struct Router2
             pwd.x = (wire_loc.x0 + wire_loc.x1) / 2;
             pwd.y = (wire_loc.y0 + wire_loc.y1) / 2;
 
+#ifdef ARCH_HIMBAECHEL
+            tile_wire_index[tile_offset[wire.tile] + wire.index] = uint32_t(flat_wires.size());
+#else
             wire_to_idx[wire] = int(flat_wires.size());
+#endif
             flat_wires.push_back(pwd);
         }
 
@@ -338,7 +388,7 @@ struct Router2
         DeterministicRNG rng;
 
         // Used to add existing routing to the heap
-        pool<WireId> in_wire_by_loc;
+        dict<WireId, float> in_wire_by_loc; // wire->cost
         dict<std::pair<int, int>, pool<WireId>> wire_by_loc;
     };
 
@@ -436,7 +486,7 @@ struct Router2
 
         auto &rd = resource_data(resource_key);
         auto resource_value = ctx->getResourceValueForPip(pip);
-        auto resource_found = net.resources.at(resource_key);
+        auto &resource_found = net.resources.at(resource_key);
 
         --resource_found.count;
         --rd.value_count.at(resource_value);
@@ -522,15 +572,10 @@ struct Router2
 
     float get_togo_cost(NetInfo *net, store_index<PortRef> user, int wire, WireId src_sink, bool bwd, float crit_weight)
     {
-        auto &nd = nets.at(net->udata);
         auto &wd = flat_wires[wire];
-        int source_uses = 0;
-        if (nd.wires.count(wd.w)) {
-            source_uses = nd.wires.at(wd.w).second;
-        }
         // FIXME: timing/wirelength balance?
         delay_t est_delay = ctx->estimateDelay(bwd ? src_sink : wd.w, bwd ? wd.w : src_sink);
-        return (ctx->getDelayNS(est_delay) / (1 + source_uses * crit_weight)) + cfg.ipin_cost_adder;
+        return ctx->getDelayNS(est_delay) + cfg.ipin_cost_adder;
     }
 
     bool check_arc_routing(NetInfo *net, store_index<PortRef> usr, size_t phys_pin)
@@ -558,6 +603,41 @@ struct Router2
                (net->constant_value != IdString() && ctx->getWireConstantValue(cursor) == net->constant_value);
     }
 
+    // True when the arch binding of this arc runs from the sink back to the
+    // source and some wire on it is bound at STRENGTH_LOCKED or above. Such
+    // bindings are made before the router runs (hold-fix detours on xilinx,
+    // route_mult on GateMate) and bind_and_check_all leaves them bound.
+    // Ripping such an arc leaves its locked pips bound in the arch while the
+    // sink is searched again, so the search either cannot reach the sink or
+    // tries to bind a second pip into a locked wire.
+    bool arc_is_locked_to_source(NetInfo *net, store_index<PortRef> usr, size_t phys_pin)
+    {
+        auto &nd = nets.at(net->udata);
+        WireId src = nd.src_wire;
+        WireId cursor = nd.arcs.at(usr.idx()).at(phys_pin).sink_wire;
+        bool saw_lock = false;
+        // A walk back to the source visits each bound wire at most once, so
+        // more steps than bound wires means the binding is not a tree.
+        const size_t max_steps = net->wires.size();
+        for (size_t step = 0; step < max_steps && cursor != WireId(); ++step) {
+            auto it = net->wires.find(cursor);
+            const bool wire_missing = it == net->wires.end();
+            if (wire_missing)
+                return false;
+            const bool wire_is_locked = it->second.strength >= STRENGTH_LOCKED;
+            if (wire_is_locked)
+                saw_lock = true;
+            const bool reached_source = cursor == src;
+            if (reached_source)
+                return saw_lock;
+            const bool no_driving_pip = it->second.pip == PipId();
+            if (no_driving_pip)
+                return false;
+            cursor = ctx->getPipSrcWire(it->second.pip);
+        }
+        return false;
+    }
+
     void record_prerouted_net(NetInfo *net, store_index<PortRef> usr, size_t phys_pin)
     {
         auto &nd = nets.at(net->udata);
@@ -581,7 +661,7 @@ struct Router2
             PipId pip = nd.wires.at(cursor).first;
             if (pip == PipId())
                 break;
-            size_t wire_idx = wire_to_idx.at(cursor);
+            size_t wire_idx = wire_index(cursor);
             bind_pip_internal(nd, usr, wire_idx, pip);
             cursor = ctx->getPipSrcWire(pip);
         }
@@ -616,7 +696,7 @@ struct Router2
         // and LUT
         if (iter_count > 7)
             return false; // heuristic to assume we've hit general routing
-        if (wire_data(wire).unavailable)
+        if (wire_data(wire).reserved_net == PerWireData::RESERVED_UNAVAILABLE)
             return true;
         if (wire_data(wire).reserved_net != -1 && wire_data(wire).reserved_net != net->udata)
             return true; // reserved for another net
@@ -651,6 +731,8 @@ struct Router2
                 auto &wd = wire_data(cursor);
                 if (ctx->debug)
                     log("      %s (driver output)\n", ctx->nameOfWire(cursor));
+                if (wd.reserved_net == PerWireData::RESERVED_UNAVAILABLE)
+                    break;
                 did_something |= (wd.reserved_net != net->udata);
                 if (wd.reserved_net != -1 && wd.reserved_net != net->udata)
                     log_error("attempting to reserve driver output path wire '%s' for nets '%s' and '%s'\n",
@@ -698,6 +780,8 @@ struct Router2
                 auto &wd = wire_data(cursor);
                 if (ctx->debug)
                     log("      %s (sink input)\n", ctx->nameOfWire(cursor));
+                if (wd.reserved_net == PerWireData::RESERVED_UNAVAILABLE)
+                    break;
                 did_something |= (wd.reserved_net != net->udata);
                 if (wd.reserved_net != -1 && wd.reserved_net != net->udata)
                     log_error("attempting to reserve sink input path wire '%s' for nets '%s' and '%s'\n",
@@ -760,10 +844,8 @@ struct Router2
         for (auto w : t.dirty_wires) {
             flat_wires[w].pip_fwd = PipId();
             flat_wires[w].pip_bwd = PipId();
-            flat_wires[w].visited_fwd = false;
-            flat_wires[w].visited_bwd = false;
-            flat_wires[w].cost_fwd = 0.0;
-            flat_wires[w].cost_bwd = 0.0;
+            flat_wires[w].cost_fwd = PerWireData::NOT_VISITED;
+            flat_wires[w].cost_bwd = PerWireData::NOT_VISITED;
         }
         t.dirty_wires.clear();
     }
@@ -781,15 +863,23 @@ struct Router2
         WireId cursor = ad.sink_wire;
         if (!nd.wires.count(cursor))
             return;
+        std::vector<std::pair<WireId, PipId>> routed_path;
         while (cursor != nd.src_wire) {
-            if (!t.in_wire_by_loc.count(cursor)) {
-                t.in_wire_by_loc.insert(cursor);
-                for (auto dh : ctx->getPipsDownhill(cursor)) {
+            auto &entry = nd.wires.at(cursor);
+            routed_path.emplace_back(cursor, entry.first);
+            cursor = ctx->getPipSrcWire(entry.first);
+        }
+        std::reverse(routed_path.begin(), routed_path.end());
+        float cost = 0;
+        for (auto route_entry : routed_path) {
+            cost += score_wire_for_arc(net, i, phys_pin, route_entry.first, route_entry.second, 0.5f);
+            if (!t.in_wire_by_loc.count(route_entry.first)) {
+                t.in_wire_by_loc[route_entry.first] = cost;
+                for (auto dh : ctx->getPipsDownhill(route_entry.first)) {
                     Loc dh_loc = ctx->getPipLocation(dh);
-                    t.wire_by_loc[std::make_pair(dh_loc.x, dh_loc.y)].insert(cursor);
+                    t.wire_by_loc[std::make_pair(dh_loc.x, dh_loc.y)].insert(route_entry.first);
                 }
             }
-            cursor = ctx->getPipSrcWire(nd.wires.at(cursor).first);
         }
     }
 
@@ -797,29 +887,27 @@ struct Router2
     void set_visited_fwd(ThreadContext &t, int wire, PipId pip, float cost)
     {
         auto &wd = flat_wires.at(wire);
-        if (!wd.visited_fwd && !wd.visited_bwd)
+        if (wd.cost_fwd == PerWireData::NOT_VISITED && wd.cost_bwd == PerWireData::NOT_VISITED)
             t.dirty_wires.push_back(wire);
         wd.pip_fwd = pip;
-        wd.visited_fwd = true;
         wd.cost_fwd = cost;
     }
     void set_visited_bwd(ThreadContext &t, int wire, PipId pip, float cost)
     {
         auto &wd = flat_wires.at(wire);
-        if (!wd.visited_fwd && !wd.visited_bwd)
+        if (wd.cost_fwd == PerWireData::NOT_VISITED && wd.cost_bwd == PerWireData::NOT_VISITED)
             t.dirty_wires.push_back(wire);
         wd.pip_bwd = pip;
-        wd.visited_bwd = true;
         wd.cost_bwd = cost;
     }
 
     bool was_visited_fwd(int wire, float cost)
     {
-        return flat_wires.at(wire).visited_fwd && flat_wires.at(wire).cost_fwd <= cost;
+        return flat_wires.at(wire).cost_fwd != PerWireData::NOT_VISITED && flat_wires.at(wire).cost_fwd <= cost;
     }
     bool was_visited_bwd(int wire, float cost)
     {
-        return flat_wires.at(wire).visited_bwd && flat_wires.at(wire).cost_bwd <= cost;
+        return flat_wires.at(wire).cost_bwd != PerWireData::NOT_VISITED && flat_wires.at(wire).cost_bwd <= cost;
     }
 
     float get_arc_crit(NetInfo *net, store_index<PortRef> i)
@@ -829,9 +917,45 @@ struct Router2
         return tmg.get_criticality(CellPortKey(net->users.at(i)));
     }
 
+    bool is_tmg_ripup_iter = false, is_tmg_fix_mode = false;
+    int tmg_iters = 0;
+
+    // The price of a conflict grows in every iteration, much faster than the history of a wire. On a crowded device
+    // the conflicts can then keep moving to other wires, and even spread, instead of being solved. After this many
+    // iterations without a new minimum of overuse, start again from the initial price, with the history kept.
+    static constexpr int max_stalled_iters = 10;
+    int lowest_overuse = std::numeric_limits<int>::max(), stalled_iters = 0;
+
+    void restart_congestion_weight()
+    {
+        curr_cong_weight = cfg.init_curr_cong_weight;
+        lowest_overuse = std::numeric_limits<int>::max();
+        stalled_iters = 0;
+    }
+
+    void update_congestion_weight()
+    {
+        const int overuse = overused_wires + overused_resources;
+        const bool is_new_minimum = overuse < lowest_overuse;
+        if (is_new_minimum) {
+            lowest_overuse = overuse;
+            stalled_iters = 0;
+        } else {
+            ++stalled_iters;
+        }
+        const bool is_stalled = stalled_iters >= max_stalled_iters;
+        const bool can_grow = curr_cong_weight < 1e9;
+        if (is_stalled) {
+            log_info("        no progress in %d iterations, restarting the congestion weight\n", stalled_iters);
+            restart_congestion_weight();
+        } else if (can_grow) {
+            curr_cong_weight += cfg.curr_cong_mult;
+        }
+    }
+
     bool arc_failed_slack(NetInfo *net, store_index<PortRef> usr_idx)
     {
-        return timing_driven_ripup &&
+        return is_tmg_ripup_iter &&
                (tmg.get_setup_slack(CellPortKey(net->users.at(usr_idx))) < (2 * ctx->getDelayEpsilon()));
     }
 
@@ -853,11 +977,13 @@ struct Router2
         if (dst_wire == WireId())
             ARC_LOG_ERR("No wire found for port %s on destination cell %s.\n", ctx->nameOf(usr.port),
                         ctx->nameOf(usr.cell));
-        int src_wire_idx = const_mode ? -1 : wire_to_idx.at(src_wire);
-        int dst_wire_idx = wire_to_idx.at(dst_wire);
+        int src_wire_idx = const_mode ? -1 : wire_index(src_wire);
+        int dst_wire_idx = wire_index(dst_wire);
         // Calculate a timing weight based on criticality
         float crit = get_arc_crit(net, i);
         float crit_weight = std::max<float>(0.05f, (1.0f - std::pow(crit, 2)));
+        // normalise in later iterations to avoid all arcs having very low weights
+        crit_weight = std::min(crit_weight / max_crit_weight, 1.f);
         ROUTE_LOG_DBG("     crit=%.3f crit_weight=%.3f\n", crit, crit_weight);
         // Check if arc was already done _in this iteration_
         if (t.processed_sinks.count(dst_wire))
@@ -867,7 +993,7 @@ struct Router2
         //     0. starting within a small range of existing routing
         //     1. expanding from all routing
         int mode = 0;
-        if (net->users.entries() < 4 || nd.wires.empty() || (crit > 0.95))
+        if (is_tmg_fix_mode || net->users.entries() < 4 || nd.wires.empty() || (crit > 0.95) || curr_cong_weight >= 100)
             mode = 1;
 
         // This records the point where forwards and backwards routing met
@@ -891,27 +1017,28 @@ struct Router2
             ROUTE_LOG_DBG("src_wire = %s -> dst_wire = %s\n", ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire));
 
             // Add 'forward' direction startpoints to queue
-            auto seed_queue_fwd = [&](WireId wire) {
+            auto seed_queue_fwd = [&](WireId wire, float cost = 0) {
                 WireScore base_score;
-                base_score.delay = 0;
-                base_score.cost = 0;
-                int wire_idx = wire_to_idx.at(wire);
+                base_score.cost = cost;
+                int wire_idx = wire_index(wire);
                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, dst_wire, false, crit_weight);
                 t.fwd_queue.push(QueuedWire(wire_idx, base_score));
-                set_visited_fwd(t, wire_idx, PipId(), 0.0);
+                set_visited_fwd(t, wire_idx, PipId(), cost);
             };
             auto &dst_data = flat_wires.at(dst_wire_idx);
             // Look for nearby existing routing
-            for (int dy = -cfg.bb_margin_y; dy <= cfg.bb_margin_y; dy++)
-                for (int dx = -cfg.bb_margin_x; dx <= cfg.bb_margin_x; dx++) {
-                    auto fnd = t.wire_by_loc.find(std::make_pair(dst_data.x + dx, dst_data.y + dy));
-                    if (fnd == t.wire_by_loc.end())
-                        continue;
-                    for (WireId wire : fnd->second) {
-                        ROUTE_LOG_DBG("   seeding with %s\n", ctx->nameOfWire(wire));
-                        seed_queue_fwd(wire);
+            if (!is_tmg_fix_mode) {
+                for (int dy = -cfg.bb_margin_y; dy <= cfg.bb_margin_y; dy++)
+                    for (int dx = -cfg.bb_margin_x; dx <= cfg.bb_margin_x; dx++) {
+                        auto fnd = t.wire_by_loc.find(std::make_pair(dst_data.x + dx, dst_data.y + dy));
+                        if (fnd == t.wire_by_loc.end())
+                            continue;
+                        for (WireId wire : fnd->second) {
+                            ROUTE_LOG_DBG("   seeding with %s (cost=%.2f)\n", ctx->nameOfWire(wire), t.in_wire_by_loc.at(wire));
+                            seed_queue_fwd(wire, t.in_wire_by_loc.at(wire));
+                        }
                     }
-                }
+            }
 
             if (mode == 0 && t.fwd_queue.size() < 4)
                 continue;
@@ -925,9 +1052,8 @@ struct Router2
             }
             auto seed_queue_bwd = [&](WireId wire) {
                 WireScore base_score;
-                base_score.delay = 0;
                 base_score.cost = 0;
-                int wire_idx = wire_to_idx.at(wire);
+                int wire_idx = wire_index(wire);
                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, src_wire, true, crit_weight);
                 t.bwd_queue.push(QueuedWire(wire_idx, base_score));
                 set_visited_bwd(t, wire_idx, PipId(), 0.0);
@@ -939,61 +1065,75 @@ struct Router2
             int toexplore = 25000 * std::max(1, (ad.bb.x1 - ad.bb.x0) + (ad.bb.y1 - ad.bb.y0));
             int iter = 0;
 
-            // Mode 0 required both queues to be live
-            while (((mode == 0) ? (!t.fwd_queue.empty() && !t.bwd_queue.empty())
-                                : (!t.fwd_queue.empty() || !t.bwd_queue.empty())) &&
+            // Both queues must be live. The source and the sink start out visited and both
+            // directions apply the same checks to the wires they add, so once one queue runs
+            // empty without meeting the other search, the box has no path the searches can use.
+            // Only a dedicated constant net in mode 1 searches backwards alone.
+            const bool backwards_only = (mode == 1) && const_mode;
+            while ((backwards_only ? !t.bwd_queue.empty() : (!t.fwd_queue.empty() && !t.bwd_queue.empty())) &&
                    ((!is_bb && midpoint_wire == -1) || iter < toexplore)) {
                 ++iter;
+                const bool time_to_report_progress = (iter % 5000000) == 0;
+                if (time_to_report_progress)
+                    log_warning("route_arc: net %s, %s -> %s: %d iterations (fwd %zu, bwd %zu, bb %d)\n", ctx->nameOf(net),
+                                ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire), iter, t.fwd_queue.size(),
+                                t.bwd_queue.size(), int(is_bb));
                 if (!t.fwd_queue.empty() && !const_mode) {
                     // Explore forwards
                     auto curr = t.fwd_queue.top();
                     t.fwd_queue.pop();
                     ++explored;
-                    if (was_visited_bwd(curr.wire, std::numeric_limits<float>::max())) {
-                        // Meet in the middle; done
-                        midpoint_wire = curr.wire;
-                        break;
-                    }
+
                     auto &curr_data = flat_wires.at(curr.wire);
-                    for (PipId dh : ctx->getPipsDownhill(curr_data.w)) {
-                        // Skip pips outside of box in bounding-box mode
-                        if (is_bb && !hit_test_pip(nd.bb, ctx->getPipLocation(dh)))
-                            continue;
-                        if (!ctx->checkPipAvailForNet(dh, net))
-                            continue;
-                        WireId next = ctx->getPipDstWire(dh);
-                        int next_idx = wire_to_idx.at(next);
-                        WireScore next_score;
-                        next_score.delay = curr.score.delay + cfg.get_base_cost(ctx, next, dh, crit_weight);
-                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight);
-                        next_score.togo_cost =
-                                cfg.estimate_weight * get_togo_cost(net, i, next_idx, dst_wire, false, crit_weight);
-                        if (was_visited_fwd(next_idx, next_score.delay)) {
-                            // Don't expand the same node twice.
-                            continue;
+                    if (was_visited_bwd(curr.wire, std::numeric_limits<float>::max())) {
+                        auto curr_cost = curr_data.cost_fwd + curr_data.cost_bwd;
+                        if (midpoint_wire == -1 || curr_cost < best_midpoint_cost) {
+                            midpoint_wire = curr.wire;
+                            best_midpoint_cost = curr_cost;
+                            toexplore = std::min(toexplore, int(iter * (1.5 + crit)));
                         }
-                        auto &nwd = flat_wires.at(next_idx);
-                        if (nwd.unavailable)
-                            continue;
-                        // Reserved for another net
-                        if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
-                            continue;
-                        // Don't allow the same wire to be bound to the same net with a different driving pip
-                        auto fnd_wire = nd.wires.find(next);
-                        if (fnd_wire != nd.wires.end() && fnd_wire->second.first != dh)
-                            continue;
-                        // Don't allow the same resource to be bound to the same net with a different value
-                        auto resource_key = ctx->getResourceKeyForPip(dh);
-                        if (resource_key != GroupId()) {
-                            auto fnd_resource = nd.resources.find(resource_key);
-                            if (fnd_resource != nd.resources.end() &&
-                                fnd_resource->second.value != ctx->getResourceValueForPip(dh))
+                        continue;
+                    }
+                    if (curr.score.cost <= curr_data.cost_fwd) { // only expand if this is the cheapest visit of this wire
+                        for (PipId dh : ctx->getPipsDownhill(curr_data.w)) {
+                            // Skip pips outside of box in bounding-box mode
+                            if (is_bb && !hit_test_pip(nd.bb, ctx->getPipLocation(dh)))
                                 continue;
+                            if (!ctx->checkPipAvailForNet(dh, net))
+                                continue;
+                            WireId next = ctx->getPipDstWire(dh);
+                            int next_idx = wire_index(next);
+                            WireScore next_score;
+                            next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight);
+                            next_score.togo_cost =
+                                    cfg.estimate_weight * get_togo_cost(net, i, next_idx, dst_wire, false, crit_weight);
+                            if (was_visited_fwd(next_idx, next_score.cost)) {
+                                // Don't expand the same node twice.
+                                continue;
+                            }
+                            auto &nwd = flat_wires.at(next_idx);
+                            if (nwd.reserved_net == PerWireData::RESERVED_UNAVAILABLE)
+                                continue;
+                            // Reserved for another net
+                            if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
+                                continue;
+                            // Don't allow the same wire to be bound to the same net with a different driving pip
+                            auto fnd_wire = nd.wires.find(next);
+                            if (fnd_wire != nd.wires.end() && fnd_wire->second.first != dh)
+                                continue;
+                            // Don't allow the same resource to be bound to the same net with a different value
+                            auto resource_key = ctx->getResourceKeyForPip(dh);
+                            if (resource_key != GroupId()) {
+                                auto fnd_resource = nd.resources.find(resource_key);
+                                if (fnd_resource != nd.resources.end() &&
+                                    fnd_resource->second.value != ctx->getResourceValueForPip(dh))
+                                    continue;
+                            }
+                            if (!thread_test_wire(t, nwd))
+                                continue; // thread safety issue
+                            set_visited_fwd(t, next_idx, dh, next_score.cost);
+                            t.fwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
                         }
-                        if (!thread_test_wire(t, nwd))
-                            continue; // thread safety issue
-                        set_visited_fwd(t, next_idx, dh, next_score.delay);
-                        t.fwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
                     }
                 }
                 if (!t.bwd_queue.empty()) {
@@ -1018,55 +1158,60 @@ struct Router2
                         }
                     } else {
                         if (was_visited_fwd(curr.wire, std::numeric_limits<float>::max())) {
-                            // Meet in the middle; done
-                            midpoint_wire = curr.wire;
-                            break;
+                            auto curr_cost = curr_data.cost_fwd + curr_data.cost_bwd;
+                            if (midpoint_wire == -1 || curr_cost < best_midpoint_cost) {
+                                midpoint_wire = curr.wire;
+                                best_midpoint_cost = curr_cost;
+                                toexplore = std::min(toexplore, int(iter * (1.5 + crit)));
+                            }
+                            continue;
                         }
                     }
                     // Don't allow the same wire to be bound to the same net with a different driving pip
-                    PipId bound_pip;
-                    auto fnd_wire = nd.wires.find(curr_data.w);
-                    if (fnd_wire != nd.wires.end())
-                        bound_pip = fnd_wire->second.first;
+                    if (curr.score.cost <= curr_data.cost_bwd) {
+                        PipId bound_pip;
+                        auto fnd_wire = nd.wires.find(curr_data.w);
+                        if (fnd_wire != nd.wires.end())
+                            bound_pip = fnd_wire->second.first;
 
-                    for (PipId uh : ctx->getPipsUphill(curr_data.w)) {
-                        if (bound_pip != PipId() && bound_pip != uh)
-                            continue;
-                        if (is_bb && !hit_test_pip(nd.bb, ctx->getPipLocation(uh)))
-                            continue;
-                        if (!ctx->checkPipAvailForNet(uh, net))
-                            continue;
-                        WireId next = ctx->getPipSrcWire(uh);
-                        int next_idx = wire_to_idx.at(next);
-                        WireScore next_score;
-                        next_score.delay = curr.score.delay + cfg.get_base_cost(ctx, next, uh, crit_weight);
-                        next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight);
-                        next_score.togo_cost = const_mode
-                                                       ? 0
-                                                       : cfg.estimate_weight * get_togo_cost(net, i, next_idx, src_wire,
-                                                                                             true, crit_weight);
-                        if (was_visited_bwd(next_idx, next_score.delay)) {
-                            // Don't expand the same node twice.
-                            continue;
-                        }
-                        auto &nwd = flat_wires.at(next_idx);
-                        if (nwd.unavailable)
-                            continue;
-                        // Reserved for another net
-                        if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
-                            continue;
-                        // Don't allow the same resource to be bound to the same net with a different value
-                        auto resource_key = ctx->getResourceKeyForPip(uh);
-                        if (resource_key != GroupId()) {
-                            auto fnd_resource = nd.resources.find(resource_key);
-                            if (fnd_resource != nd.resources.end() &&
-                                fnd_resource->second.value != ctx->getResourceValueForPip(uh))
+                        for (PipId uh : ctx->getPipsUphill(curr_data.w)) {
+                            if (bound_pip != PipId() && bound_pip != uh)
                                 continue;
+                            if (is_bb && !hit_test_pip(nd.bb, ctx->getPipLocation(uh)))
+                                continue;
+                            if (!ctx->checkPipAvailForNet(uh, net))
+                                continue;
+                            WireId next = ctx->getPipSrcWire(uh);
+                            int next_idx = wire_index(next);
+                            WireScore next_score;
+                            next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight);
+                            next_score.togo_cost = const_mode
+                                                           ? 0
+                                                           : cfg.estimate_weight * get_togo_cost(net, i, next_idx, src_wire,
+                                                                                                 true, crit_weight);
+                            if (was_visited_bwd(next_idx, next_score.cost)) {
+                                // Don't expand the same node twice.
+                                continue;
+                            }
+                            auto &nwd = flat_wires.at(next_idx);
+                            if (nwd.reserved_net == PerWireData::RESERVED_UNAVAILABLE)
+                                continue;
+                            // Reserved for another net
+                            if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
+                                continue;
+                            // Don't allow the same resource to be bound to the same net with a different value
+                            auto resource_key = ctx->getResourceKeyForPip(uh);
+                            if (resource_key != GroupId()) {
+                                auto fnd_resource = nd.resources.find(resource_key);
+                                if (fnd_resource != nd.resources.end() &&
+                                    fnd_resource->second.value != ctx->getResourceValueForPip(uh))
+                                    continue;
+                            }
+                            if (!thread_test_wire(t, nwd))
+                                continue; // thread safety issue
+                            set_visited_bwd(t, next_idx, uh, next_score.cost);
+                            t.bwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
                         }
-                        if (!thread_test_wire(t, nwd))
-                            continue; // thread safety issue
-                        set_visited_bwd(t, next_idx, uh, next_score.delay);
-                        t.bwd_queue.push(QueuedWire(next_idx, next_score, t.rng.rng()));
                     }
                 }
             }
@@ -1075,7 +1220,7 @@ struct Router2
         }
         ArcRouteResult result = ARC_SUCCESS;
         if (midpoint_wire != -1) {
-            ROUTE_LOG_DBG("   Routed (explored %d wires): ", explored);
+            ROUTE_LOG_DBG("   Routed (explored %d wires, final cost=%.2f): ", explored, best_midpoint_cost);
             if (const_mode) {
                 bind_pip_internal(nd, i, midpoint_wire, PipId());
             } else {
@@ -1087,8 +1232,8 @@ struct Router2
                     bind_pip_internal(nd, i, cursor_bwd, pip);
                     if (ctx->debug && !is_mt) {
                         auto &wd = flat_wires.at(cursor_bwd);
-                        ROUTE_LOG_DBG("      fwd wire: %s (curr %d hist %f share %d)\n", ctx->nameOfWire(wd.w),
-                                      wd.curr_cong - 1, wd.hist_cong_cost, nd.wires.at(wd.w).second);
+                        ROUTE_LOG_DBG("      fwd wire: %s (cost %.2f curr %d hist %f share %d)\n", ctx->nameOfWire(wd.w),
+                                      wd.cost_fwd, wd.curr_cong - 1, wd.hist_cong_cost, nd.wires.at(wd.w).second);
                     }
                     if (pip == PipId()) {
                         break;
@@ -1102,7 +1247,7 @@ struct Router2
                         ROUTE_LOG_DBG("         fwd pip: %s (%d, %d)\n", ctx->nameOfPip(pip),
                                       ctx->getPipLocation(pip).x, ctx->getPipLocation(pip).y);
                     }
-                    cursor_bwd = wire_to_idx.at(ctx->getPipSrcWire(pip));
+                    cursor_bwd = wire_index(ctx->getPipSrcWire(pip));
                 }
 
                 while (cursor_bwd != src_wire_idx) {
@@ -1120,7 +1265,7 @@ struct Router2
                     bind_pip_internal(nd, i, cursor_bwd, pip);
                     if (pip == PipId())
                         break;
-                    cursor_bwd = wire_to_idx.at(ctx->getPipSrcWire(pip));
+                    cursor_bwd = wire_index(ctx->getPipSrcWire(pip));
                 }
 
                 NPNR_ASSERT(cursor_bwd == src_wire_idx);
@@ -1142,12 +1287,12 @@ struct Router2
                                   ctx->getPipLocation(pip).y);
                 }
 
-                cursor_fwd = wire_to_idx.at(ctx->getPipDstWire(pip));
+                cursor_fwd = wire_index(ctx->getPipDstWire(pip));
                 bind_pip_internal(nd, i, cursor_fwd, pip);
                 if (ctx->debug && !is_mt) {
                     auto &wd = flat_wires.at(cursor_fwd);
-                    ROUTE_LOG_DBG("      bwd wire: %s (curr %d hist %f share %d)\n", ctx->nameOfWire(wd.w),
-                                  wd.curr_cong - 1, wd.hist_cong_cost, nd.wires.at(wd.w).second);
+                    ROUTE_LOG_DBG("      bwd wire: %s (cost %.2f curr %d hist %f share %d)\n", ctx->nameOfWire(wd.w),
+                                  wd.cost_bwd, wd.curr_cong - 1, wd.hist_cong_cost, nd.wires.at(wd.w).second);
                 }
             }
             NPNR_ASSERT(cursor_fwd == dst_wire_idx);
@@ -1191,15 +1336,17 @@ struct Router2
         t.wire_by_loc.clear();
         t.in_wire_by_loc.clear();
         auto &nd = nets.at(net->udata);
-        bool failed_slack = false;
-        for (auto usr : net->users.enumerate())
-            failed_slack |= arc_failed_slack(net, usr.index);
         for (auto usr : net->users.enumerate()) {
             auto &ad = nd.arcs.at(usr.index.idx());
+            bool failed_slack = arc_failed_slack(net, usr.index);
             for (size_t j = 0; j < ad.size(); j++) {
-                // Ripup failed arcs to start with
+                // Ripup failed arcs to start with, but keep a locked binding
+                // that still reaches the source: it cannot be routed again.
                 // Check if arc is already legally routed
-                if (!failed_slack && check_arc_routing(net, usr.index, j)) {
+                const bool locked_to_source = arc_is_locked_to_source(net, usr.index, j);
+                const bool keep_existing_route =
+                        locked_to_source || (!failed_slack && check_arc_routing(net, usr.index, j));
+                if (keep_existing_route) {
                     update_wire_by_loc(t, net, usr.index, j, true);
                     continue;
                 }
@@ -1215,7 +1362,9 @@ struct Router2
                              return get_arc_crit(net, a.first) > get_arc_crit(net, b.first);
                          });
         for (auto a : t.route_arcs) {
-            auto res1 = route_arc(t, net, a.first, a.second, is_mt, true);
+            const bool this_net_needs_no_bounding_box = nd.bb_useless && !is_mt;
+            auto res1 = this_net_needs_no_bounding_box ? ARC_RETRY_WITHOUT_BB
+                                                      : route_arc(t, net, a.first, a.second, is_mt, true);
             if (res1 == ARC_FATAL)
                 return false; // Arc failed irrecoverably
             else if (res1 == ARC_RETRY_WITHOUT_BB) {
@@ -1227,6 +1376,9 @@ struct Router2
                     ROUTE_LOG_DBG("Rerouting arc %d.%d of net '%s' without bounding box, possible tricky routing...\n",
                                   a.first.idx(), int(a.second), ctx->nameOf(net));
                     auto res2 = route_arc(t, net, a.first, a.second, is_mt, false);
+                    const bool the_unbounded_search_was_needed = (res2 == ARC_SUCCESS);
+                    if (the_unbounded_search_was_needed)
+                        nd.bb_useless = true;
                     // If this also fails, no choice but to give up
                     if (res2 != ARC_SUCCESS) {
                         if (ctx->debug) {
@@ -1586,7 +1738,7 @@ struct Router2
         for (size_t i = 0; i < nets_by_udata.size(); i++) {
             IdString name = nets_by_udata.at(i)->name;
             for (const auto &wire : nets.at(i).wires) {
-                const auto &wd = flat_wires.at(wire_to_idx.at(wire.first));
+                const auto &wd = flat_wires.at(wire_index(wire.first));
                 if (wd.curr_cong > 1)
                     congestion_by_net[name] += (wd.curr_cong - 1);
             }
@@ -1652,13 +1804,35 @@ struct Router2
         }
     }
 
+    float max_crit_weight = 1;
+
     void do_route()
     {
         // Don't multithread if fewer than 200 nets (heuristic)
+        max_crit_weight = 1;
         if (route_queue.size() < 200) {
             ThreadContext st;
             st.rng.rngseed(ctx->rng64());
             st.bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+            if (!is_tmg_ripup_iter) {
+                max_crit_weight = 0.05f;
+                for (size_t j = 0; j < route_queue.size(); j++) {
+                    auto &nd = nets[route_queue[j]];
+                    NetInfo *net = nets_by_udata[route_queue[j]];
+                    for (auto usr : net->users.enumerate()) {
+                        auto &ad = nd.arcs.at(usr.index.idx());
+                        for (size_t k = 0; k < ad.size(); k++) {
+                            // check every arc that we are actually routing
+                            // TODO: reduce wasted work here
+                            if (!check_arc_routing(net, usr.index, k) || arc_failed_slack(net, usr.index)) {
+                                auto crit_weight = std::max<float>(0.05f, (1.0f - std::pow(get_arc_crit(net, usr.index), 2)));
+                                max_crit_weight = std::max(max_crit_weight, crit_weight);
+                            }
+                        }
+                    }
+                }
+            }
+
             for (size_t j = 0; j < route_queue.size(); j++) {
                 route_net(st, nets_by_udata[route_queue[j]], false);
             }
@@ -1731,7 +1905,7 @@ struct Router2
         }
 #else
         // Multithreaded part of routing - quadrants
-        std::vector<boost::thread> threads;
+        std::vector<std::thread> threads;
         for (int i = 0; i < Nq; i++) {
             threads.emplace_back([this, &tcs, i]() { router_thread(tcs.at(i), /*is_mt=*/true); });
         }
@@ -1897,7 +2071,7 @@ struct Router2
         // to the values the snapshot was taken at.
         for (auto &w : s.wires)
             for (int k = 0; k < w.second.second; k++)
-                bind_pip_internal(nd, store_index<PortRef>(), wire_to_idx.at(w.first), w.second.first);
+                bind_pip_internal(nd, store_index<PortRef>(), wire_index(w.first), w.second.first);
         for (size_t u = 0; u < nd.arcs.size(); u++)
             for (size_t j = 0; j < nd.arcs.at(u).size(); j++) {
                 nd.arcs.at(u).at(j).routed = s.arcs.at(u).at(j).first;
@@ -2281,7 +2455,12 @@ struct Router2
         do {
             ctx->sorted_shuffle(route_queue);
 
-            if (timing_driven && int(route_queue.size()) >= 30) {
+            // The queue keeps its shuffled order, as at YosysHQ. These options read each net's
+            // criticality or worst slack, and --router2-slack-order sorts by it.
+            const bool an_option_reads_net_timing = cfg.slack_order || cfg.bb_budget || cfg.smooth_iters > 0;
+            const bool update_net_timing =
+                    timing_driven && an_option_reads_net_timing && int(route_queue.size()) >= 30;
+            if (update_net_timing) {
                 for (auto n : route_queue) {
                     NetInfo *ni = nets_by_udata.at(n);
                     auto &net = nets.at(n);
@@ -2290,7 +2469,13 @@ struct Router2
                     for (auto &usr : ni->users) {
                         CellPortKey key(usr);
                         net.max_crit = std::max(net.max_crit, tmg.get_criticality(key));
-                        net.worst_slack = std::min(net.worst_slack, delay_t(tmg.get_setup_slack(key)));
+                        // A sink with no timing path (a clock pin, a constant, an output buffer) reports the
+                        // largest delay_t as its slack, which the float round trip turns into the smallest:
+                        // leave such sinks out of the net's worst slack.
+                        const float slack = tmg.get_setup_slack(key);
+                        const bool has_timing_path = slack < 0.5f * float(std::numeric_limits<delay_t>::max());
+                        if (has_timing_path)
+                            net.worst_slack = std::min(net.worst_slack, delay_t(slack));
                     }
                     if (cfg.bb_budget)
                         apply_budget_bb(net);
@@ -2314,9 +2499,6 @@ struct Router2
                     std::stable_sort(route_queue.begin(), route_queue.end(), [&](int na, int nb) {
                         return nets.at(na).worst_slack < nets.at(nb).worst_slack;
                     });
-                } else {
-                    std::stable_sort(route_queue.begin(), route_queue.end(),
-                                     [&](int na, int nb) { return nets.at(na).max_crit > nets.at(nb).max_crit; });
                 }
             }
 
@@ -2330,40 +2512,52 @@ struct Router2
                     std::string filename(cfg.heatmap + "_congestion_by_wiretype_" + std::to_string(iter) + ".csv");
                     auto cong_map = open_ofstream_and_log_error(filename, "congestion-by-wiretype heatmap");
                     write_congestion_by_wiretype_heatmap(cong_map);
+                    close_ofstream_and_log_error(cong_map, filename, "congestion-by-wiretype heatmap");
                     log_info("        wrote congestion-by-wiretype heatmap to %s.\n", filename.c_str());
                 }
                 {
                     std::string filename(cfg.heatmap + "_utilisation_by_wiretype_" + std::to_string(iter) + ".csv");
                     auto cong_map = open_ofstream_and_log_error(filename, "utilisation-by-wiretype heatmap");
                     write_utilisation_by_wiretype_heatmap(cong_map);
+                    close_ofstream_and_log_error(cong_map, filename, "utilisation-by-wiretype heatmap");
                     log_info("        wrote utilisation-by-wiretype heatmap to %s.\n", filename.c_str());
                 }
                 {
                     std::string filename(cfg.heatmap + "_congestion_by_coordinate_" + std::to_string(iter) + ".csv");
                     auto cong_map = open_ofstream_and_log_error(filename, "congestion-by-coordinate heatmap");
                     write_congestion_by_coordinate_heatmap(cong_map);
+                    close_ofstream_and_log_error(cong_map, filename, "congestion-by-coordinate heatmap");
                     log_info("        wrote congestion-by-coordinate heatmap to %s.\n", filename.c_str());
                 }
                 {
                     std::string filename(cfg.heatmap + "_congestion_by_net_" + std::to_string(iter) + ".csv");
                     auto cong_map = open_ofstream_and_log_error(filename, "congestion-by-net heatmap");
                     write_congestion_by_net_heatmap(cong_map);
+                    close_ofstream_and_log_error(cong_map, filename, "congestion-by-net heatmap");
                     log_info("        wrote congestion-by-net heatmap to %s.\n", filename.c_str());
                 }
             }
             int tmgfail = 0;
+            float tns = 0.f, wns = 0.f;
             if (timing_driven)
                 tmg.run(false);
-            if (timing_driven_ripup && iter < 1500) {
+            is_tmg_ripup_iter = false;
+            if (timing_driven_ripup && tmg_iters < 10 && overused_wires == 0 && overused_resources == 0) {
                 for (size_t i = 0; i < nets_by_udata.size(); i++) {
                     NetInfo *ni = nets_by_udata.at(i);
                     for (auto usr : ni->users.enumerate()) {
-                        if (arc_failed_slack(ni, usr.index)) {
+                        auto slack = tmg.get_setup_slack(CellPortKey(ni->users.at(usr.index)));
+                        if (slack < 2 * ctx->getDelayEpsilon()) {
                             failed_nets.insert(i);
+                            tns += std::min(ctx->getDelayNS(slack), 0.f);
+                            wns = std::min(wns, ctx->getDelayNS(slack));
                             ++tmgfail;
                         }
                     }
                 }
+                ++tmg_iters;
+                is_tmg_ripup_iter = true;
+                is_tmg_fix_mode = true;
             }
             if (overused_wires == 0 && overused_resources == 0 && tmgfail == 0) {
                 // Try and actually bind nextpnr Arch API wires
@@ -2375,18 +2569,16 @@ struct Router2
                                                ? ""
                                                : stringf("resources=%d overused=%d overuse=%d ", total_resource_use,
                                                          overused_resources, total_resource_overuse);
-            if (timing_driven_ripup)
-                log_info("    iter=%d wires=%d overused=%d overuse=%d %stmgfail=%d "
-                         "archfail=%s\n",
-                         iter, total_wire_use, overused_wires, total_wire_overuse, resource_str.c_str(), tmgfail,
-                         (overused_wires > 0 || tmgfail > 0) ? "NA" : std::to_string(arch_fail).c_str());
-            else
-                log_info("    iter=%d wires=%d overused=%d overuse=%d %sarchfail=%s\n", iter, total_wire_use,
+            log_info("    iter=%d wires=%d overused=%d overuse=%d %sarchfail=%s\n", iter, total_wire_use,
                          overused_wires, total_wire_overuse, resource_str.c_str(),
                          (overused_wires > 0 || tmgfail > 0) ? "NA" : std::to_string(arch_fail).c_str());
+            if (is_tmg_ripup_iter)
+                log_info("        timing-driven ripup ripped up %d arcs, TNS=%.02fns, WNS=%.02fns\n", tmgfail, tns, wns);
             ++iter;
-            if (curr_cong_weight < 1e9)
-                curr_cong_weight += cfg.curr_cong_mult;
+            if (is_tmg_ripup_iter)
+                restart_congestion_weight();
+            else
+                update_congestion_weight();
         } while (!failed_nets.empty());
 
         // Routing is legal here.  Only now is it meaningful to redistribute:
@@ -2407,14 +2599,24 @@ struct Router2
                     nets_by_runtime.at(i).first / 1000.0);
             }
         }
+
+        // Check what we did was actually legal
+        ctx->check();
+        ctx->checkRoutedDesign();
+
         auto rend = std::chrono::high_resolution_clock::now();
+
+        log_info("Checksum: 0x%08x\n", ctx->checksum());
         log_info("Router2 time %.02fs\n", std::chrono::duration<float>(rend - rstart).count());
 
-        log_info("Running router1 to check that route is legal...\n");
+#ifdef ARCH_HIMBAECHEL
+        // The final report must include the drive_res * load_cap term of pip delays
+        ctx->set_fast_pip_delays(false);
+#endif
+        timing_analysis(ctx, true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
+                        true /* warn_on_failure */, true /* update_results */);
 
         lock.unlock();
-
-        router1(ctx, Router1Cfg(ctx));
     }
 };
 } // namespace

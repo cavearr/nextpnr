@@ -37,7 +37,7 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
-static constexpr int database_version = 6;
+static constexpr int database_version = 8;
 
 static const ChipInfoPOD *get_chip_info(const RelPtr<ChipInfoPOD> *ptr) { return ptr->get(); }
 
@@ -101,13 +101,11 @@ void Arch::parse_vopt()
         std::string option_name = e.get_option_name();
         if (!option_name.empty() && option_name[0] == '-') {
             size_t start = option_name.find_first_not_of('-');
-            option_name = option_name.substr(start);
+            option_name = (start == std::string::npos) ? std::string() : option_name.substr(start);
         }
-        std::cerr << "Error: unrecognized --vopt option: " << option_name << std::endl;
-        exit(0);
+        log_error("unrecognized --vopt option: %s\n", option_name.c_str());
     } catch (std::exception &e) {
-        std::cout << e.what() << "\n";
-        exit(0);
+        log_error("%s\n", e.what());
     }
     if (args.options.count("help")) {
         print_vopt_help(vopt_desc);
@@ -200,16 +198,23 @@ void Arch::init_tiles()
     }
 }
 
-void Arch::late_init()
-{
-    BaseArch::init_cell_types();
-    BaseArch::init_bel_buckets();
-}
+void Arch::late_init() { BaseArch::init_bel_buckets(); }
 
 BelId Arch::getBelByName(IdStringList name) const
 {
-    NPNR_ASSERT(name.size() == 2);
-    int tile = tile_name2idx.at(name[0]);
+    const bool name_is_tile_bel = name.size() == 2;
+    if (!name_is_tile_bel)
+        log_error("Bel name '%s' is not of the form <tile>/<bel>\n", name.str(getCtx()).c_str());
+    // A name that matches no tile must yield an empty BelId, not an
+    // uncaught dict::at() -- the callers have a diagnostic for the empty
+    // case (e.g. placer1.cc "No Bel named ... located for this chip")
+    // that an aborting lookup never lets run. The bel half below already
+    // returns BelId() on a miss; the tile half needs the same guard.
+    auto tile_it = tile_name2idx.find(name[0]);
+    const bool tile_name_is_unknown = (tile_it == tile_name2idx.end());
+    if (tile_name_is_unknown)
+        return BelId();
+    const int tile = tile_it->second;
     const auto &tdata = chip_tile_info(chip_info, tile);
     for (int bel = 0; bel < tdata.bels.ssize(); bel++) {
         if (IdString(tdata.bels[bel].name) == name[1])
@@ -257,8 +262,11 @@ std::vector<IdString> Arch::getBelPins(BelId bel) const
 bool Arch::pack()
 {
     log_break();
-    uarch->pack();
-    getCtx()->assignArchInfo();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->pack();
+        getCtx()->assignArchInfo();
+    }
     getCtx()->settings[id("pack")] = 1;
     log_info("Checksum: 0x%08x\n", getCtx()->checksum());
     return true;
@@ -267,8 +275,14 @@ bool Arch::pack()
 bool Arch::place()
 {
     bool retVal = false;
-    uarch->prePlace();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->prePlace();
+    }
     std::string placer = str_or_default(settings, id("placer"), defaultPlacer);
+    if (placer == "default") {
+        placer = uarch->getDefaultPlacer();
+    }
     if (placer == "heap") {
         PlacerHeapCfg cfg(getCtx());
         uarch->configurePlacerHeap(cfg);
@@ -283,16 +297,22 @@ bool Arch::place()
     } else {
         log_error("Himbächel architecture does not support placer '%s'\n", placer.c_str());
     }
-    uarch->postPlace();
-    getCtx()->settings[getCtx()->id("place")] = 1;
-    archInfoToAttributes();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->postPlace();
+        getCtx()->settings[getCtx()->id("place")] = 1;
+        archInfoToAttributes();
+    }
     return retVal;
 }
 
 bool Arch::route()
 {
     set_fast_pip_delays(true);
-    uarch->preRoute();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->preRoute();
+    }
     std::string router = str_or_default(settings, id("router"), defaultRouter);
     if (router == "default") {
         router = uarch->getDefaultRouter();
@@ -313,10 +333,13 @@ bool Arch::route()
     } else {
         log_error("Himbächel architecture does not support router '%s'\n", router.c_str());
     }
-    uarch->postRoute();
-    getCtx()->settings[getCtx()->id("route")] = 1;
-    archInfoToAttributes();
-    uarch->postRouteArchInfo();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->postRoute();
+        getCtx()->settings[getCtx()->id("route")] = 1;
+        archInfoToAttributes();
+        uarch->postRouteArchInfo();
+    }
     set_fast_pip_delays(false);
     return result;
 }
@@ -342,8 +365,16 @@ void Arch::assignArchInfo()
 
 WireId Arch::getWireByName(IdStringList name) const
 {
-    NPNR_ASSERT(name.size() == 2);
-    int tile = tile_name2idx.at(name[0]);
+    const bool name_is_tile_wire = name.size() == 2;
+    if (!name_is_tile_wire)
+        log_error("Wire name '%s' is not of the form <tile>/<wire>\n", name.str(getCtx()).c_str());
+    // Same guard as getBelByName: unknown tile means empty WireId, not an
+    // uncaught dict::at().
+    auto tile_it = tile_name2idx.find(name[0]);
+    const bool tile_name_is_unknown = (tile_it == tile_name2idx.end());
+    if (tile_name_is_unknown)
+        return WireId();
+    const int tile = tile_it->second;
     const auto &tdata = chip_tile_info(chip_info, tile);
     for (int wire = 0; wire < tdata.wires.ssize(); wire++) {
         if (IdString(tdata.wires[wire].name) == name[1])
@@ -360,7 +391,13 @@ IdStringList Arch::getWireName(WireId wire) const
 PipId Arch::getPipByName(IdStringList name) const
 {
     NPNR_ASSERT(name.size() == 3 || (name.size() == 4 && name[3] == id("INV")));
-    const int tile = tile_name2idx.at(name[0]);
+    // Same guard as getBelByName: unknown tile means empty PipId, not an
+    // uncaught dict::at().
+    auto tile_it = tile_name2idx.find(name[0]);
+    const bool tile_name_is_unknown = (tile_it == tile_name2idx.end());
+    if (tile_name_is_unknown)
+        return PipId();
+    const int tile = tile_it->second;
     const auto &tdata = chip_tile_info(chip_info, tile);
     for (int pip = 0; pip < tdata.pips.ssize(); pip++) {
         if (IdString(tdata.wires[tdata.pips[pip].dst_wire].name) == name[1] &&
@@ -416,16 +453,15 @@ IdString Arch::archArgsToId(ArchArgs args) const
 
 void IdString::initialize_arch(const BaseCtx *ctx) {}
 
-const std::string Arch::defaultPlacer = "heap";
-
-const std::vector<std::string> Arch::availablePlacers = {"sa", "heap", "static"};
+const std::string Arch::defaultPlacer = "default";
+const std::vector<std::string> Arch::availablePlacers = {"default", "sa", "heap", "static"};
 
 const std::string Arch::defaultRouter = "default";
 const std::vector<std::string> Arch::availableRouters = {"default", "router1", "router2"};
 
 void Arch::set_fast_pip_delays(bool fast_mode)
 {
-    if (fast_mode && !fast_pip_delays) {
+    if (!fast_mode && fast_pip_delays) {
         // Have to rebuild these structures
         drive_res.clear();
         load_cap.clear();
@@ -597,6 +633,18 @@ IdString Arch::get_tile_type(int tile) const
 {
     auto &tile_data = chip_tile_info(chip_info, tile);
     return IdString(tile_data.type_name);
+}
+
+bool Arch::getBelHidden(BelId bel) const
+{
+    auto flags = chip_bel_info(chip_info, bel).flags;
+    if (flags & BelDataPOD::FLAG_HIDDEN) {
+        return true;
+    } else if ((flags & BelDataPOD::FLAG_PKGPIN) && get_bel_package_pin(bel) == nullptr) {
+        return true;
+    } else {
+        return uarch->getBelHidden(bel);
+    }
 }
 
 std::vector<GraphicElement> Arch::getDecalGraphics(DecalId decal) const

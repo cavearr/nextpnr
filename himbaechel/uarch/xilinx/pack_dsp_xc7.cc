@@ -49,11 +49,11 @@ unsigned XC7Packer::walk_dsp(CellInfo *root, CellInfo *current_cell, int constr_
 
     auto check_illegal_fanout = [&](NetInfo *ni, std::string port) {
         if (ni->users.entries() > 1)
-            log_error("Port %s connected to net %s has more than one user", port.c_str(), ni->name.c_str(ctx));
+            log_error("Port %s connected to net %s has more than one user\n", port.c_str(), ni->name.c_str(ctx));
 
         PortRef &user = *ni->users.begin();
         if (user.cell->type != id_DSP48E1_DSP48E1)
-            log_error("User %s of net %s is not a DSP block, but %s", user.cell->name.c_str(ctx), ni->name.c_str(ctx),
+            log_error("User %s of net %s is not a DSP block, but %s\n", user.cell->name.c_str(ctx), ni->name.c_str(ctx),
                       user.cell->type.c_str(ctx));
     };
 
@@ -72,7 +72,7 @@ unsigned XC7Packer::walk_dsp(CellInfo *root, CellInfo *current_cell, int constr_
         NPNR_ASSERT(cout_cell != nullptr);
 
         if (cascaded_cell != nullptr && cout_cell != cascaded_cell)
-            log_error("the cascading outputs of DSP block %s are connected to different cells",
+            log_error("the cascading outputs of DSP block %s are connected to different cells\n",
                       current_cell->name.c_str(ctx));
 
         cascaded_cell = cout_cell;
@@ -141,15 +141,20 @@ void XC7Packer::pack_dsps()
 
                 // prjxray has extra bits for these ports to hardwire them to VCC/GND
                 // as these seem to be interal to the tile,
-                // this saves us from having to route those externally
-                if (boost::starts_with(n, "D") || boost::starts_with(n, "RSTD") ||
-                    // TODO: these seem to be inverted for unknown reasons
-                    // boost::starts_with(n, "INMODE") ||
-                    // boost::starts_with(n, "ALUMODE2") ||
-                    // boost::starts_with(n, "ALUMODE3") ||
-                    boost::starts_with(n, "CARRYINSEL2") || boost::starts_with(n, "CED") ||
-                    boost::starts_with(n, "CEAD") || boost::starts_with(n, "CEINMODE") ||
-                    boost::starts_with(n, "CEALUMODE")) {
+                // this saves us from having to route those externally.
+                // INMODE, ALUMODE2/3 and OPMODE6 have no other way in: the db has
+                // them only as these tile bits and in no pip list, so a constant
+                // left on them is routed nowhere and the pin takes the tile's
+                // default through its inverter -- for an inferred multiply,
+                // INMODE[1]=1, which gates the A operand to zero (UG479).
+                // fasm.cc chooses each tieoff from the pin's logical value.
+                const bool tied_in_tile = boost::starts_with(n, "D") || boost::starts_with(n, "RSTD") ||
+                                          boost::starts_with(n, "INMODE") || boost::starts_with(n, "ALUMODE2") ||
+                                          boost::starts_with(n, "ALUMODE3") || boost::starts_with(n, "OPMODE6") ||
+                                          boost::starts_with(n, "CARRYINSEL2") || boost::starts_with(n, "CED") ||
+                                          boost::starts_with(n, "CEAD") || boost::starts_with(n, "CEINMODE") ||
+                                          boost::starts_with(n, "CEALUMODE");
+                if (tied_in_tile) {
                     add_const_pin(port.second, gnd_pins, n, "$PACKER_GND_NET");
                     add_const_pin(port.second, vcc_pins, n, "$PACKER_VCC_NET");
                 }

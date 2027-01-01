@@ -81,11 +81,18 @@ struct HimbaechelAPI
     // bound (which the base generic will deal with)
     virtual bool checkBelAvail(BelId bel) const { return true; }
     // Mirror the ArchAPI functions - see archapi.md
-    virtual std::vector<IdString> getCellTypes() const;
     virtual BelBucketId getBelBucketForBel(BelId bel) const;
     virtual BelBucketId getBelBucketForCellType(IdString cell_type) const;
     virtual bool isValidBelForCellType(IdString cell_type, BelId bel) const;
     virtual bool isBelLocationValid(BelId bel, bool explain_invalid = false) const { return true; }
+    // A bel the device utilisation (the log and --report) does not count, on top
+    // of the chipdb's hidden flag: the generic architecture API's getBelHidden,
+    // passed through to the uarch.  It does not affect placement.
+    virtual bool getBelHidden(BelId bel) const { return false; }
+    // The bel that a cell on this bel counts on in the device utilisation:
+    // the generic architecture API's getBelUtilisationBel, passed through to
+    // the uarch.  It does not affect placement.
+    virtual BelId getBelUtilisationBel(BelId bel) const { return bel; }
 
     // --- Wire and pip functions ---
     // Called when a wire/pip is placed/unplaced (with net=nullptr for a unbind)
@@ -100,7 +107,15 @@ struct HimbaechelAPI
 
     // --- Route lookahead ---
     virtual delay_t estimateDelay(WireId src, WireId dst) const;
-    virtual delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const;
+    virtual delay_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const;
+    // A routed arc's delay in place of the sum of its wires and pips, for delay
+    // the routing graph does not carry (a clock tree's insertion delay, say).
+    // The generic architecture API's hook of the same name (common/kernel/
+    // arch_api.h, docs/archapi.md), passed through to the uarch.
+    virtual bool getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const
+    {
+        return false;
+    }
     virtual BoundingBox getRouteBoundingBox(WireId src, WireId dst) const;
 
     // Cell->bel pin mapping
@@ -154,10 +169,9 @@ struct HimbaechelAPI
     // For custom placer configuration
     virtual void configurePlacerHeap(PlacerHeapCfg &cfg) {};
     virtual void configurePlacerStatic(PlacerStaticCfg &cfg);
-
-    // For custom router configuration
     virtual void configureRouter2(Router2Cfg &cfg) {};
 
+    virtual std::string getDefaultPlacer() const { return "heap"; };
     virtual std::string getDefaultRouter() const { return "router1"; };
 
     virtual ~HimbaechelAPI() {};

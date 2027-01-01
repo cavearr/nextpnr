@@ -198,6 +198,14 @@ USR_ACCESSE2, DCIRESET — single-site preplacement per fork
 `pack_io_xc7.cc:1232` (`d42d6c9b`) + FASM emission. Depends on the
 preplacement mechanism from WP1.
 
+BSCANE2 is the exception to the fork's rule: preplacing it on the first free
+BSCAN bel is wrong, because USER<n> is served by site BSCAN_X0Y<n-1> and a
+BSCAN site's pins *are* that chain's SEL/CAPTURE/SHIFT/DRCK wires.  A design
+with more than one instance got its second one placed on another chain's
+site and answered the wrong user register.  The port binds each instance to
+the site its JTAG_CHAIN selects instead (`bscan_bels_by_chain`), reports a
+site already taken, and leaves a bel the design pinned itself alone.
+
 ### WP7 — GT transceivers (GTPE2/GTXE2) (larger) — ✅ DONE
 Ported `pack_gt_xc7.cc` (pack_gt/constrain_gt/constrain_ibufds_gt_site via
 bindBel + SiteIndex instead of the fork's BEL-attr strings) and the five
@@ -210,6 +218,12 @@ pack plumbing ported as a follow-up (see below).
 Validated: GTPE2_CHANNEL+GTPE2_COMMON design (gtp-gtx-tests/gtp_channel)
 P&R on xc7a200tfbg484-1 completes with 171 GTPE2 FASM features emitted;
 blinky + litex-ddr-arty-s7 regressions and all 5 unit tests pass.
+`pack_gt` also leaves the neighbour-quad refclk inputs of a COMMON
+(GTEAST/GTWESTREFCLK on GTP, GTNORTH/GTSOUTHREFCLK on GTX) unconnected
+when they are tied to a constant, as it does for GTREFCLK: the Vivado
+wizard ties them to ground and they have no route from the fabric, so
+such designs failed to route (xc7a50t, xc7z015).  Covered by the
+`pack_gt_neighbour_refclk_tied_to_constant_is_disconnected` packer test.
 
 ### WP7b — PCIE_2_1 hard block — ✅ DONE
 Ported the 640-line `write_pcie_2_1` FASM writer (PG054 PCIe config
@@ -246,10 +260,12 @@ as a separate project with its own documents.
   workflow's failure message.)
 - ✅ part-form / bare-die device names accepted (CI shim derives the device
   from the chipdb filename).
-- ✅ xilinx gtest coverage: `uarch/xilinx/tests/pack_test.cc` (8 packer
-  tests: STARTUPE2/BSCANE2 cfg packing + preplacement, BUFH/BUFHCE, BUFR,
-  IBUFGDS alias, SRL cascade pair/off-slice clustering, PCIE_2_1 retype +
-  preplacement on k325t), wired via TEST_SOURCES.
+- ✅ xilinx gtest coverage: `uarch/xilinx/tests/pack_test.cc` (10 packer
+  tests: STARTUPE2 cfg packing + preplacement, BSCANE2 packing bound to the
+  site its JTAG_CHAIN selects (that site, two chains in one design, a
+  duplicate chain rejected), BUFH/BUFHCE, BUFR, IBUFGDS alias, SRL cascade
+  pair/off-slice clustering, PCIE_2_1 retype + preplacement on k325t), wired
+  via TEST_SOURCES.
 - ✅ archcheck fully green on all seven devices (`--test` on the main
   binary — note the gtest binary ignores `--test`).  Fixes: non-primary
   variant bels get a `~<variant>` name suffix; site pips are deduped per
@@ -363,7 +379,10 @@ cases block, the outstanding ones run `continue-on-error` naming their issue.
 | ~~pad-fed BUFR dedicated site (`7c4f00df`, `f440166f`)~~ | **ported** — `constrain_bufios()` binds a pad-fed BUFIO/BUFR to the one site its pad's `I2IOCLK` leg reaches (`find_bel_with_short_route` from the input buffer's bel), replacing the old `try_preplace` BUFIO path; case `bufr-pad-site` (placement-level) |
 | ~~BUFH/BUFR/BUFIO/BUFMR + MMCM secondary-output clock propagation (`13d88882`)~~ | **ported** — `generate_constraints()` now carries a constraint through BUFGCTRL I0/I1, BUFHCE, BUFR (divided by `BUFR_DIVIDE`), BUFIO and BUFMRCE, and derives the MMCM's CLKOUT0B..3B and CLKFBOUT(B); case `bufh-clock-constraint` (BUFH is the routable representative; BUFR/BUFIO share the path but need the prjxray-db bump to route) |
 | ~~prjxray-db pin~~ | **bumped** — CI now pins `77e52f10` (was `ab1fc60c`); blast-radius checked: `bufio-in-use` newly routes; of the 14 blocking cases only `clock-srcc-bufg` (2 lines), `bufg-fabric-driven` (~15) and `srl-init` (5) shift, all benign routing/placement deltas from the HCLK_IOI3 routing-graph change (`I2IOCLK` DMUX ppips added, `RCLK2IO→CK_BUFRCLK` moved from always-on to segbits) |
+| ~~IODELAY_GROUP~~ | **ported** — `pack_idelayctrl()` groups the IDELAYCTRLs by their `IODELAY_GROUP`: one REFCLK per group, one copy per clock region that holds a delay of the group, and two groups in one region is an error. A design with one IDELAYCTRL group keeps the old behaviour. Found with an Estuary KC705 design that has a DDR3 and an ethernet IDELAYCTRL on different REFCLKs |
+| ~~BUFR and BUFMRCE site types on kintex7, spartan7, zynq7 and virtex7~~ | **added to `meta`** (openXC7/nextpnr-xilinx-meta#12) — those families had no `site_type_BUFR.json` or `site_type_BUFMRCE.json`, so the chipdb generator skipped the sites and a chipdb had no `BUFR_BUFR` bel. Any BUFR design failed with "no BELs remaining to implement cell type BUFR_BUFR". The files are the artix7 ones, the sites are the same across 7-series. Test `XilinxPackTestK325t.has_bufr_and_bufmrce_bels` |
 
-`dsp-const-only-pins` (#159) is **not** a blocker: it is red on the fork's main
-too, with the fix unmerged in the fork's PR #159.
+`dsp-const-only-pins` (#159) is a blocking case since #66, which ties the
+DSP48E1's constant-only inputs in the tile as Vivado writes them; the fork's
+PR #159 is still unmerged.
 

@@ -17,6 +17,7 @@
  *
  */
 
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <queue>
 #include <regex>
@@ -27,10 +28,14 @@
 #include "util.h"
 
 #include "placer_heap.h"
+#include "timing.h"
+#include "timing_opt.h"
 #include "placer_static.h"
 #include "router2.h"
 
 #include "xilinx.h"
+#include <fstream>
+#include <boost/algorithm/string.hpp>
 
 #include "himbaechel_helpers.h"
 
@@ -79,9 +84,75 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
+    specific.add_options()("replicate", po::value<std::string>(),
+                           "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
+                           "group of sinks, where that saves enough wire (replicate.cc; off by default)");
+    specific.add_options()("preplaced", po::value<std::string>(),
+                           "before placing, pin the cells named in this file to the bels they had in a reference "
+                           "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("pcie-input-delay", po::value<std::string>(),
+                           "0: route the PCIE_2_1 inputs directly, not through the PCIE_INT_INTERFACE input delay "
+                           "(default 1: through the delay wherever prjxray-db can program it, as Vivado does)");
+    specific.add_options()("carry-both-slices", po::value<std::string>(),
+                           "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
+    specific.add_options()("arc-delays", po::value<std::string>(),
+                           "after routing, write each connection's routed delay and setup slack to this file");
+    specific.add_options()("place-metrics", po::value<std::string>(),
+                           "after placing, write a figure of merit for the placement to this file: detour ratio of "
+                           "the worst paths, critical wire length, long hops (place_metrics.cc); with -o arc-delays, "
+                           "that file also gets each connection's predicted delay and slack");
+    specific.add_options()("place-metrics-paths", po::value<std::string>(),
+                           "number of worst paths -o place-metrics looks at (default 200)");
+    specific.add_options()("place-metrics-arcs", po::value<std::string>(),
+                           "with -o place-metrics: also write every timed connection (places, distance, fanout, "
+                           "predicted delay, slack) to this file");
+    specific.add_options()("place-metrics-hops", po::value<std::string>(),
+                           "with -o place-metrics: also write every hop of the worst paths to this file");
+    specific.add_options()("place-metrics-hops-paths", po::value<std::string>(),
+                           "number of worst paths in the -o place-metrics-hops file (default: as place-metrics-paths)");
+    specific.add_options()("prerouted", po::value<std::string>(),
+                           "before routing, give the nets named in this file the routes they had in a reference "
+                           "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
+                           "then routes only what is new -- a frozen routing, for adding to a routed design");
+    specific.add_options()("holdbufs", po::value<std::string>(),
+                           "before placing, re-create the reference build's hold-fix feedthrough buffers listed in "
+                           "this file (scripts/routing_dump.py), so -o preplaced / -o prerouted replay them too");
+    specific.add_options()("pr-window", po::value<std::string>(),
+                           "x0,y0,x1,y1 (tile grid, inclusive): a reconfigurable window. The cells named by -o pr-cells "
+                           "are placed inside it and nothing else is; a pip inside it may only be used by a net with a "
+                           "pin inside, so the static design never routes through it (pr_window.cc)");
+    specific.add_options()("pr-cells", po::value<std::string>(), "name prefix of the cells inside the -o pr-window");
+    specific.add_options()("pr-reserve", po::value<std::string>(),
+                           "one bel name per line: the wire on each bel's pin is withheld from every net "
+                           "(a window build keeps off the nodes the static design drives into the window)");
+    specific.add_options()("pr-interface", po::value<std::string>(),
+                           "after routing, write the -o pr-window boundary crossings here, one per line: "
+                           "\"<net>\\t<in|out|reentry|reexit>\\t<tile>/<wire>\" (real tile names), what a window-only build routes from");
+    specific.add_options()("clock-tree", po::value<std::string>(),
+                           "global clock insertion delay model: on (default; dies with measured clock delays only), "
+                           "off, or force (an uncalibrated die takes the xc7vx485t's); see clock_tree.cc");
+    specific.add_options()("bram-place", po::value<std::string>(),
+                           "place block RAMs by read-mux group and the rest again around them: on (default; dies with "
+                           "measured clock delays only), off, or force (any die); see bram_place.cc");
+    specific.add_options()("bram-place-nearer", po::value<std::string>(),
+                           "on (default): bram-place keeps the block RAMs where the first placement put them and "
+                           "moves each only to a free site nearer its readers; off: it places them all again");
+    specific.add_options()("timing-opt", po::value<std::string>(),
+                           "after placing, the timing-driven placement optimisation on the critical paths: R[,N] moves a "
+                           "cell up to R tiles, N rounds (default 30); off unless given");
+    specific.add_options()("sweep", po::value<std::string>(),
+                           "on: before packing, remove the flip-flops, LUTs and carry chains whose outputs nothing reads "
+                           "(off by default)");
+    specific.add_options()("sparse-refine", po::value<std::string>(),
+                           "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
+                           "that shortens their nets most (off by default)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
+    specific.add_options()("macro-region", po::value<std::string>(),
+                           "<prefix>:<buffer>[:<rows>][,...]: confine every cell whose name begins with <prefix> to the "
+                           "clock region of the placed regional buffer (BUFHCE/BUFR/BUFIO) <buffer>, not only its clock "
+                           "sinks; with <rows>, cells it does not clock may lie that many tile rows above or below");
     return specific;
 }
 
@@ -107,17 +178,45 @@ void XilinxImpl::init_database(Arch *arch)
     // xc7z007s is a die, while xc7z030sbg485-1's s belongs to the package
     // (sbg485).  Without them xc7z007sclg400-1 parses as die "xc7z007" with
     // package "sclg400" -- neither the die's chipdb nor a real package.
-    std::regex devicere = std::regex("(xc7z007s|xc7z012s|xc7z014s|xc7[azks]\\d+t?|xc7vx\\d+t?)([a-z0-9]*)(?:-([0-9]L?))?");
+    //
+    // The speed grade is the set that prjxray-db part directories actually
+    // use (1, 2, 3, 2L, 1IL, 1Q) and nothing else.  1IL and 1Q are
+    // Spartan-7 grades; the previous pattern ([0-9]L?) rejected them.
+    // The grade selects the chipdb's timing where it is timed per grade.
+    std::regex devicere = std::regex(
+            "(xc7z007s|xc7z012s|xc7z014s|xc7[azks]\\d+t?|xc7vx\\d+t?)"
+            "([a-z0-9]*)(?:-(1IL|1Q|2L|[123]))?");
     if (!std::regex_match(args.device, match, devicere)) {
         log_error("Invalid device %s\n", args.device.c_str());
     }
     std::string die = match[1].str();
-    if (die == "xc7a35t")
-        die = "xc7a50t";
-    // xc7z007s is the xc7z010 die with fewer resources enabled, and has no
-    // chipdb of its own (see prjxray-db/zynq7/mapping/devices.yaml).
-    if (die == "xc7z007s")
-        die = "xc7z010";
+    // Devices that are a bigger device's die and have no chipdb of their own
+    // (prjxray-db <family>/mapping/devices.yaml).  Vivado lists every site of
+    // the die for them and places on any of them, but limits the LUTs,
+    // flip-flops, block RAMs and DSPs to what the device is sold with: its
+    // part properties LUT_ELEMENTS, FLIPFLOPS, BLOCK_RAMS and DSP, which
+    // report_utilization shows as available (Vivado 2026.1).
+    struct SharedDie
+    {
+        const char *device;
+        const char *die;
+        PartLimits limits;
+    };
+    static const SharedDie shared_dies[] = {
+            {"xc7a35t", "xc7a50t", {20800, 41600, 50, 90}},
+            {"xc7z007s", "xc7z010", {14400, 28800, 50, 66}},
+            {"xc7z035", "xc7z045", {171900, 343800, 500, 900}},
+            {"xc7s75", "xc7s100", {48000, 96000, 90, 140}},
+    };
+    for (const auto &shared : shared_dies) {
+        const bool device_is_on_a_shared_die = die == shared.device;
+        if (device_is_on_a_shared_die) {
+            die = shared.die;
+            part_limits = shared.limits;
+            break;
+        }
+    }
+    chipdb_die = die;
     arch->load_chipdb(stringf("xilinx/chipdb-%s.bin", die.c_str()));
     std::string package = match[2].str();
     // A bare die name carries no package, and set_package("") is not the
@@ -125,7 +224,30 @@ void XilinxImpl::init_database(Arch *arch)
     // has to pass a part-form name.
     if (!package.empty())
         arch->set_package(package);
-    arch->set_speed_grade("DEFAULT");
+    // A chipdb timed per speed grade names them as the part does (`1`, `2L`);
+    // one with X-Ray's delays has DEFAULT, X-Ray's grade, and the grades the
+    // generator has a measured factor for: a part of any other grade, or
+    // named without one, takes DEFAULT.
+    std::string speed = match[3].str(), grades;
+    bool graded = false, has_default_grade = false;
+    for (const auto &grade : arch->chip_info->speed_grades) {
+        // As text: interning the grade would shift every later IdString.
+        const std::string name = IdString(grade.name).str(arch);
+        graded |= name == speed;
+        has_default_grade |= name == "DEFAULT";
+        grades += (grades.empty() ? "" : ", ") + name;
+    }
+    const bool falls_back_to_default = has_default_grade && !graded;
+    const bool part_names_no_grade = speed.empty();
+    const bool grade_is_not_in_chipdb = !graded;
+    if (falls_back_to_default)
+        speed = "DEFAULT";
+    else if (part_names_no_grade)
+        log_error("The chipdb is timed per speed grade (%s): name the part with its grade, as %s-1.\n",
+                  grades.c_str(), args.device.c_str());
+    else if (grade_is_not_in_chipdb)
+        log_error("Speed grade %s is not in the chipdb, which has %s.\n", speed.c_str(), grades.c_str());
+    arch->set_speed_grade(speed);
 }
 
 // prjxray names a bel "<site type>_<bel name>"; where the primitive is named
@@ -149,6 +271,9 @@ void XilinxImpl::init(Context *ctx)
 {
     h.init(ctx);
     HimbaechelAPI::init(ctx);
+    for (int i = 0; i < 6; i++)
+        x_orig_port_ids[i] = ctx->id(stringf("X_ORIG_PORT_A%d", i + 1));
+    idelmux_name = ctx->id("IDELMUX");
 
     // Resolve the repeated-name bel types once (the placer looks buckets up per
     // cell); everything else buckets as its own type.
@@ -165,6 +290,36 @@ void XilinxImpl::init(Context *ctx)
         auto extra_data = tile_extra_data(i);
         tile_status.at(i).site_variant.resize(extra_data->sites.ssize());
     }
+    index_fabric_to_io_clock();
+    init_part_resources();
+    init_pr_window();
+    init_pcie_input_delay();
+}
+
+void XilinxImpl::index_fabric_to_io_clock()
+{
+    fabric_to_io_clock.resize(ctx->chip_info->tile_types.ssize());
+    for (int type = 0; type < ctx->chip_info->tile_types.ssize(); type++) {
+        const auto &tile_type = ctx->chip_info->tile_types[type];
+        std::vector<bool> marks(tile_type.pips.ssize());
+        for (int i = 0; i < tile_type.pips.ssize(); i++) {
+            const auto &pip = tile_type.pips[i];
+            const std::string src = IdString(tile_type.wires[pip.src_wire].name).str(ctx);
+            const std::string dst = IdString(tile_type.wires[pip.dst_wire].name).str(ctx);
+            // The DYNCLK pins choose a clock, they do not carry one
+            marks.at(i) = pip.flags == PIP_TILE_ROUTING && src.find("IOI_IMUX") == 0 &&
+                          dst.find("CLK") != std::string::npos && dst.find("DYNCLK") == std::string::npos;
+        }
+        const bool has_some = std::find(marks.begin(), marks.end(), true) != marks.end();
+        if (has_some)
+            fabric_to_io_clock.at(type) = std::move(marks);
+    }
+}
+
+bool XilinxImpl::is_buffered_clock(const NetInfo *net)
+{
+    return net != nullptr && net->driver.cell != nullptr &&
+           net->driver.cell->type.in(id_BUFGCTRL, id_BUFHCE_BUFHCE, id_BUFR_BUFR);
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
@@ -344,11 +499,187 @@ void XilinxImpl::update_bram_bel(BelId bel, CellInfo *cell)
     tts.bts->cells[z] = cell;
 }
 
+// The inputs of the PCIe hard block (PCIE_2_1) enter it through the PCIE_INT_INTERFACE_L/R tiles.  There each
+// input wire IMUX<n> reaches the block's pin OUT<n> in one of two ways:
+//
+//     IMUX<n> -> OUT<n>                 direct: a pseudo pip, no bits (ppips_pcie_int_interface_[lr].db "always")
+//     IMUX<n> -> DELAY<n> -> OUT<n>     through a delay element: one bit, DELAY<n> -> OUT<n> in segbits_pcie_int_*
+//
+// Vivado routes these inputs through the delay.  The direct path is the shortest, so it is the one the router takes,
+// and the data then reaches the block early enough to break its hold time: a PCIe link that comes up, then wedges under
+// traffic (64-bit MSI behind a PCIe switch, regymm/pcie_7x on an xc7k480t).  PCIE_2_1 has no timing data in the chipdb,
+// so no hold check can see it either.  So the direct pip is refused wherever the delayed leg has a bit, and the router
+// has to go through DELAY<n>; the FASM writer emits DELAY<n> -> OUT<n> like any other pip with bits.
+//
+// prjxray-db does not have the bit of every delayed leg (prjxray #89: kintex7 L n = 19-31 and 40-47, R n = 26-31 and
+// 40-47).  Such a pip is already refused as PIP_CFG_NO_BITS, so the direct pip of that input stays usable, the input
+// is routed without the delay, and report_pcie_input_delay names it after routing.
+void XilinxImpl::init_pcie_input_delay()
+{
+    pcie_imux_marks.clear();
+    const auto &options = ctx->args.options;
+    const bool option_is_given = options.count("pcie-input-delay");
+    if (option_is_given) {
+        const std::string value = options.at("pcie-input-delay").as<std::string>();
+        const bool is_switched_off = value == "0" || value == "off";
+        if (is_switched_off)
+            return;
+    }
+    const auto &tile_types = ctx->chip_info->tile_types;
+    pcie_imux_marks.resize(tile_types.ssize());
+    for (int t = 0; t < tile_types.ssize(); t++) {
+        const auto &tt = tile_types[t];
+        const bool is_pcie_int_tile = boost::starts_with(IdString(tt.type_name).str(ctx), "PCIE_INT_INTERFACE");
+        if (!is_pcie_int_tile)
+            continue;
+        auto wire_name = [&](int32_t wire) { return IdString(tt.wires[wire].name).str(ctx); };
+        auto has = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
+        auto is_tile_routing = [&](const PipDataPOD &pd) { return pd.flags == unsigned(PIP_TILE_ROUTING); };
+        auto has_bits = [&](const PipDataPOD &pd) {
+            const auto &ed = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+            return !(uint32_t(ed.pip_config) & PIP_CFG_NO_BITS);
+        };
+        // The OUT<n> wires whose delayed leg DELAY<n> -> OUT<n> has a bit
+        pool<int32_t> delayable_outs;
+        auto &marks = pcie_imux_marks.at(t);
+        marks.assign(tt.pips.ssize(), PCIE_PIP_OTHER);
+        for (int i = 0; i < tt.pips.ssize(); i++) {
+            const auto &pd = tt.pips[i];
+            const std::string src = wire_name(pd.src_wire), dst = wire_name(pd.dst_wire);
+            const bool is_delay_leg = is_tile_routing(pd) && has(src, "_DELAY") && has(dst, "_OUT");
+            if (!is_delay_leg)
+                continue;
+            marks.at(i) = PCIE_DELAY_LEG;
+            const bool can_be_programmed = has_bits(pd);
+            if (can_be_programmed)
+                delayable_outs.insert(pd.dst_wire);
+        }
+        for (int i = 0; i < tt.pips.ssize(); i++) {
+            const auto &pd = tt.pips[i];
+            const std::string src = wire_name(pd.src_wire), dst = wire_name(pd.dst_wire);
+            const bool is_direct = is_tile_routing(pd) && has(src, "_IMUX") && !has(src, "_DELAY") &&
+                                   !has(src, "_OUT") && has(dst, "_OUT");
+            if (!is_direct)
+                continue;
+            marks.at(i) = delayable_outs.count(pd.dst_wire) ? PCIE_DIRECT_DELAYABLE : PCIE_DIRECT_UNDELAYABLE;
+        }
+    }
+}
+
+// Which direct pips stay open after all, once the PCIe block has its bel.  The receive side of the PIPE (PIPERX*) runs
+// at up to 250 MHz, and Vivado brings all of it in directly: the delay would take the setup of its slowest inputs.  A
+// design without a PCIe block has nothing to delay, and a pip less would only move its routes.
+void XilinxImpl::choose_pcie_delayed_inputs()
+{
+    pcie_direct_pips.clear();
+    const bool is_switched_off = pcie_imux_marks.empty();
+    if (is_switched_off)
+        return;
+    bool has_pcie_block = false;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_pcie_block = ci->type == id_PCIE_2_1_PCIE_2_1 && ci->bel != BelId();
+        if (!is_pcie_block)
+            continue;
+        has_pcie_block = true;
+        for (auto &port : ci->ports) {
+            const bool is_pipe_rx = boost::starts_with(port.first.str(ctx), "PIPERX");
+            if (!is_pipe_rx)
+                continue;
+            for (IdString pin : ctx->getBelPinsForCellPin(ci, port.first)) {
+                // From the pin of the bel back to the PCIE_INT_INTERFACE tile: one way in, a few wires long
+                WireId wire = ctx->getBelPinWire(ci->bel, pin);
+                for (int depth = 0; depth < 4 && wire != WireId(); depth++) {
+                    WireId source;
+                    for (PipId pip : ctx->getPipsUphill(wire)) {
+                        const uint8_t mark = pcie_imux_mark(pip);
+                        const bool is_direct = mark == PCIE_DIRECT_DELAYABLE;
+                        const bool is_inside_the_site = mark == PCIE_PIP_OTHER;
+                        if (is_direct)
+                            pcie_direct_pips.insert(pip);
+                        if (is_inside_the_site)
+                            source = ctx->getPipSrcWire(pip);
+                    }
+                    wire = source;
+                }
+            }
+        }
+    }
+    const bool has_nothing_to_delay = !has_pcie_block;
+    if (has_nothing_to_delay)
+        pcie_imux_marks.clear();
+}
+
+// After routing: how many PCIE_2_1 inputs went through the input delay, and which could not.  An input tied to a
+// constant has no hold time to meet, so it is only counted.
+void XilinxImpl::report_pcie_input_delay() const
+{
+    const bool has_no_marks = pcie_imux_marks.empty();
+    if (has_no_marks)
+        return;
+    const IdString gnd_net = ctx->id("$PACKER_GND_NET"), vcc_net = ctx->id("$PACKER_VCC_NET");
+    int delayed = 0, constant_undelayed = 0;
+    std::vector<std::string> undelayed, delay_skipped;
+    for (auto &net : ctx->nets) {
+        const bool is_constant = net.first == gnd_net || net.first == vcc_net;
+        for (auto &w : net.second->wires) {
+            PipId pip = w.second.pip;
+            const bool is_the_source = pip == PipId();
+            if (is_the_source)
+                continue;
+            uint8_t mark = pcie_imux_mark(pip);
+            const bool leaves_the_delay_out = pcie_skips_the_delay(pip);
+            const bool takes_the_delay = mark == PCIE_DELAY_LEG;
+            const bool has_no_delay_bit = mark == PCIE_DIRECT_UNDELAYABLE;
+            if (takes_the_delay)
+                delayed++;
+            else if (has_no_delay_bit && is_constant)
+                constant_undelayed++;
+            else if (has_no_delay_bit)
+                undelayed.push_back(
+                        stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
+            else if (leaves_the_delay_out)
+                delay_skipped.push_back(
+                        stringf("%s (%s)", ctx->nameOf(net.second.get()), ctx->nameOfWire(ctx->getPipDstWire(pip))));
+        }
+    }
+    const bool nothing_to_report =
+            delayed == 0 && constant_undelayed == 0 && undelayed.empty() && delay_skipped.empty();
+    if (nothing_to_report)
+        return;
+    log_info("PCIE_2_1: %d inputs routed through the PCIE_INT_INTERFACE input delay, %d constant inputs without it.\n",
+             delayed, constant_undelayed);
+    const bool some_skip_the_delay = !delay_skipped.empty();
+    if (some_skip_the_delay) {
+        // Only a route bound without the router's pip check gets here.
+        std::sort(delay_skipped.begin(), delay_skipped.end());
+        log_warning("PCIE_2_1: %d inputs routed without the input delay although it can be programmed for them:\n",
+                    int(delay_skipped.size()));
+        for (auto &u : delay_skipped)
+            log_warning("    %s\n", u.c_str());
+    }
+    const bool none_lacks_the_bit = undelayed.empty();
+    if (none_lacks_the_bit)
+        return;
+    std::sort(undelayed.begin(), undelayed.end());
+    log_warning("PCIE_2_1: %d inputs routed without the input delay, because prjxray-db has no bit for their "
+                "DELAY -> OUT pip (prjxray #89); their hold margin must come from the design:\n",
+                int(undelayed.size()));
+    for (auto &u : undelayed)
+        log_warning("    %s\n", u.c_str());
+}
+
 bool XilinxImpl::is_pip_unavail(PipId pip) const
 {
     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
     const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
     unsigned pip_type = pip_data.flags;
+
+    // A PCIE_2_1 input whose delayed leg can be programmed takes it (init_pcie_input_delay), but for the PIPE's
+    // (choose_pcie_delayed_inputs).
+    const bool must_take_the_delay = pcie_skips_the_delay(pip);
+    if (must_take_the_delay)
+        return true;
 
     // The regional-clock (BUFR) datapath is a BUFFER, not routing.
     //
@@ -411,6 +742,20 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
                 }
             }
             if (!has_bound_bufgctrl)
+                return true;
+            // Never route THROUGH a BUFGCTRL (its I0/I1 -> O pseudo pip). A bound BUFGCTRL's nets end at
+            // I0/I1 and start at O, so they never need it; an unbound slot in a tile that has a bound
+            // BUFGCTRL passes the tile check above, but the FASM writer's per-slot phantom-BUFGCTRL guard
+            // drops that slot's IN_USE/ZINV_CE0/ZINV_S0, so the route-through comes out as a buffer that
+            // passes nothing: the net is a constant on hardware (seen as stuck register bits behind a
+            // data net that took the global clock spine).
+            IdString dst = IdString(tile_data.wires[pip_data.dst_wire].name);
+            IdString src = IdString(tile_data.wires[pip_data.src_wire].name);
+            const std::string &ds = dst.str(ctx), &ss = src.str(ctx);
+            bool through_bufgctrl = boost::starts_with(ds, "CLK_BUFG_BUFGCTRL") && boost::ends_with(ds, "_O") &&
+                                    boost::starts_with(ss, "CLK_BUFG_BUFGCTRL") &&
+                                    (boost::ends_with(ss, "_I0") || boost::ends_with(ss, "_I1"));
+            if (through_bufgctrl)
                 return true;
         }
     }
@@ -481,6 +826,21 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;
+        // Never route THROUGH a BUFR site (its I -> O site pip).  A placed BUFR's nets end
+        // at I and start at O, so they never need it, and the FASM writer configures a
+        // BUFR from its cell only: an unbound site crossed as routing gets no IN_USE and
+        // passes nothing on hardware. The BUFR-datapath guard above holds only while the
+        // design has no BUFR; with one anywhere, a pad -> BUFG clock was routed through an
+        // unused BUFR next to its pad (examples/cmoda7-bufr-bufg).
+        const bool crosses_bufr_site = extra_data.bel_name == ID_BUFR;
+        if (crosses_bufr_site)
+            return true;
+        // An ILOGIC gives its input to the fabric, delayed or not, by a pip of the tile, and that pip carries the bits
+        // (IDELMUXE3, ZINV_D). The way through the site is the same wires with no bits: a delayed input came out
+        // without its delay. The chipdb has no such way in an HR ILOGIC, whose mux is IDELMUXE3.
+        const bool crosses_idelmux = extra_data.bel_name == idelmux_name.index;
+        if (crosses_idelmux)
+            return true;
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {
@@ -534,7 +894,10 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
 // column an MMCM sits in decides whether the GT's clocks can reach it at all.
 // The sites Vivado chooses are the ones known to work; this is how a design
 // says "put it there".
-void XilinxImpl::apply_loc_constraints()
+//
+// With only_types, just the cells of those types: the packer applies the
+// clocking cells' LOCs before it places their neighbours from them.
+void XilinxImpl::apply_loc_constraints(const pool<IdString> &only_types)
 {
     dict<std::pair<IdString, IdString>, BelId> by_site_and_type;
     dict<IdString, int> site_seen;
@@ -564,6 +927,9 @@ void XilinxImpl::apply_loc_constraints()
         auto loc = ci->attrs.find(id_LOC);
         if (loc == ci->attrs.end())
             continue;
+        const bool type_is_left_for_later = !only_types.empty() && !only_types.count(ci->type);
+        if (type_is_left_for_later)
+            continue;
         // A pad's LOC is a PACKAGE_PIN, not a site, and pack_io resolves it
         // against the package rather than the tile grid.  That one belongs to
         // pack_io; this pass is for everything else.
@@ -591,9 +957,23 @@ void XilinxImpl::apply_loc_constraints()
     }
 
     for (auto &w : wanted) {
-        bool bound_to_wrong_bel = w.first->bel != BelId() && w.first->bel != w.second;
-        if (bound_to_wrong_bel)
+        const bool bound_to_wrong_bel = w.first->bel != BelId() && w.first->bel != w.second;
+        if (bound_to_wrong_bel) {
+            // pack_gt binds a transceiver to the site its pads are hardwired
+            // to. A LOC that names a different site used to win silently, and
+            // the bitstream then configured that other channel while the pads
+            // stayed on the first. The pads cannot be rerouted, so this is an
+            // error rather than a move.
+            const bool is_gt_channel = w.first->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL);
+            const bool is_gt_common = w.first->type.in(id_GTPE2_COMMON, id_GTXE2_COMMON);
+            const bool gt_placed_from_its_pads = is_gt_channel || is_gt_common;
+            if (gt_placed_from_its_pads)
+                log_error("cell '%s' of type '%s' is constrained to site '%s', but its pads place it at '%s'\n",
+                          ctx->nameOf(w.first), w.first->type.c_str(ctx),
+                          get_site_name(get_bel_site(w.second)).c_str(ctx),
+                          get_site_name(get_bel_site(w.first->bel)).c_str(ctx));
             ctx->unbindBel(w.first->bel);
+        }
     }
     // A wanted bel can still be occupied by a cell nobody constrained, because
     // packing put it there before any of this ran.  A LOC is a requirement,
@@ -625,8 +1005,398 @@ void XilinxImpl::apply_loc_constraints()
         log_info("Placed %d cell(s) from LOC constraints.\n", placed);
 }
 
+// A BEL attribute ((* BEL = "..." *), or set_property BEL) may name a bel the
+// way nextpnr writes NEXTPNR_BEL into the routed JSON, "<site>/<bel>"
+// (SLICE_X162Y173/A5FF, IOB_X1Y177/IOB33S.PAD), or by its himbaechel name,
+// "<tile>/<site>.<bel>" (X250Y5/SLICE_X0Y0.BFF). The packer and the placers
+// look a bel up by the himbaechel name only, so the NEXTPNR_BEL form used to
+// stop the run with "No Bel named". This returns the himbaechel name of a
+// name in the NEXTPNR_BEL form, and any other name as it is. A tile name has
+// no prefix (X<x>Y<y>), so a first part with "_X<x>Y<y>" is a site; the bel
+// part may have dots of its own. Names are compared as strings: this interns
+// no id.
+std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name) const
+{
+    const size_t slash = name.find('/');
+    const bool name_has_one_slash = slash != std::string::npos && name.find('/', slash + 1) == std::string::npos;
+    if (!name_has_one_slash)
+        return name;
+    const std::string site_part = name.substr(0, slash);
+    const std::string bel_part = name.substr(slash + 1);
+    const size_t xpos = site_part.rfind("_X");
+    const size_t ypos = xpos == std::string::npos ? std::string::npos : site_part.find('Y', xpos);
+    const bool site_part_has_coordinates = xpos != std::string::npos && xpos > 0 && ypos != std::string::npos &&
+                                           ypos > xpos + 2 && ypos + 1 < site_part.size();
+    const bool name_is_site_form = !bel_part.empty() && site_part_has_coordinates;
+    if (!name_is_site_form)
+        return name;
+    const std::string x_digits = site_part.substr(xpos + 2, ypos - xpos - 2);
+    const std::string y_digits = site_part.substr(ypos + 1);
+    // Compared with '0'..'9' rather than isdigit(), which takes a negative char (a byte over 0x7f) as undefined.
+    auto all_digits = [](const std::string &s) {
+        return !s.empty() && s.size() <= 6 &&
+               std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
+    const bool coordinates_are_numbers = all_digits(x_digits) && all_digits(y_digits);
+    if (!coordinates_are_numbers)
+        return name;
+    const std::string prefix = site_part.substr(0, xpos);
+    const int site_x = std::stoi(x_digits);
+    const int site_y = std::stoi(y_digits);
+    SiteIndex site(-1, -1);
+    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize() && site.tile < 0; tile++) {
+        const auto &sites = tile_extra_data(tile)->sites;
+        for (int s = 0; s < sites.ssize(); s++) {
+            const bool same_coordinates = sites[s].site_x == site_x && sites[s].site_y == site_y;
+            const bool same_site = same_coordinates && IdString(sites[s].name_prefix).str(ctx) == prefix;
+            if (same_site) {
+                site = SiteIndex(tile, s);
+                break;
+            }
+        }
+    }
+    const bool device_has_no_such_site = site.tile < 0;
+    if (device_has_no_such_site)
+        log_error("cell '%s' has BEL '%s', but this device has no site '%s'\n", ctx->nameOf(ci), name.c_str(),
+                  site_part.c_str());
+    BelId bel;
+    const auto &tile_data = chip_tile_info(ctx->chip_info, site.tile);
+    for (int32_t i = 0; i < tile_data.bels.ssize(); i++) {
+        const BelId candidate(site.tile, i);
+        const bool bel_is_in_the_site = BelSiteKey::unpack(tile_data.bels[i].site).site == site.site;
+        const bool bel_has_the_name = bel_is_in_the_site && bel_name_in_site(candidate).str(ctx) == bel_part;
+        if (bel_has_the_name) {
+            bel = candidate;
+            break;
+        }
+    }
+    const bool site_has_no_such_bel = bel == BelId();
+    if (site_has_no_such_bel)
+        log_error("cell '%s' has BEL '%s', but site '%s' has no bel '%s'\n", ctx->nameOf(ci), name.c_str(),
+                  site_part.c_str(), bel_part.c_str());
+    return ctx->getBelName(bel).str(ctx);
+}
+
+// Rewrite each BEL attribute into the himbaechel name before anything reads
+// it, and record it for check_user_bels() after placement.
+void XilinxImpl::resolve_user_bels()
+{
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        auto attr = ci->attrs.find(id_BEL);
+        const bool cell_has_no_bel_attribute = attr == ci->attrs.end();
+        if (cell_has_no_bel_attribute)
+            continue;
+        const std::string name = attr->second.as_string();
+        const std::string bel_name = bel_name_from_site_form(ci, name);
+        const bool name_was_site_form = bel_name != name;
+        if (name_was_site_form)
+            attr->second = bel_name;
+        user_bels[ci->name] = std::make_pair(name, bel_name);
+    }
+}
+
+// A BEL attribute is a requirement: a cell the placement left elsewhere (a
+// member of a cluster the placer moved, say), or one the packer replaced and
+// did not carry the BEL over, used to be accepted in silence. Checked once
+// placement is final.
+void XilinxImpl::check_user_bels() const
+{
+    for (const auto &entry : user_bels) {
+        auto found = ctx->cells.find(entry.first);
+        const bool packer_replaced_the_cell = found == ctx->cells.end();
+        if (packer_replaced_the_cell)
+            log_error("cell '%s' has BEL '%s', but packing replaced the cell and does not keep its BEL\n",
+                      entry.first.c_str(ctx), entry.second.first.c_str());
+        const CellInfo *ci = found->second.get();
+        const bool cell_is_placed = ci->bel != BelId();
+        const std::string placed_at = cell_is_placed ? ctx->getBelName(ci->bel).str(ctx) : std::string();
+        const bool cell_is_where_its_bel_says = placed_at == entry.second.second;
+        if (cell_is_where_its_bel_says)
+            continue;
+        const SiteIndex site = cell_is_placed ? get_bel_site(ci->bel) : SiteIndex();
+        const bool placed_in_a_site =
+                cell_is_placed && site.site >= 0 && site.site < tile_extra_data(site.tile)->sites.ssize();
+        const std::string shown = placed_in_a_site ? get_site_bel_name(ci->bel).str(ctx)
+                                  : cell_is_placed ? placed_at
+                                                   : std::string("no bel");
+        log_error("cell '%s' has BEL '%s', but the placement put it at '%s'\n", ctx->nameOf(ci),
+                  entry.second.first.c_str(), shown.c_str());
+    }
+}
+
+// -o preplaced=<file>: one line per cell, "<cell name>\t<bel name>", as
+// scripts/routing_dump.py writes from a reference build's --write JSON.
+// Applied after packing, so the packer's own cells (split LUTs, constant
+// LUTs, feed-throughs) are pinned along with the netlist's; the placer's
+// constraint pass binds them as a set.  A cell the file names that this
+// design lacks is noted and skipped.
+void XilinxImpl::apply_preplaced(bool verbose)
+{
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("preplaced"))
+        return;
+    std::string path = args.options.at("preplaced").as<std::string>();
+    std::ifstream in(path);
+    if (!in)
+        log_error("cannot read preplaced file '%s'\n", path.c_str());
+    int pinned = 0, missing = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        auto tab = line.find('\t');
+        const bool line_has_no_tab = (tab == std::string::npos);
+        if (line_has_no_tab)
+            continue;
+        auto it = ctx->cells.find(ctx->id(line.substr(0, tab)));
+        const bool this_design_has_no_such_cell = (it == ctx->cells.end());
+        if (this_design_has_no_such_cell) {
+            const bool note_this_missing_cell = verbose && missing < 40;
+            if (note_this_missing_cell)
+                log_info("Pre-placed: no cell '%s' in this design\n", line.substr(0, tab).c_str());
+            missing++;
+            continue;
+        }
+        // A routed JSON names a site's bel "<site>/<bel>" (NEXTPNR_BEL, which
+        // routing_dump.py copies): it is a BEL attribute like any other, resolved
+        // and checked after placement.
+        const std::string reference_bel = line.substr(tab + 1);
+        const std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel);
+        it->second->attrs[ctx->id("BEL")] = bel_name;
+        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
+        pinned++;
+        // The pinned cells' tiles are theirs alone: a new cell placed beside
+        // them would need site routing (bypass pins, output muxes) the
+        // reference routes may already lock, and the router cannot rip those up.
+        BelId bel = ctx->getBelByNameStr(bel_name);
+        const bool bel_name_resolved = (bel != BelId());
+        if (bel_name_resolved)
+            frozen_tiles.insert(bel.tile);
+    }
+    if (verbose)
+        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design; %d tile(s) closed to other cells.\n",
+                 pinned, missing, int(frozen_tiles.size()));
+}
+
+// -o holdbufs=<file>: one line per port a hold-fix feedthrough buffer of the
+// reference build feeds, "<cell>\t<input net>\t<output net>\t<sink cell>\t<sink port>"
+// (scripts/routing_dump.py writes it).  Each buffer is re-created here, before
+// placement, exactly as fixup_hold() makes them, and a buffer named again by a
+// later line takes that port too, as the hold-fix moved the ports sharing a
+// wire with the violating sink onto one buffer.  A buffer fed by another
+// buffer's output (a later pass buffered the first again) waits for that
+// one, whatever the file's order, and the first is made without a port of
+// its own when the second is all it feeds.  So the
+// reference's bels and routes name only cells and nets this design has, and
+// the hold-fix then finds nothing to do on the replayed part.
+void XilinxImpl::apply_holdbufs()
+{
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("holdbufs"))
+        return;
+    std::string path = args.options.at("holdbufs").as<std::string>();
+    std::ifstream in(path);
+    if (!in)
+        log_error("cannot read holdbufs file '%s'\n", path.c_str());
+    std::vector<std::vector<std::string>> records;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        boost::split(f, line, boost::is_any_of("\t"));
+        const bool record_is_well_formed = (f.size() == 5);
+        if (record_is_well_formed)
+            records.push_back(f);
+    }
+    int made = 0, joined = 0, skipped = 0;
+    pool<IdString> buffers_of_the_file;
+    for (const auto &f : records)
+        buffers_of_the_file.insert(ctx->id(f[0]));
+    auto make_buffer = [&](IdString buf_name, NetInfo *net, IdString out_net) {
+        NetInfo *buf_out = ctx->createNet(out_net);
+        CellInfo *buf = ctx->createCell(buf_name, id_SLICE_LUTX);
+        buf->addInput(id_A1);
+        buf->addOutput(id_O6);
+        buf->params[id_INIT] = Property(2, 2);
+        buf->attrs[id_X_ORIG_TYPE] = std::string("LUT1");
+        buf->attrs[ctx->id("X_ORIG_PORT_A1")] = std::string("I0");
+        buf->attrs[ctx->id("X_ORIG_PORT_O6")] = std::string("O");
+        buf->connectPort(id_A1, net);
+        buf->connectPort(id_O6, buf_out);
+        made++;
+        return buf_out;
+    };
+    // A record whose input net is not there yet may name another buffer's output: keep going round while a
+    // round makes progress, and skip what is left.
+    std::vector<bool> done(records.size(), false);
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (size_t i = 0; i < records.size(); i++) {
+            const bool record_is_done = done[i];
+            if (record_is_done)
+                continue;
+            const std::vector<std::string> &f = records[i];
+            IdString buf_name = ctx->id(f[0]), in_net = ctx->id(f[1]), out_net = ctx->id(f[2]),
+                     sink_name = ctx->id(f[3]), sink_port = ctx->id(f[4]);
+            const bool input_net_is_not_there_yet = ctx->nets.count(in_net) == 0;
+            if (input_net_is_not_there_yet)
+                continue;
+            done[i] = true;
+            CellInfo *buf = ctx->cells.count(buf_name) ? ctx->cells.at(buf_name).get() : nullptr;
+            NetInfo *buf_out = ctx->nets.count(out_net) ? ctx->nets.at(out_net).get() : nullptr;
+            NetInfo *net = ctx->nets.at(in_net).get();
+            const bool buffer_is_from_an_earlier_line = buf != nullptr && buf_out != nullptr &&
+                                                        buf->getPort(id_A1) == net && buf->getPort(id_O6) == buf_out;
+            const bool buffer_is_taken_by_something_else =
+                    !buffer_is_from_an_earlier_line && (buf != nullptr || buf_out != nullptr);
+            // The sink is a buffer this file makes later, on this one's output: that one connects its own input
+            // when it is made, so this one only has to exist.
+            const bool sink_is_a_buffer_of_the_file = buffers_of_the_file.count(sink_name) != 0;
+            const bool buffer_can_be_the_sink = sink_is_a_buffer_of_the_file && !buffer_is_taken_by_something_else;
+            if (buffer_can_be_the_sink) {
+                const bool buffer_is_still_to_make = !buffer_is_from_an_earlier_line;
+                if (buffer_is_still_to_make)
+                    make_buffer(buf_name, net, out_net);
+                progress = true;
+                continue;
+            }
+            const bool sink_exists = ctx->cells.count(sink_name) != 0;
+            const bool buffer_is_not_as_in_the_reference = !sink_exists || buffer_is_taken_by_something_else;
+            if (buffer_is_not_as_in_the_reference) {
+                log_info("holdbufs: %s skipped (net %s, sink %s: not as in the reference)\n", f[0].c_str(),
+                         f[1].c_str(), f[3].c_str());
+                skipped++;
+                continue;
+            }
+            CellInfo *sink = ctx->cells.at(sink_name).get();
+            // The port is on the input net, or on a net further up a chain of the file's buffers (a later pass
+            // buffered the first buffer again, and the reference lists the port on the last one only).
+            NetInfo *port_net = sink->getPort(sink_port);
+            NetInfo *up = net;
+            bool port_is_up_the_chain = false;
+            while (up != nullptr && !port_is_up_the_chain) {
+                port_is_up_the_chain = (port_net == up);
+                CellInfo *drv = up->driver.cell;
+                const bool driven_by_a_buffer_of_the_file = drv != nullptr && buffers_of_the_file.count(drv->name) != 0;
+                up = driven_by_a_buffer_of_the_file ? drv->getPort(id_A1) : nullptr;
+            }
+            const bool sink_port_is_not_on_that_net = !port_is_up_the_chain;
+            if (sink_port_is_not_on_that_net) {
+                log_info("holdbufs: %s skipped (%s.%s is not on %s)\n", f[0].c_str(), f[3].c_str(), f[4].c_str(),
+                         f[1].c_str());
+                skipped++;
+                continue;
+            }
+            const bool buffer_is_already_made = buffer_is_from_an_earlier_line;
+            if (buffer_is_already_made)
+                joined++;
+            else
+                buf_out = make_buffer(buf_name, net, out_net);
+            sink->disconnectPort(sink_port);
+            sink->connectPort(sink_port, buf_out);
+            progress = true;
+        }
+    }
+    for (size_t i = 0; i < records.size(); i++) {
+        const bool record_is_done = done[i];
+        if (record_is_done)
+            continue;
+        log_info("holdbufs: %s skipped (net %s is not in this design)\n", records[i][0].c_str(),
+                 records[i][1].c_str());
+        skipped++;
+    }
+    log_info("Hold buffers: %d re-created from the reference, %d further port(s) moved onto them, %d skipped.\n", made,
+             joined, skipped);
+    const bool some_buffer_was_re_created = made != 0;
+    if (some_buffer_was_re_created) {
+        ctx->assignArchInfo();
+        assign_cell_tags();
+    }
+}
+// With -o prerouted, the logic and block-RAM tiles a reference route passes
+// through are closed to new cells as well: a route-through LUT, or a block
+// RAM's address cascade used as a way in to the block RAM below, is a site
+// resource a new cell there would need.
+void XilinxImpl::close_routed_tiles()
+{
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("prerouted"))
+        return;
+    std::ifstream in(args.options.at("prerouted").as<std::string>());
+    std::string line;
+    int closed = 0;
+    while (std::getline(in, line)) {
+        auto tab = line.find('\t');
+        const bool line_has_no_tab = (tab == std::string::npos);
+        if (line_has_no_tab)
+            continue;
+        size_t pos = tab + 1;
+        while (pos < line.size()) {
+            size_t semi = line.find(';', pos);
+            const bool no_more_separators = (semi == std::string::npos);
+            if (no_more_separators)
+                semi = line.size();
+            // a wire is "<tile>/<name>", a pip "<tile>/<dst>/<src>", a strength a number: only wires wanted
+            std::string tok = line.substr(pos, semi - pos);
+            pos = semi + 1;
+            const bool token_is_not_a_wire = tok.empty() || std::count(tok.begin(), tok.end(), '/') != 1;
+            if (token_is_not_a_wire)
+                continue;
+            WireId w = ctx->getWireByName(IdStringList::parse(ctx, tok));
+            const bool wire_name_did_not_resolve = (w == WireId() || w.tile < 0);
+            if (wire_name_did_not_resolve)
+                continue;
+            auto close = [&](int tile) {
+                const bool tile_is_out_of_range = tile < 0 || tile >= ctx->chip_info->width * ctx->chip_info->height;
+                if (tile_is_out_of_range)
+                    return;
+                BelId probe;
+                probe.tile = tile;
+                probe.index = 0;
+                const bool tile_holds_cells_and_is_not_closed_yet =
+                        (is_logic_tile(probe) || is_bram_tile(probe)) && frozen_tiles.count(tile) == 0;
+                if (tile_holds_cells_and_is_not_closed_yet) {
+                    frozen_tiles.insert(tile);
+                    closed++;
+                }
+            };
+            close(w.tile);
+            // An interconnect tile's pin-feeding wires (bypass, fan-out, input
+            // muxes, control) belong to the site tiles beside it: a locked one
+            // -- a bounce through BYP_ALT7 -- can be the only way into a pin
+            // (DX) a new cell there would need.
+            std::string wn = tok.substr(tok.find('/') + 1);
+            const bool wire_feeds_a_site_pin = wn.rfind("BYP", 0) == 0 || wn.rfind("FAN", 0) == 0 ||
+                                               wn.rfind("IMUX", 0) == 0 || wn.rfind("CTRL", 0) == 0 ||
+                                               wn.rfind("GFAN", 0) == 0;
+            if (wire_feeds_a_site_pin) {
+                int x, y;
+                tile_xy(ctx->chip_info, w.tile, x, y);
+                const bool tile_has_a_neighbour_to_the_left = (x > 0);
+                if (tile_has_a_neighbour_to_the_left)
+                    close(tile_by_xy(ctx->chip_info, x - 1, y));
+                const bool tile_has_a_neighbour_to_the_right = (x + 1 < ctx->chip_info->width);
+                if (tile_has_a_neighbour_to_the_right)
+                    close(tile_by_xy(ctx->chip_info, x + 1, y));
+            }
+        }
+    }
+    const bool some_tiles_were_closed = closed != 0;
+    if (some_tiles_were_closed)
+        log_info("Pre-routed: %d more tile(s) closed to new cells, a reference route passes through them.\n", closed);
+}
+
 void XilinxImpl::prePlace()
 {
+    // set_clock_groups, set_false_path: here, not in pack(), because a cell has its timing class (which ports are a
+    // register's, and their clock) only once assignArchInfo() has run after packing
+    apply_clock_exceptions();
+    // After apply_holdbufs(): its buffers are LUT cells too.
+    apply_holdbufs();
+    check_part_limits();
+    apply_preplaced();
+    close_routed_tiles();
+    pr_window_constrain_cells();
+    init_output_mux_delays(); // before the delay matrix, which leaves them out of its figures
     // Before placement, so the measured table reaches the placer (through
     // predictDelay and criticality) as well as the router's A* guidance.  On by
     // default: the measured matrix converges the router (rocket goes from 672
@@ -645,8 +1415,13 @@ void XilinxImpl::prePlace()
         build_delay_matrix();
     }
     apply_loc_constraints();
+    init_clock_tree();
     assign_cell_tags();
     index_control_sets();
+    // Before placement, for getClusterOffset(): the runs of CARRY4s a carry chain can take
+    const bool chains_in_both_slices = carry_chains_in_both_slices();
+    if (chains_in_both_slices)
+        index_carry4_runs();
     cell_tags_set = true;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
@@ -657,8 +1432,34 @@ void XilinxImpl::prePlace()
 
 void XilinxImpl::postPlace()
 {
+    // "-o timing-opt=R[,N]": the timing-driven placement optimisation of common/place/timing_opt.cc (upstream; the iCE40 flow
+    // runs it behind --opt-timing) on the LUTs and flops of the critical paths, moving a cell up to R tiles, N rounds (default
+    // 30), with the measured delay matrix giving its estimates.  Off unless asked for, until it is measured on xc7
+    // (docs/physopt-pass-proposal.md in the tools repository).
+    replace_around_brams();
+    const bool timing_opt_asked = ctx->args.options.count("timing-opt");
+    if (timing_opt_asked) {
+        std::string v = ctx->args.options.at("timing-opt").as<std::string>();
+        TimingOptCfg cfg(ctx);
+        cfg.cellTypes.insert(id_SLICE_LUTX);
+        cfg.cellTypes.insert(id_SLICE_FFX);
+        cfg.radius = std::max(1, std::atoi(v.c_str()));
+        auto comma = v.find(',');
+        const bool has_iterations = comma != std::string::npos;
+        if (has_iterations)
+            cfg.iterations = std::max(1, std::atoi(v.c_str() + comma + 1));
+        log_info("timing-opt: radius %d tiles, %d rounds\n", cfg.radius, cfg.iterations);
+        {
+            ContextUnlocked unlocked(ctx);
+            timing_opt(ctx, cfg);
+        }
+    }
+    refine_sparse_bels();
+    replicate_merged_ffs();
     fixup_placement();
     ctx->assignArchInfo();
+    check_user_bels();
+    place_metrics(); // -o place-metrics: measures, changes nothing
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)
@@ -674,7 +1475,15 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
-    cfg.beta = 0.5;
+    // command.cc stores the generic HeAP default when --placer-heap-beta is
+    // absent, as the text std::to_string(0.9), so the setting is always
+    // present.  This arch wants 0.5 in that case.  Any other value came from
+    // the user and is kept.  An explicit 0.9 is the same text and gets 0.5
+    // as well.
+    const std::string beta_text = ctx->setting<std::string>("placerHeap/beta");
+    const bool beta_is_generic_default = beta_text == std::to_string(0.9);
+    if (beta_is_generic_default)
+        cfg.beta = 0.5;
     cfg.placeAllAtOnce = true;
     cfg.get_cell_legalisation_weight = [this](Context *, CellInfo *ci) {
         if (ci->type != id_SLICE_LUTX)
@@ -704,25 +1513,12 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
+    cfg.wantedMoves = true;
 
     cfg.glbBufTypes.insert(id_PSEUDO_GND);
     cfg.glbBufTypes.insert(id_PSEUDO_VCC);
     cfg.glbBufTypes.insert(id_BUFGCTRL);
     cfg.glbBufTypes.insert(id_BUFG_BUFG);
-
-    cfg.timing_c = 500;
-    cfg.timing_mx = 25;
-    cfg.timing_my = 50;
-
-    cfg.predict_delay = [](Context *ctx, const PlacerStaticCfg &cfg, Loc src_loc, IdString src_pin, Loc dst_loc,
-                           IdString dst_pin) -> delay_t {
-        if (dst_pin == id_CIN && src_pin == id_CO3)
-            return 0;
-        // TODO: improve sophistication here based on old nextpnr-xilinx code
-        int dist_x = std::abs(dst_loc.x - src_loc.x), dist_y = std::abs(dst_loc.y - src_loc.y);
-        return 500 + 12 * (2 * std::max(dist_y - 6, 0) + 4 * std::min(dist_y, 6) + std::max(dist_x - 12, 0) +
-                           2 * std::min(dist_x, 12));
-    };
 
     {
         cfg.cell_groups.emplace_back();
@@ -801,6 +1597,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 
 void XilinxImpl::preRoute()
 {
+    choose_pcie_delayed_inputs();
     if (!cell_tags_set) {
         // We loaded a pre-placed design. Need to set tags and update bel-cell map
         assign_cell_tags();
@@ -818,22 +1615,467 @@ void XilinxImpl::preRoute()
         }
     }
     find_source_sink_locs();
+    pr_window_reserve();
+    pr_window_index_nets();
+    if (prw_active) {
+        // the window's net-class rules are in checkPipAvailForNet, which router1 does not ask
+        std::string router = str_or_default(ctx->settings, ctx->id("router"), "default");
+        if (router == "default")
+            router = getDefaultRouter();
+        if (router != "router2")
+            log_error("-o pr-window needs router2 (--router router2), not %s\n", router.c_str());
+    }
     route_clocks();
+    apply_prerouted();
+}
+
+// -o prerouted=<file>: one line per net, "<net name>\t<wire>;<pip>;<strength>;..."
+// as nextpnr's own ROUTING attribute spells it (a source wire has an empty
+// pip).  A net whose name and driver survive packing gets its reference
+// route bound with STRENGTH_LOCKED; a net that has gone, or whose route
+// collides with something already bound (the clocks are routed first), is
+// left to the router with a note.
+void XilinxImpl::apply_prerouted()
+{
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("prerouted"))
+        return;
+    std::string path = args.options.at("prerouted").as<std::string>();
+    std::ifstream in(path);
+    if (!in)
+        log_error("cannot read prerouted file '%s'\n", path.c_str());
+    int bound_nets = 0, missing = 0, collided = 0, pruned = 0, pcie_rerouted = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        auto tab = line.find('\t');
+        const bool line_has_no_tab = (tab == std::string::npos);
+        if (line_has_no_tab)
+            continue;
+        IdString net_id = ctx->id(line.substr(0, tab));
+        auto it = ctx->nets.find(net_id);
+        const bool this_design_has_no_such_net = (it == ctx->nets.end());
+        if (this_design_has_no_such_net) {
+            const bool note_this_missing_net = (missing < 10);
+            if (note_this_missing_net)
+                log_info("Pre-routed: net '%s' is not in this design\n", net_id.c_str(ctx));
+            missing++;
+            continue;
+        }
+        NetInfo *ni = it->second.get();
+        std::vector<std::pair<WireId, PipId>> previous;   // the route this replaces, if any
+        const bool route_clocks_got_here_first = !ni->wires.empty();
+        if (route_clocks_got_here_first) {
+            // route_clocks got here first.  The reference's tree replaces
+            // its work even when it reached every sink: a clock with a sink
+            // added since (a probe) would otherwise get a fresh tree, and
+            // the arrival at every reference leaf with it.  The router adds
+            // the new leaves to the locked tree.
+            log_info("Pre-routed: net '%s' was routed already (%zu wires); the reference route replaces it\n",
+                     net_id.c_str(ctx), ni->wires.size());
+            // Remember it in the order the router built it -- a wire's pip
+            // can only be re-bound once its source wire is back -- so that a
+            // reference route which turns out to collide leaves the net as
+            // it found it rather than unrouted.
+            for (auto &w : ni->wires)
+                previous.push_back(std::make_pair(w.first, w.second.pip));
+            std::stable_sort(previous.begin(), previous.end(),
+                             [&](const std::pair<WireId, PipId> &a, const std::pair<WireId, PipId> &b) {
+                                 const bool a_is_a_source_wire = (a.second == PipId());
+                                 const bool b_is_a_source_wire = (b.second == PipId());
+                                 return a_is_a_source_wire && !b_is_a_source_wire;
+                             });
+            for (auto &w : previous)
+                ctx->unbindWire(w.first);
+        }
+        std::vector<std::string> strs;
+        boost::split(strs, line.substr(tab + 1), boost::is_any_of(";"));
+        std::vector<PipId> pips_bound;
+        std::vector<WireId> wires_bound;
+        bool reference_route_collided = false;
+        for (size_t i = 0; i + 2 < strs.size(); i += 3) {
+            const std::string &wire = strs[i], &pip = strs[i + 1];
+            const bool entry_is_a_source_wire = pip.empty();
+            if (entry_is_a_source_wire) {
+                WireId w = ctx->getWireByNameStr(wire);
+                const bool wire_name_did_not_resolve = (w == WireId());
+                if (wire_name_did_not_resolve) {
+                    reference_route_collided = true;
+                    break;
+                }
+                NetInfo *bound_net = ctx->getBoundWireNet(w);
+                const bool wire_is_someone_elses = (bound_net != nullptr && bound_net != ni);
+                if (wire_is_someone_elses) {
+                    reference_route_collided = true;
+                    break;
+                }
+                const bool wire_is_still_free = (bound_net == nullptr);
+                if (wire_is_still_free) {
+                    ctx->bindWire(w, ni, STRENGTH_LOCKED);
+                    wires_bound.push_back(w);
+                }
+            } else {
+                PipId p = ctx->getPipByNameStr(pip);
+                const bool pip_name_did_not_resolve = (p == PipId());
+                if (pip_name_did_not_resolve) {
+                    reference_route_collided = true;
+                    break;
+                }
+                WireId dst = ctx->getPipDstWire(p);
+                const bool pip_destination_is_taken = (ctx->getBoundWireNet(dst) != nullptr);
+                if (pip_destination_is_taken) {
+                    reference_route_collided = true;
+                    break;
+                }
+                ctx->bindPip(p, ni, STRENGTH_LOCKED);
+                pips_bound.push_back(p);
+            }
+        }
+        if (reference_route_collided) {
+            for (auto p : pips_bound)
+                ctx->unbindPip(p);
+            for (auto w : wires_bound)
+                ctx->unbindWire(w);
+            // Put back whatever route_clocks had made, so a net this pass
+            // cannot improve is no worse for having been tried.
+            for (auto &w : previous) {
+                const bool wire_has_been_taken_since = (ctx->getBoundWireNet(w.first) != nullptr);
+                if (wire_has_been_taken_since)
+                    continue;
+                const bool wire_came_from_no_pip = (w.second == PipId());
+                if (wire_came_from_no_pip)
+                    ctx->bindWire(w.first, ni, STRENGTH_LOCKED);
+                else {
+                    const bool pip_is_free_again = ctx->checkPipAvail(w.second);
+                    if (pip_is_free_again)
+                        ctx->bindPip(w.second, ni, STRENGTH_LOCKED);
+                }
+            }
+            collided++;
+            continue;
+        }
+        // Keep only what leads from the source to a sink this design has:
+        // a reference route can end at a hold-fix buffer that does not exist
+        // yet, and a dangling branch fails the router's tree check.
+        // A path through a direct PCIE_2_1 input pip that is refused now
+        // (a reference routed without the input delay) is dropped the same
+        // way, so the router gives that input its delayed route.
+        pool<WireId> keep;
+        for (auto &usr : ni->users) {
+            for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
+                WireId cur = ctx->getNetinfoSinkWire(ni, usr, i);
+                auto wire_is_still_to_walk = [&]() {
+                    const bool wire_is_off_this_route = cur == WireId() || ni->wires.count(cur) == 0;
+                    if (wire_is_off_this_route)
+                        return false;
+                    const bool wire_is_new_to_the_keep_set = keep.count(cur) == 0;
+                    return wire_is_new_to_the_keep_set;
+                };
+                std::vector<WireId> path;
+                bool path_skips_the_pcie_input_delay = false;
+                while (wire_is_still_to_walk()) {
+                    path.push_back(cur);
+                    PipId p = ni->wires.at(cur).pip;
+                    const bool wire_is_the_source = (p == PipId());
+                    if (wire_is_the_source)
+                        break;
+                    const bool pip_leaves_the_delay_out = pcie_skips_the_delay(p);
+                    if (pip_leaves_the_delay_out)
+                        path_skips_the_pcie_input_delay = true;
+                    cur = ctx->getPipSrcWire(p);
+                }
+                if (path_skips_the_pcie_input_delay) {
+                    pcie_rerouted++;
+                    continue;
+                }
+                for (WireId w : path)
+                    keep.insert(w);
+            }
+        }
+        std::vector<WireId> drop;
+        for (auto &w : ni->wires) {
+            const bool wire_is_not_on_a_path_to_a_sink = (keep.count(w.first) == 0);
+            if (wire_is_not_on_a_path_to_a_sink)
+                drop.push_back(w.first);
+        }
+        for (WireId w : drop) {
+            PipId p = ni->wires.at(w).pip;
+            const bool wire_was_reached_through_a_pip = (p != PipId());
+            if (wire_was_reached_through_a_pip)
+                ctx->unbindPip(p);
+            else
+                ctx->unbindWire(w);
+        }
+        const bool route_lost_a_dangling_branch = !drop.empty();
+        if (route_lost_a_dangling_branch)
+            pruned += drop.size();
+        bound_nets++;
+    }
+    log_info("Pre-routed: %d net(s) given their reference route (%d dangling wire(s) pruned), %d not in this design, "
+             "%d collided and left to the router.\n",
+             bound_nets, pruned, missing, collided);
+    const bool some_were_rerouted = pcie_rerouted > 0;
+    if (some_were_rerouted)
+        log_info("Pre-routed: %d PCIE_2_1 input(s) left to the router, their reference route skips the input delay.\n",
+                 pcie_rerouted);
+}
+
+// The top-level port a clock net comes from, through clock buffers and IOB
+// input buffers (the way a clock constraint propagates from a pad), or
+// IdString() if there is none or a buffer has more than one clock input.
+// A BUFR is followed from O back to I only when BUFR_DIVIDE is BYPASS or
+// the parameter is absent: a divider is a different clock and keeps its
+// net's name. BUFR_DIVIDE is not a constid, so the name is matched as a
+// string, the way the BUFGMUX types are, and no id is created.
+IdString XilinxImpl::clock_source_port(const NetInfo *net) const
+{
+    static const dict<IdString, std::vector<IdString>> clock_inputs = {
+            {id_BUFGCTRL, {id_I0, id_I1}}, {id_BUFHCE_BUFHCE, {id_I}},       {id_BUFIO_BUFIO, {id_I}},
+            {id_BUFMRCE, {id_I}},          {id_IOB33M_INBUF_EN, {id_PAD}},   {id_IOB33S_INBUF_EN, {id_PAD}},
+            {id_IOB33_INBUF_EN, {id_PAD}}, {id_IOB18_INBUF_DCIEN, {id_PAD}}, {id_IOB18M_INBUF_DCIEN, {id_PAD}}};
+    for (int hop = 0; hop < 8; hop++) {
+        for (auto &user : net->users) {
+            const bool user_is_pad = user.cell->type == id_PAD;
+            if (user_is_pad)
+                return user.cell->name;
+        }
+        const CellInfo *buf = net->driver.cell;
+        const bool is_undivided_bufr = buf != nullptr && buf->type == id_BUFR_BUFR && net->driver.port == id_O;
+        if (is_undivided_bufr) {
+            std::string divide = "BYPASS";
+            for (const auto &param : buf->params) {
+                const bool is_divide_param = param.first.str(ctx) == "BUFR_DIVIDE";
+                if (is_divide_param) {
+                    const bool value_is_string = param.second.is_string;
+                    if (value_is_string)
+                        divide = param.second.str;
+                    break;
+                }
+            }
+            const bool passes_the_clock = divide == "BYPASS";
+            if (!passes_the_clock)
+                return IdString();
+            const NetInfo *clock_in = buf->getPort(id_I);
+            const bool carries_a_signal = clock_in != nullptr && clock_in->constant_value == IdString();
+            if (!carries_a_signal)
+                return IdString();
+            net = clock_in;
+            continue;
+        }
+        auto inputs = buf == nullptr ? clock_inputs.end() : clock_inputs.find(buf->type);
+        const bool is_a_buffer = inputs != clock_inputs.end();
+        if (!is_a_buffer)
+            return IdString();
+        const NetInfo *clock_in = nullptr;
+        int count = 0;
+        for (IdString port : inputs->second) {
+            const NetInfo *in = buf->getPort(port);
+            const bool carries_a_signal = in != nullptr && in->constant_value == IdString();
+            if (carries_a_signal) {
+                clock_in = in;
+                count++;
+            }
+        }
+        const bool one_clock_input = count == 1;
+        if (!one_clock_input)
+            return IdString();
+        net = clock_in;
+    }
+    return IdString();
+}
+
+// --report keys each clock by its net. Since YosysHQ/yosys#6103 synth_xilinx
+// maps with abc9, and the net behind a clock buffer comes out of it with an
+// internal name like $abc$20890$aiger$o102. Key such a clock by the port it
+// comes from instead, in the timing results only: placement, routing and the
+// netlist stay as they are, and the port's name is already an id.
+void XilinxImpl::name_clocks_after_ports()
+{
+    TimingResult &result = ctx->timing_result;
+    pool<IdString> clocks;
+    auto add_pair = [&](const ClockPair &pair) {
+        clocks.insert(pair.start.clock);
+        clocks.insert(pair.end.clock);
+    };
+    for (auto &clock : result.clock_fmax)
+        clocks.insert(clock.first);
+    for (auto &path : result.clock_paths)
+        add_pair(path.second.clock_pair);
+    for (auto &path : result.xclock_paths)
+        add_pair(path.clock_pair);
+    for (auto clock : result.empty_paths)
+        clocks.insert(clock);
+
+    dict<IdString, IdString> port_of;
+    dict<IdString, int> clocks_at_port;
+    for (auto clock : clocks) {
+        auto net = ctx->nets.find(clock);
+        const bool is_internal_net = clock.c_str(ctx)[0] == '$' && net != ctx->nets.end();
+        if (!is_internal_net)
+            continue;
+        const IdString port = clock_source_port(net->second.get());
+        const bool comes_from_a_port = port != IdString();
+        if (!comes_from_a_port)
+            continue;
+        port_of[clock] = port;
+        clocks_at_port[port]++;
+    }
+    dict<IdString, IdString> rename;
+    for (auto &entry : port_of) {
+        const bool name_is_free = clocks_at_port.at(entry.second) == 1 && !clocks.count(entry.second);
+        if (name_is_free)
+            rename[entry.first] = entry.second;
+    }
+    const bool nothing_to_rename = rename.empty();
+    if (nothing_to_rename)
+        return;
+
+    auto renamed = [&](IdString clock) {
+        auto found = rename.find(clock);
+        return found == rename.end() ? clock : found->second;
+    };
+    auto rename_pair = [&](ClockPair &pair) {
+        pair.start.clock = renamed(pair.start.clock);
+        pair.end.clock = renamed(pair.end.clock);
+    };
+    // A dict iterates from its last entry: rebuild these two in their order,
+    // which is the order of the report's critical paths.
+    std::vector<std::pair<IdString, ClockFmax>> fmax(result.clock_fmax.begin(), result.clock_fmax.end());
+    result.clock_fmax.clear();
+    for (auto it = fmax.rbegin(); it != fmax.rend(); ++it)
+        result.clock_fmax[renamed(it->first)] = it->second;
+    std::vector<std::pair<IdString, CriticalPath>> paths(result.clock_paths.begin(), result.clock_paths.end());
+    result.clock_paths.clear();
+    for (auto it = paths.rbegin(); it != paths.rend(); ++it) {
+        rename_pair(it->second.clock_pair);
+        result.clock_paths[renamed(it->first)] = std::move(it->second);
+    }
+    for (auto &path : result.xclock_paths)
+        rename_pair(path.clock_pair);
+    for (auto &path : result.min_delay_violations)
+        rename_pair(path.clock_pair);
+    for (auto &net : result.detailed_net_timings)
+        for (auto &sink : net.second)
+            rename_pair(sink.clock_pair);
+    std::vector<IdString> empty_paths(result.empty_paths.begin(), result.empty_paths.end());
+    result.empty_paths.clear();
+    for (auto it = empty_paths.rbegin(); it != empty_paths.rend(); ++it)
+        result.empty_paths.insert(renamed(*it));
+    for (auto &entry : rename)
+        log_info("Clock '%s' is reported as '%s', the port it comes from.\n", entry.first.c_str(ctx),
+                 entry.second.c_str(ctx));
+}
+
+bool XilinxImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const
+{
+    // A 5LUT and a 6LUT in one position share pins A1-A5, and fixup_routing connects both cells to every net on them, so a
+    // cell can carry nets its function does not read (even its own output, through its partner). The packer names the
+    // inputs a LUT does read X_ORIG_PORT_<pin>; when a LUT has them, a pin without one has no arc to the output.
+    const bool is_lut = cell->type == id_SLICE_LUTX;
+    if (is_lut) {
+        static const IdString pins[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+        const IdString *orig = x_orig_port_ids; // this context's, not a static's from the first context
+        for (int i = 0; i < 6; i++) {
+            const bool other_pin = fromPort != pins[i];
+            if (other_pin)
+                continue;
+            bool named = false;
+            for (int k = 0; k < 6 && !named; k++)
+                named = cell->attrs.count(orig[k]) > 0;
+            const bool pin_not_read = named && !cell->attrs.count(orig[i]);
+            if (pin_not_read)
+                return false;
+            break;
+        }
+    }
+    return ctx->get_cell_delay_default(cell, fromPort, toPort, delay);
 }
 
 void XilinxImpl::postRoute()
 {
     // Insert feedthrough buffers on hold-violating arcs and reroute, before
-    // routing is finalised and FASM is written.  No-op unless --xilinx-hold-fix.
+    // routing is finalised and FASM is written.  No-op unless -o hold-fix.
     fixup_hold();
+    // Again: the hold-fix buffers are LUT cells, and FASM is written next.
+    check_part_limits();
     fixup_routing();
+    // -o pr-window: the crossings of the final routing, after hold-fix and the LUT input re-binding
+    pr_window_report();
     ctx->assignArchInfo();
+    // The router's own timing report came before fixup_routing moved the permuted LUT inputs to their physical pins and
+    // re-bound their routes, so it used estimates for them; analyse again, so the logged Fmax and --report agree with
+    // the SDF. Keyed on the move, not the re-bind: an input whose identity pip another net holds is moved all the same.
+    const bool inputs_were_remapped = lut_perm_remapped > 0;
+    if (inputs_were_remapped) {
+        log_info("Timing after re-mapping permuted LUT inputs:\n");
+        timing_analysis(ctx, false /*histogram*/, true /*fmax*/, ctx->detailed_timing_report /*path*/, false /*warn*/,
+                        true /*update_results*/);
+    }
+    // When hold-fix cleared the verdict of the report after routing, judge the hold violations left on the last
+    // analysis: the one above, or hold-fix's own when no input was moved.
+    const bool hold_fix_cleared_the_verdict = hold_left_to_judge;
+    if (hold_fix_cleared_the_verdict)
+        report_hold_left();
+    // After the last timing analysis: hold-fix runs one, and so does the re-bind above, and each keys the results by
+    // net name again, while --report should carry the port names.
+    name_clocks_after_ports();
+    report_pcie_input_delay();
     const ArchArgs &args = ctx->args;
     if (args.options.count("fasm")) {
         write_fasm(args.options["fasm"].as<std::string>());
     }
     if (args.options.count("placement")) {
         write_placement(args.options["placement"].as<std::string>());
+    }
+    if (args.options.count("arc-delays")) {
+        // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>\t<setup slack, ns>"
+        // per connection (slack empty where the pin has none)
+        const std::string arc_path = args.options["arc-delays"].as<std::string>();
+        std::ofstream out(arc_path);
+        if (!out)
+            log_error("cannot write arc-delays file '%s'\n", arc_path.c_str());
+        TimingAnalyser arc_tmg(ctx);
+        arc_tmg.setup_only = true;
+        arc_tmg.with_clock_skew = true;
+        arc_tmg.setup();
+        for (auto &net : ctx->nets) {
+            NetInfo *ni = net.second.get();
+            if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+                continue;
+            auto bel_name = [&](BelId bel) {
+                try {
+                    return get_site_bel_name(bel).str(ctx);
+                } catch (assertion_failure &) {
+                    return std::string(ctx->nameOfBel(bel)); // a bel outside any site
+                }
+            };
+            for (auto &usr : ni->users) {
+                if (usr.cell->bel == BelId())
+                    continue;
+                out << ctx->nameOf(ni->driver.cell) << '\t' << bel_name(ni->driver.cell->bel) << '\t'
+                    << ctx->nameOf(usr.cell) << '\t' << usr.port.c_str(ctx) << '\t'
+                    << bel_name(usr.cell->bel) << '\t'
+                    << ctx->getDelayNS(ctx->getNetinfoRouteDelay(ni, usr)) << '\t';
+                delay_t arrival, slack;
+                if (arc_tmg.get_arrival_slack(CellPortKey(usr), arrival, slack))
+                    out << ctx->getDelayNS(slack);
+                // -o place-metrics as well: "\t<predicted delay after placement, ns>\t<slack then, ns>" (empty for a
+                // connection made since, or one that had no slack)
+                if (args.options.count("place-metrics")) {
+                    auto pre = preroute_estimates.find(
+                            std::make_pair(ni->driver.cell->name, std::make_pair(usr.cell->name, usr.port)));
+                    out << '\t';
+                    if (pre != preroute_estimates.end())
+                        out << ctx->getDelayNS(pre->second.first);
+                    out << '\t';
+                    if (pre != preroute_estimates.end() && pre->second.second != std::numeric_limits<delay_t>::max())
+                        out << ctx->getDelayNS(pre->second.second);
+                }
+                out << '\n';
+            }
+        }
+        out.close();
+        if (!out)
+            log_error("could not write arc-delays file '%s'\n", arc_path.c_str());
     }
 }
 
@@ -966,6 +2208,81 @@ int XilinxImpl::hclk_for_ioi(int tile) const
     NPNR_ASSERT_FALSE("failed to find HCLK pips");
 }
 
+namespace {
+// The chipdb's RAMB timing variants carry the SDF's names for the write
+// modes. An unset WRITE_MODE is WRITE_FIRST, the primitive's default, as in
+// the FASM writer.
+const char *bram_write_mode_code(const CellInfo *ci, IdString param)
+{
+    std::string mode = str_or_default(ci->params, param, "WRITE_FIRST");
+    const bool no_change = mode == "NO_CHANGE";
+    if (no_change)
+        return "NC";
+    const bool read_first = mode == "READ_FIRST";
+    if (read_first)
+        return "RF";
+    return "WF";
+}
+} // namespace
+
+bool XilinxImpl::cell_param_is_one(const CellInfo *cell, const char *name) const
+{
+    for (const auto &param : cell->params) {
+        const bool same_name = param.first.str(ctx) == name;
+        if (same_name)
+            return int_or_default(cell->params, param.first, 0) == 1;
+    }
+    return false;
+}
+
+bool XilinxImpl::bram_clock_on_falling_edge(const CellInfo *cell, IdString clock_port) const
+{
+    const std::string clock_name = clock_port.str(ctx);
+    const bool port_a = clock_name.compare(0, 9, "CLKARDCLK") == 0;
+    if (port_a)
+        return cell_param_is_one(cell, "IS_CLKARDCLK_INVERTED");
+    const bool port_b = clock_name.compare(0, 9, "CLKBWRCLK") == 0;
+    if (port_b)
+        return cell_param_is_one(cell, "IS_CLKBWRCLK_INVERTED");
+    return false;
+}
+
+bool XilinxImpl::clock_on_falling_edge(const CellInfo *cell, IdString clock_port) const
+{
+    const bool is_ff = cell->type == id_SLICE_FFX;
+    if (is_ff) {
+        const bool clock_is_ck = clock_port == id_CK;
+        if (clock_is_ck)
+            return int_or_default(cell->params, id_IS_C_INVERTED, 0) == 1;
+        return false;
+    }
+    const bool is_lut = cell->type == id_SLICE_LUTX;
+    if (is_lut) {
+        const bool clock_is_clk = clock_port == id_CLK;
+        if (clock_is_clk)
+            return int_or_default(cell->params, id_IS_WCLK_INVERTED, 0) == 1;
+        return false;
+    }
+    const bool is_bram = cell->type == id_RAMB18E1_RAMB18E1 || cell->type == id_RAMB36E1_RAMB36E1;
+    if (is_bram)
+        return bram_clock_on_falling_edge(cell, clock_port);
+    return false;
+}
+
+TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdString port, int index) const
+{
+    TimingClockingInfo info = ctx->get_port_clocking_info_default(cell, port, index);
+    const bool falling = clock_on_falling_edge(cell, info.clock_port);
+    if (falling) {
+        // Only the rising arcs stored in the chipdb are flipped. An arc that
+        // the chipdb already marks falling is left alone.
+        const bool chipdb_says_rising = info.edge == RISING_EDGE;
+        if (chipdb_says_rising)
+            info.edge = FALLING_EDGE;
+    }
+    return info;
+}
+
 void XilinxImpl::assign_cell_tags()
 {
     cell_tags.resize(ctx->cells.size());
@@ -990,15 +2307,35 @@ void XilinxImpl::assign_cell_tags()
             ct.lut.di1_net = ci->getPort(id_DI1);
             ct.lut.di2_net = ci->getPort(id_DI2);
             ct.lut.wclk = ci->getPort(id_CLK);
+            ct.lut.wclk_inv = bool_or_default(ci->params, id_IS_WCLK_INVERTED, false);
             ct.lut.we = ci->getPort(id_WE);
             ct.lut.memory_group = 0; // fixme
             ct.lut.is_srl = ci->attrs.count(id_X_LUT_AS_SRL);
             ct.lut.is_memory = ci->attrs.count(id_X_LUT_AS_DRAM);
+            // A LUT-RAM or SRL output also changes on the clock: those cells take the
+            // timing the chipdb keeps under their attribute, with clock-to-out arcs.
+            const bool lut_is_clocked = ct.lut.is_srl || ct.lut.is_memory;
+            if (lut_is_clocked) {
+                const int mem_timing = ctx->get_cell_timing_idx(ct.lut.is_srl ? id_X_LUT_AS_SRL : id_X_LUT_AS_DRAM);
+                const bool chipdb_has_mem_timing = mem_timing != -1;
+                if (chipdb_has_mem_timing)
+                    ci->timing_index = mem_timing;
+            }
+            // A LUT that pack_carries gave to a chain, for an S or DI input, sits in the chain's cluster at the
+            // position of that input and reaches the CARRY4 inside the site: its position's output mux stays free.
+            // A CARRY4 of another cluster, or a CYINIT or CIN, is reached from outside the site, through that
+            // output mux: the O5 half of an instantiated LUT6_2, a cluster of its own, feeding a chain's CYINIT
+            // let the placer put a used 5FF beside it, and the route failed.
             ct.lut.only_drives_carry = false;
-            if (ci->cluster != ClusterId() && ct.lut.output_count > 0 && ct.lut.output_sigs[0] != nullptr &&
-                ct.lut.output_sigs[0]->users.entries() == 1 &&
-                (*ct.lut.output_sigs[0]->users.begin()).cell->type == id_CARRY4)
-                ct.lut.only_drives_carry = true;
+            const bool drives_one_port = ci->cluster != ClusterId() && ct.lut.output_count > 0 &&
+                                         ct.lut.output_sigs[0] != nullptr &&
+                                         ct.lut.output_sigs[0]->users.entries() == 1;
+            if (drives_one_port) {
+                const PortRef &reader = *ct.lut.output_sigs[0]->users.begin();
+                const bool reader_is_own_carry = reader.cell->type == id_CARRY4 && reader.cell->cluster == ci->cluster;
+                const bool reader_is_s_or_di = reader.port != id_CYINIT && reader.port != id_CIN;
+                ct.lut.only_drives_carry = reader_is_own_carry && reader_is_s_or_di;
+            }
 
             const IdString addr_msb_sigs[] = {id_WA7, id_WA8, id_WA9};
             for (int i = 0; i < 3; i++)
@@ -1040,10 +2377,64 @@ void XilinxImpl::assign_cell_tags()
                                int_or_default(ci->params, ctx->id("WRITE_WIDTH_B"), 0) == 36) ||
                               (ci->type == id_RAMB36E1_RAMB36E1 &&
                                int_or_default(ci->params, ctx->id("WRITE_WIDTH_B"), 0) == 72));
-            ci->timing_index = ctx->get_cell_timing_idx(
-                    ctx->idf("%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP", read_sdp ? "RSDP" : "RTDP"));
+            // The data-in setup and hold of each port follow its WRITE_MODE.
+            const char *write_mode_a = bram_write_mode_code(ci, ctx->id("WRITE_MODE_A"));
+            const char *write_mode_b = bram_write_mode_code(ci, ctx->id("WRITE_MODE_B"));
+            IdString variant = ctx->idf("%s_%s_%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP",
+                                        read_sdp ? "RSDP" : "RTDP", write_mode_a, write_mode_b);
+            ci->timing_index = ctx->get_cell_timing_idx(variant);
+            // A port with its output register on (DOA_REG, DOB_REG) has a much shorter clock to output. The packer
+            // ties each register clock to its port's clock. A chipdb without these variants keeps the plain one, and
+            // so does a read with ECC, whose delays X-Ray does not have.
+            const bool port_a_is_registered = int_or_default(ci->params, id_DOA_REG, 0) == 1;
+            const bool port_b_is_registered = int_or_default(ci->params, id_DOB_REG, 0) == 1;
+            const bool has_an_output_register = port_a_is_registered || port_b_is_registered;
+            if (has_an_output_register) {
+                const bool reads_with_ecc = str_or_default(ci->params, ctx->id("EN_ECC_READ"), "FALSE") == "TRUE";
+                const IdString registered_variant =
+                        ctx->idf("%s%s%s", variant.c_str(ctx), port_a_is_registered ? "_DOA1" : "",
+                                 port_b_is_registered ? "_DOB1" : "");
+                const int registered = reads_with_ecc ? -1 : ctx->get_cell_timing_idx(registered_variant);
+                const bool chipdb_has_the_variant = registered >= 0;
+                if (chipdb_has_the_variant)
+                    ci->timing_index = registered;
+            }
+        } else if (ci->type == id_DSP48E1_DSP48E1 && chipdb_has_dsp_variants()) {
+            // The multiplier or the adder alone, with the product combinational or in the P register (see
+            // the chipdb generator: only a chipdb made with --timing-cal and a "dsp48e1" table has them).
+            auto param_str = [&](const char *name) {
+                auto fnd = ci->params.find(ctx->id(name));
+                return fnd == ci->params.end() ? std::string() : (fnd->second.is_string ? fnd->second.as_string() : std::string());
+            };
+            const bool adder_only = param_str("USE_MULT") == "NONE";
+            const bool preg = int_or_default(ci->params, ctx->id("PREG"), 1) != 0;
+            const int idx = adder_only ? (preg ? dsp_variant_idx[2] : dsp_variant_idx[1]) : (preg ? dsp_variant_idx[0] : -1);
+            if (idx >= 0)
+                ci->timing_index = idx;
         }
     }
+}
+
+// Whether the chipdb carries the DSP48E1 timing variants (X_DSP_PREG, X_DSP_ADD, X_DSP_ADD_PREG), found by name
+// among its cell timings, so that a chipdb without them leaves the cell as it was and makes no new IdString.
+bool XilinxImpl::chipdb_has_dsp_variants()
+{
+    if (!dsp_variants_known) {
+        dsp_variants_known = true;
+        static const char *names[3] = {"X_DSP_PREG", "X_DSP_ADD", "X_DSP_ADD_PREG"};
+        for (int i = 0; i < 3; i++)
+            dsp_variant_idx[i] = -1;
+        if (ctx->speed_grade == nullptr)
+            return false;
+        const auto &types = ctx->speed_grade->cell_types;
+        for (int t = 0; t < types.ssize(); t++) {
+            const std::string &n = IdString(types[t].type_variant).str(ctx);
+            for (int i = 0; i < 3; i++)
+                if (n == names[i])
+                    dsp_variant_idx[i] = t;
+        }
+    }
+    return dsp_variant_idx[0] >= 0 || dsp_variant_idx[1] >= 0 || dsp_variant_idx[2] >= 0;
 }
 
 void XilinxImpl::index_control_sets()
@@ -1130,9 +2521,12 @@ void XilinxImpl::find_source_sink_locs()
             std::queue<WireId> visit;
             dict<WireId, WireId> backtrace;
             int iter = 0;
-            // as this is a best-effort optimisation to slightly improve routing,
-            // don't spend too long with a nice low iteration limit
-            const int iter_max = 500;
+            // A best-effort optimisation, so bounded -- but generously: a
+            // BSCAN's pins leave the CFG_CENTER tile further than 500 wires
+            // of search, and a source with no exit location gets a bounding
+            // box its route cannot fit, which costs the router a failed
+            // bounded search per arc (seconds each, on every routing pass).
+            const int iter_max = 20000;
             visit.push(source);
             while (!visit.empty() && iter < iter_max) {
                 ++iter;
@@ -1223,14 +2617,12 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
     return base;
 }
 
-delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
+delay_t XilinxImpl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const
 {
-    bool both_bels_known = src_bel != BelId() && dst_bel != BelId();
-    if (!both_bels_known)
-        return 0;
-    int sx, sy, dx, dy;
-    tile_xy(ctx->chip_info, src_bel.tile, sx, sy);
-    tile_xy(ctx->chip_info, dst_bel.tile, dx, dy);
+    delay_t clock_tree = predict_clock_tree_delay(src_loc, dst_loc);
+    const bool clock_tree_applies = clock_tree >= 0;
+    if (clock_tree_applies)
+        return clock_tree;
     // A carry chain costs nothing between adjacent slices: CIN takes the
     // dedicated path from the slice below, not general routing.  From
     // upstream; orthogonal to the tuned model below, which never sees these
@@ -1238,25 +2630,26 @@ delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel,
     if (dst_pin == id_CIN && src_pin == id_CO3)
         return 0;
     // Tuned predict-delay ported from nextpnr-xilinx arch.cc
-    if (src_bel.tile == dst_bel.tile) {
-        Loc dl = ctx->getBelLocation(src_bel), sl = ctx->getBelLocation(dst_bel);
-        bool same_slice = (dl.z >> 4) == (sl.z >> 4);
-        bool source_is_ff2 = (dl.z & 0xF) == BEL_FF2;
+    const delay_t output_mux = output_mux_delay(src_loc, src_pin, dst_loc, dst_pin);
+    const bool same_tile = src_loc.x == dst_loc.x && src_loc.y == dst_loc.y;
+    if (same_tile) {
+        bool same_slice = (src_loc.z >> 4) == (dst_loc.z >> 4);
+        bool source_is_ff2 = (src_loc.z & 0xF) == BEL_FF2;
         if (same_slice)
-            return 0;
+            return output_mux;
         else if (source_is_ff2)
             return 700; // penalize FF2 as it makes routing harder
         else
-            return 150;
+            return 150 + output_mux;
     }
-    delay_t measured = delay_matrix_lookup(dx - sx, dy - sy);
+    delay_t measured = delay_matrix_lookup(dst_loc.x - src_loc.x, dst_loc.y - src_loc.y);
     bool have_measured_delay = measured >= 0;
     if (have_measured_delay)
-        return measured; // in or out of window -- extrapolated when out
-    int dist_x = std::abs(dx - sx), dist_y = std::abs(dy - sy);
+        return measured + output_mux; // in or out of window -- extrapolated when out
+    int dist_x = std::abs(dst_loc.x - src_loc.x), dist_y = std::abs(dst_loc.y - src_loc.y);
     delay_t base = 30 * std::min(dist_x, 18) + 10 * std::max(dist_x - 18, 0) + 60 * std::min(dist_y, 6) +
                    20 * std::max(dist_y - 6, 0) + 300;
-    return (base * 3) / 2; // xc7 (no measured matrix)
+    return (base * 3) / 2 + output_mux; // xc7 (no measured matrix)
 }
 
 BoundingBox XilinxImpl::getRouteBoundingBox(WireId src, WireId dst) const

@@ -21,8 +21,12 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/range/adaptor/reversed.hpp>
 
+#include <cmath>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <regex>
+#include <system_error>
 
 #include "extra_data.h"
 #include "himbaechel_api.h"
@@ -85,13 +89,14 @@ void xlnx_build_pseudo_pip_config(Context *ctx, dict<PseudoPipKey, std::vector<s
                                                 ctx->id(s + "IOI_ILOGIC" + i + "_DDLY")};
                 if (is_virtex7) {
                     pp_config[ioi_direct]  = {};
-                    pp_config[ioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
                 } else {
                     pp_config[ioi_direct]  = {"IDELAY_Y" + i + ".IDELAY_TYPE_FIXED",
                                               "ILOGIC_Y" + i + ".ZINV_D"};
-                    pp_config[ioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0",
-                                              "ILOGIC_Y" + i + ".ZINV_D"};
                 }
+                // No ZINV_D: the D inverter is not on the delayed route (Vivado
+                // leaves the bit clear), but it may be the one an IDDR with
+                // IS_D_INVERTED in the same site uses.
+                pp_config[ioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
                 pp_config[{ctx->id(s + ioi + s2), ctx->id(s + "IOI_OLOGIC" + i + "_TQ"),
                            ctx->id("IOI_OLOGIC" + i + "_T1")}] = {"OLOGIC_Y" + i + ".ZINV_T1"};
                 // The entry above only fires when the route crosses OLOGIC's
@@ -143,13 +148,15 @@ void xlnx_build_pseudo_pip_config(Context *ctx, dict<PseudoPipKey, std::vector<s
                                               ctx->id("RIOI_ILOGIC" + i + "_DDLY")};
             if (is_virtex7) {
                 pp_config[rioi_direct] = {};
-                pp_config[rioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
             } else {
                 pp_config[rioi_direct] = {"ILOGIC_Y" + i + ".ZINV_D"};
-                pp_config[rioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0", "ILOGIC_Y" + i + ".ZINV_D"};
             }
+            pp_config[rioi_delayed] = {"ILOGIC_Y" + i + ".IDELMUXE3.P0"};
             pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_OLOGIC" + i + "_TQ"),
                        ctx->id("IOI_OLOGIC" + i + "_T1")}] = {"OLOGIC_Y" + i + ".ZINV_T1"};
+            // A tristate from the fabric has no T1 -> TQ pip, only this one, as in the IOI3 tiles above.
+            pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_T" + i), ctx->id("RIOI_OLOGIC" + i + "_TQ")}] = {
+                    "OLOGIC_Y" + i + ".ZINV_T1"};
             pp_config[{ctx->id("RIOI" + s2), ctx->id("RIOI_OLOGIC" + i + "_OFB"),
                        ctx->id("RIOI_ODELAY" + i + "_ODATAIN")}] = {"OLOGIC_Y" + i + ".ZINV_ODATAIN"};
             if (i == "0") {
@@ -234,6 +241,7 @@ struct FasmBackend
     std::set<std::pair<int, int>> bufgctrl_bound_slots;
 
     bool device_is_virtex7() const { return boost::starts_with(ctx->args.device, "xc7v"); }
+    bool device_is_zynq7() const { return boost::starts_with(ctx->args.device, "xc7z"); }
 
     // Is any BUFGCTRL cell bound anywhere in this tile?  This is the question
     // the tile-level phantom guard below actually means to ask.
@@ -392,7 +400,18 @@ struct FasmBackend
                     boost::erase_all(loc, "_T1");
                     boost::replace_all(loc, "IOI_OLOGIC", "OLOGIC_Y");
                     // the replacements transformed it into : LIOI3_X0Y73.OLOGIC_Y1
-                    out << loc << "." << "ZINV_T1" << std::endl;
+                    // a T1 tied low needs the site inverter active, as in the pseudo-pip rule below
+                    auto dot = loc.find('.');
+                    std::string tile_name = uarch->tile_name(pip.tile);
+                    std::string site_y = dot == std::string::npos ? "" : loc.substr(dot + 1);
+                    // write_iol_config names the top half of a SING tile Y1.
+                    const bool top_sing_tile =
+                            boost::contains(tile_name, "_SING_") && pip.tile < uarch->hclk_for_ioi(pip.tile);
+                    if (top_sing_tile)
+                        boost::replace_all(site_y, "Y0", "Y1");
+                    const bool site_has_t1_tied_low = ologic_t1_low.count(tile_name + "/" + site_y) != 0;
+                    if (!site_has_t1_tied_low)
+                        out << loc << "." << "ZINV_T1" << std::endl;
                 }
             }
             return;
@@ -445,6 +464,21 @@ struct FasmBackend
                             c.replace(y0pos, 2, "Y1");
                     }
                 }
+                if (boost::contains(c, ".DATA_RATE_TQ.BUF")) {
+                    auto dot = c.find('.');
+                    bool site_has_tristate_register =
+                            dot != std::string::npos && ologic_t_registered.count(tile_name + "/" + c.substr(0, dot));
+                    if (site_has_tristate_register)
+                        continue;
+                }
+                const bool is_zinv_t1 = boost::ends_with(c, ".ZINV_T1");
+                if (is_zinv_t1) {
+                    auto dot = c.find('.');
+                    const bool site_has_t1_tied_low =
+                            dot != std::string::npos && ologic_t1_low.count(tile_name + "/" + c.substr(0, dot));
+                    if (site_has_t1_tied_low)
+                        continue;
+                }
                 // Phantom-BUFGCTRL guard (per-slot variant): suppress
                 // BUFGCTRL.BUFGCTRL_X0Y<n>.* features on (tile, slot) pairs
                 // that have no actually-bound BUFGCTRL cell.
@@ -470,7 +504,7 @@ struct FasmBackend
                 last_was_blank = false;
         } else {
             if (extra_data.pip_config == 1)
-                log_warning("Unprocessed route-thru %s.%s.%s\n!", tile_type.c_str(ctx), src.c_str(ctx), dst.c_str(ctx));
+                log_warning("Unprocessed route-thru %s.%s.%s!\n", tile_type.c_str(ctx), src.c_str(ctx), dst.c_str(ctx));
 
             std::string tile_name = uarch->tile_name(pip.tile);
             std::string dst_name = dst.str(ctx);
@@ -507,7 +541,13 @@ struct FasmBackend
                 // Need to flip for top HCLK
                 // TODO
 
+                // The clock from the fabric crosses over in a two-pad tile, and the database names it so: pad 0 takes
+                // it from IMUX31_1 or IMUX8_1, and pad 1 from IMUX31_0 or IMUX8_0, its name in a SING tile.
                 bool is_top_sing = pip.tile < uarch->hclk_for_ioi(pip.tile);
+                const bool is_fabric_clock = src_name == "IOI_IMUX31_0" || src_name == "IOI_IMUX8_0";
+                const bool is_fabric_clock_of_pad_0 = is_fabric_clock && !is_top_sing;
+                if (is_fabric_clock_of_pad_0)
+                    src_name.back() = '1';
                 if (is_top_sing) {
                     auto us0pos = dst_name.find("_0");
                     if (us0pos != std::string::npos)
@@ -516,9 +556,12 @@ struct FasmBackend
                     if (ol0pos != std::string::npos) {
                         dst_name.replace(ol0pos, 7, "OLOGIC1");
                         us0pos = src_name.find("_0");
-                        if (us0pos != std::string::npos)
+                        const bool src_has_a_half = us0pos != std::string::npos && !is_fabric_clock;
+                        if (src_has_a_half)
                             src_name.replace(us0pos, 2, "_1");
                     }
+                    // CLK and CLKB: with OCLK above, the only pips of the ILOGIC here that have bits
+                    boost::replace_first(dst_name, "ILOGIC0_CLK", "ILOGIC1_CLK");
                 }
             }
             if (boost::contains(tile_name, "IOI")) {
@@ -552,6 +595,9 @@ struct FasmBackend
     std::vector<IdString> get_inputs(CellInfo *cell)
     {
         IdString type = ctx->id(str_or_default(cell->attrs, id_X_ORIG_TYPE, ""));
+        const bool is_srl16_inputs = type == id_SRL16E || type.str(ctx) == "SRLC16E";
+        if (is_srl16_inputs)
+            return {id_A0, id_A1, id_A2, id_A3};
         if (type == id_LUT1)
             return {id_I0};
         else if (type == id_LUT2)
@@ -566,8 +612,6 @@ struct FasmBackend
             return {id_I0, id_I1, id_I2, id_I3, id_I4, id_I5};
         else if (type == id_RAMD64E)
             return {id_RADR0, id_RADR1, id_RADR2, id_RADR3, id_RADR4, id_RADR5};
-        else if (type == id_SRL16E)
-            return {id_A0, id_A1, id_A2, id_A3};
         else if (type == id_SRLC32E)
             return {ctx->id("A[0]"), ctx->id("A[1]"), ctx->id("A[2]"), ctx->id("A[3]"), ctx->id("A[4]")};
         else if (type == id_RAMD32)
@@ -608,22 +652,26 @@ struct FasmBackend
                 lbound = (i == 1) ? 0 : 32;
                 ubound = (i == 1) ? 32 : 64;
             }
+            // a 5LUT on its own: O5 reads only INIT[31:0], and Vivado leaves the unused O6 half clear
+            const bool is_lone_5lut = i == 1 && lut6 == nullptr;
+            if (is_lone_5lut)
+                ubound = 32;
             // SRL16E / SRLC32E: pack_srls() keeps the shift register's own
             // 16-/32-bit INIT on the SLICE_LUTX cell it creates, but that cell
             // has no logical LUT inputs to map through X_ORIG_PORT_A1..A6, so
             // the phys_to_log walk below would leave every bit equal to
             // init.str.at(0).  Each SRL INIT bit k is stored in the LUT INIT at
-            // both bit 2k and 2k+1 (nextpnr-xilinx#181).  For SRL16E
-            // specifically, pack_srls() ties A6 (LUT address bit 5) to VCC when
+            // both bit 2k and 2k+1 (nextpnr-xilinx#181).  For SRL16E and SRLC16E,
+            // pack_srls() ties A6 (LUT address bit 5) to VCC when
             // the cell sits in the 6LUT position (i==0), so only addresses
             // [32:64) are ever read -- the fracturable narrowing above selects
             // that half only when lut5 AND lut6 are BOTH non-null, an unrelated
             // condition, so override it by position.  SRLC32E ties only A1 and
             // uses the full 64-bit space regardless of position.
             std::string orig_type = str_or_default(lut->attrs, id_X_ORIG_TYPE, "");
-            bool lut_is_srl = (orig_type == "SRL16E") || (orig_type == "SRLC32E");
+            const bool lut_is_srl = (orig_type == "SRL16E") || (orig_type == "SRLC16E") || (orig_type == "SRLC32E");
             if (lut_is_srl) {
-                bool is_srl16e = orig_type == "SRL16E";
+                const bool is_srl16e = orig_type == "SRL16E" || orig_type == "SRLC16E";
                 if (is_srl16e) {
                     lbound = (i == 1) ? 0 : 32;
                     ubound = (i == 1) ? 32 : 64;
@@ -682,6 +730,13 @@ struct FasmBackend
                 // Ignore modes with no associated bit (X-ray omission??)
                 if (belname == "WEMUX" && pinname == "WE")
                     continue;
+                // The all-zero state of DOUTMUX is the MC31 leg. A bitstream
+                // that drives DMUX from an A6LUT MC31 carries no DOUTMUX
+                // feature, and the database row for that leg also sets the
+                // bit shared with A5FFMUX.IN_B.
+                const bool doutmux_mc31_is_the_default = belname == "DOUTMUX" && pinname == "MC31";
+                if (doutmux_mc31_is_the_default)
+                    continue;
 
                 if (belname.substr(1) == "DI1MUX") {
                     // prjxray names the non-default leg of these muxes after
@@ -732,7 +787,6 @@ struct FasmBackend
     void write_ffs_config(int tile, int half)
     {
         bool found_ff = false;
-        bool negedge_ff = false;
         bool is_latch = false;
         bool is_sync = false;
         bool is_clkinv = false;
@@ -785,42 +839,42 @@ struct FasmBackend
                 zinit = (init_val != 1);
                 if (type == "FDRE") {
                     zrst = true;
-                    SET_CHECK(negedge_ff, false);
+                    SET_CHECK(is_clkinv, int_or_default(ff->params, id_IS_C_INVERTED) == 1);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, true);
                 } else if (type == "FDRE_1") {
                     zrst = true;
-                    SET_CHECK(negedge_ff, true);
+                    SET_CHECK(is_clkinv, true);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, true);
                 } else if (type == "FDSE") {
                     zrst = false;
-                    SET_CHECK(negedge_ff, false);
+                    SET_CHECK(is_clkinv, int_or_default(ff->params, id_IS_C_INVERTED) == 1);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, true);
                 } else if (type == "FDSE_1") {
                     zrst = false;
-                    SET_CHECK(negedge_ff, true);
+                    SET_CHECK(is_clkinv, true);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, true);
                 } else if (type == "FDCE") {
                     zrst = true;
-                    SET_CHECK(negedge_ff, false);
+                    SET_CHECK(is_clkinv, int_or_default(ff->params, id_IS_C_INVERTED) == 1);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, false);
                 } else if (type == "FDCE_1") {
                     zrst = true;
-                    SET_CHECK(negedge_ff, true);
+                    SET_CHECK(is_clkinv, true);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, false);
                 } else if (type == "FDPE") {
                     zrst = false;
-                    SET_CHECK(negedge_ff, false);
+                    SET_CHECK(is_clkinv, int_or_default(ff->params, id_IS_C_INVERTED) == 1);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, false);
                 } else if (type == "FDPE_1") {
                     zrst = false;
-                    SET_CHECK(negedge_ff, true);
+                    SET_CHECK(is_clkinv, true);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, false);
                 } else {
@@ -831,10 +885,6 @@ struct FasmBackend
                 write_bit("ZRST", zrst);
 
                 pop();
-                if (negedge_ff)
-                    SET_CHECK(is_clkinv, true);
-                else
-                    SET_CHECK(is_clkinv, int_or_default(ff->params, id_IS_C_INVERTED) == 1);
 
                 NetInfo *sr = ff->getPort(id_SR), *ce = ff->getPort(id_CE);
 
@@ -847,25 +897,29 @@ struct FasmBackend
                 found_ff = true;
             }
         }
-        // A LUT-RAM shares the half-slice clock inverter with the flipflops: on
-        // 7-series the CLKINV/NOCLKINV bit inverts the clock of every clocked
-        // element of the slice, so a distributed RAM whose write clock is
-        // inverted (the RAM*X1S_1 Unisim variants, or IS_WCLK_INVERTED on an
-        // imported netlist) is expressed by that same bit.  The packer carries
-        // the parameter this far; ignoring it here produced a FASM
-        // byte-identical to the non-inverted design, i.e. a memory written on
-        // the wrong clock edge with a clean exit status.
+        // A LUT-RAM or a shift register shares the half-slice clock inverter
+        // with the flipflops: on 7-series the CLKINV/NOCLKINV bit inverts the
+        // clock of every clocked element of the slice, so a distributed RAM
+        // whose write clock is inverted (the RAM*X1S_1 Unisim variants, or
+        // IS_WCLK_INVERTED on an imported netlist) or a shift register with
+        // IS_CLK_INVERTED (what yosys writes for a negedge SRL16E/SRLC32E; the
+        // packer renames it to IS_WCLK_INVERTED) is expressed by that same
+        // bit.  The packer carries the parameter this far; ignoring it here
+        // produced a FASM byte-identical to the non-inverted design, i.e. a
+        // memory written on the wrong clock edge with a clean exit status.
         bool found_mem = false, mem_clkinv = false;
         for (int i = 0; i < 4; i++) {
             for (int k = 0; k < 2; k++) {
                 CellInfo *lut = lts->cells[(half << 6) | (i << 4) | (k ? BEL_5LUT : BEL_6LUT)];
-                if (lut == nullptr || !lut->attrs.count(id_X_LUT_AS_DRAM))
+                const bool lut_is_memory_or_srl =
+                        lut != nullptr && (lut->attrs.count(id_X_LUT_AS_DRAM) || lut->attrs.count(id_X_LUT_AS_SRL));
+                if (!lut_is_memory_or_srl)
                     continue;
                 const bool lut_clkinv = bool_or_default(lut->params, id_IS_WCLK_INVERTED, false);
                 const bool mem_disagrees = found_mem && (lut_clkinv != mem_clkinv);
                 if (mem_disagrees) {
                     const std::string bel_name = ctx->getBelName(lut->bel).str(ctx);
-                    log_error("FASM: LUT-RAM '%s' (type %s) at bel %s disagrees with its half-slice on "
+                    log_error("FASM: LUT-RAM/SRL '%s' (type %s) at bel %s disagrees with its half-slice on "
                               "'IS_WCLK_INVERTED' (tile %s) -- control-set contention in the placement\n",
                               lut->name.c_str(ctx), lut->type.c_str(ctx), bel_name.c_str(),
                               tname.c_str());
@@ -936,6 +990,17 @@ struct FasmBackend
                 pop();
             }
         }
+        const bool tile_has_no_cells = !lts;
+        if (tile_has_no_cells) {
+            // A tile with no cells at all can still hold route-throughs.  Their site
+            // exit (the [A-D]MUX OUTMUX pip, e.g. BMUX <- B6LUT_O6) is written with the
+            // LUT logic below, which needs tile status; without this the LUT carried the
+            // signal and the OUTMUX never selected it, an open on the net.
+            BelId bel_in_half =
+                    ctx->getBelByLocation(Loc(tile % ctx->chip_info->width, tile / ctx->chip_info->width, half << 6));
+            for (int i = 0; i < 4; i++)
+                write_routing_bel(get_site_wire(bel_in_half, stringf("%cMUX", "ABCD"[i])));
+        }
         if (lts) {
             // Write logic
             BelId bel_in_half =
@@ -964,15 +1029,22 @@ struct FasmBackend
                         if (lut == nullptr)
                             continue;
                         std::string type = str_or_default(lut->attrs, id_X_ORIG_TYPE);
-                        if (type == "RAMD64E" || type == "RAMS64E") {
+                        const bool is_wide_ram = type == "RAMD64E" || type == "RAMS64E";
+                        if (is_wide_ram) {
                             is_ram = true;
-                        } else if (type == "RAMD32" || type == "RAMS32") {
+                        }
+                        const bool is_small_ram = type == "RAMD32" || type == "RAMS32";
+                        if (is_small_ram) {
                             is_ram = true;
                             is_small = true;
-                        } else if (type == "SRL16E") {
+                        }
+                        const bool is_srl16 = type == "SRL16E" || type == "SRLC16E";
+                        if (is_srl16) {
                             is_srl = true;
                             is_small = true;
-                        } else if (type == "SRLC32E") {
+                        }
+                        const bool is_srl32 = type == "SRLC32E";
+                        if (is_srl32) {
                             is_srl = true;
                         }
                         wa7_used |= (lut->getPort(id_WA7) != nullptr);
@@ -1070,18 +1142,139 @@ struct FasmBackend
         }
     }
 
+    // The fast slew of an LVCMOS output of a right-hand HP bank, which depends on its drive strength.
+    static std::string hp_lvcmos_fast_slew_row(const std::string &iostandard, int drive)
+    {
+        const std::string name = iostandard + "_I" + std::to_string(drive);
+        const bool is_4_or_6_ma = drive == 4 || (drive == 6 && iostandard != "LVCMOS18");
+        const bool is_strong = name == "LVCMOS15_I16" || name == "LVCMOS18_I8" || name == "LVCMOS18_I16";
+        const std::string row = is_4_or_6_ma ? "LVCMOS12_I4_I6_LVCMOS15_I4_I6_LVCMOS18_I4"
+                                : is_strong  ? "LVCMOS15_I16_LVCMOS18_I8_I16"
+                                             : name;
+        return row + ".SLEW.FAST";
+    }
+
     struct BankIoConfig
     {
         bool stepdown = false;
-        bool vref = false;
+        // the reference voltage of the bank's single-ended inputs in mV (0: none), and a pad that needs it
+        int vref_mv = 0;
+        const CellInfo *vref_pad = nullptr;
         bool tmds_33 = false;
         bool lvds_25 = false;
         bool only_diff = false;
+        // a pad of the bank writes a DCI split termination
+        bool dci = false;
     };
 
     dict<int, BankIoConfig> ioconfig_by_hclk;
 
+    // Whether a pad says that the VCCO of its high-range bank is 1.8 V or less.  An SSTL, HSTL or HSUL input does not:
+    // it compares the pad with VREF and takes any VCCO (UG471, Table 1-55), unless IN_TERM terminates it to VCCO.
+    bool pad_needs_low_vcco(const CellInfo *pad) const
+    {
+        std::string iostandard = str_or_default(pad->attrs, id_IOSTANDARD, "LVCMOS33");
+        const bool is_pair = boost::starts_with(iostandard, "DIFF_");
+        if (is_pair)
+            iostandard.erase(0, 5);
+        auto is_one_of = [&](const std::vector<std::string> &names) {
+            return std::any_of(names.begin(), names.end(),
+                               [&](const std::string &name) { return boost::starts_with(iostandard, name); });
+        };
+        const bool needs_vcco_to_read = is_one_of({"LVCMOS12", "LVCMOS15", "LVCMOS18", "MOBILE_DDR"});
+        const bool needs_vcco_to_drive = is_one_of({"SSTL", "HSTL", "HSUL"});
+        const bool is_driven = pad->getPort(id_PAD)->driver.cell != nullptr;
+        const bool is_terminated = str_or_default(pad->attrs, id_IN_TERM, "NONE") != "NONE";
+        return needs_vcco_to_read || (needs_vcco_to_drive && (is_driven || is_terminated));
+    }
+
+    // The high-range banks at 1.8 V or less.  Vivado sets STEPDOWN on every pad of such a bank, whatever its standard,
+    // and on none of another bank.
+    pool<int> low_vcco_hclks;
+
     bool warned_dci = false;
+
+    // DIFF_TERM or IBUF_LOW_PWR of the pair of a pad: set on the port in the XDC (set_property
+    // DIFF_TERM TRUE), or a parameter of the differential input buffer, which packing keeps on the
+    // input buffer of the pad.
+    bool pad_inbuf_property(const CellInfo *pad, IdString name, bool default_value) const
+    {
+        auto is_true = [](const Property &value) {
+            const bool is_string = value.is_string;
+            if (is_string) {
+                std::string text = boost::algorithm::to_upper_copy(value.as_string());
+                return text == "TRUE" || text == "1";
+            }
+            return value.as_bool();
+        };
+        auto attr = pad->attrs.find(name);
+        const bool pad_has_property = attr != pad->attrs.end();
+        if (pad_has_property)
+            return is_true(attr->second);
+        const NetInfo *pad_net = pad->getPort(id_PAD);
+        const bool no_pad_net = pad_net == nullptr;
+        if (no_pad_net)
+            return default_value;
+        for (auto &usr : pad_net->users) {
+            const bool user_is_inbuf = boost::contains(usr.cell->type.str(ctx), "INBUF");
+            const bool skip_user = !user_is_inbuf || usr.port != id_PAD;
+            if (skip_user)
+                continue;
+            auto param = usr.cell->params.find(name);
+            const bool inbuf_has_property = param != usr.cell->params.end();
+            if (inbuf_has_property)
+                return is_true(param->second);
+        }
+        return default_value;
+    }
+
+    // A single-ended SSTL, HSTL or HSUL input compares its pad with VREF, half the standard's VCCO (UG471, Table 1-55),
+    // which the name of the standard tells: 1.5 V if it names none (HSTL_I, HSTL_II).  A bank has one VREF, and Vivado
+    // stops on a bank whose inputs need two ([DRC BIVR-1]).  As Vivado does, VREF is generated in the chip at the value
+    // of the standard, whatever INTERNAL_VREF the XDC gives the bank.
+    void set_bank_vref(const CellInfo *pad, int hclk, const std::string &iostandard)
+    {
+        const bool is_1v2 = boost::contains(iostandard, "12");
+        const bool is_1v35 = boost::contains(iostandard, "135");
+        const bool is_1v8 = boost::contains(iostandard, "18");
+        const int vref_mv = is_1v2 ? 600 : is_1v35 ? 675 : is_1v8 ? 900 : 750;
+        BankIoConfig &bank = ioconfig_by_hclk[hclk];
+        const bool bank_has_another_vref = bank.vref_mv != 0 && bank.vref_mv != vref_mv;
+        if (bank_has_another_vref)
+            log_error("'%s' and '%s' are inputs of the same bank but need different reference voltages (%d mV and "
+                      "%d mV)\n",
+                      bank.vref_pad->name.c_str(ctx), pad->name.c_str(ctx), bank.vref_mv, vref_mv);
+        bank.vref_mv = vref_mv;
+        bank.vref_pad = pad;
+    }
+
+    // The drive row and the fast slew row of a high-range output whose standard has one strength.  Most of them drive
+    // as an LVCMOS output of some strength does, bit by bit in Vivado's bitstreams, so they take its row.
+    struct HrOutputRows
+    {
+        std::string drive;
+        std::string fast_slew;
+    };
+    static const HrOutputRows *hr_output_rows(const std::string &iostandard)
+    {
+        static const std::map<std::string, HrOutputRows> rows = {
+                {"BLVDS_25", {"LVCMOS25.DRIVE.I16", "LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL.SLEW.FAST"}},
+                {"HSTL_I", {"LVCMOS15.DRIVE.I8", "HSTL_I_HSTL_II_HSTL_I_18.SLEW.FAST"}},
+                {"HSTL_I_18", {"LVCMOS18.DRIVE.I16", "HSTL_I_HSTL_II_HSTL_I_18.SLEW.FAST"}},
+                {"HSTL_II", {"HSTL_II.DRIVE.I_FIXED", "HSTL_I_HSTL_II_HSTL_I_18.SLEW.FAST"}},
+                {"HSTL_II_18", {"HSTL_II_18.DRIVE.I_FIXED", "HSTL_II_18_SSTL18_I_SSTL18_II.SLEW.FAST"}},
+                {"HSUL_12", {"LVCMOS12.DRIVE.I12", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"MOBILE_DDR",
+                 {"LVCMOS18.DRIVE.I12_I8", "LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL.SLEW.FAST"}},
+                {"SSTL135", {"SSTL135.DRIVE.I_FIXED", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL135_R", {"LVCMOS12_LVCMOS25.DRIVE.I8", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL15", {"LVCMOS15_SSTL15.DRIVE.I16_I_FIXED", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL15_R", {"LVCMOS15.DRIVE.I8", "SSTL135_SSTL15.SLEW.FAST"}},
+                {"SSTL18_I", {"LVCMOS18.DRIVE.I12_I8", "HSTL_II_18_SSTL18_I_SSTL18_II.SLEW.FAST"}},
+                {"SSTL18_II", {"LVCMOS25.DRIVE.I16", "HSTL_II_18_SSTL18_I_SSTL18_II.SLEW.FAST"}}};
+        auto found = rows.find(iostandard);
+        return found == rows.end() ? nullptr : &found->second;
+    }
 
     void write_io_config(CellInfo *pad)
     {
@@ -1135,6 +1328,24 @@ struct FasmBackend
             }
             return false;
         };
+        // Whether a cell of the OLOGIC beside this pad -- an ODDR on its data or
+        // on its tristate, or an OSERDESE2 -- drives the pad's output buffer.
+        auto pad_driven_by_ologic_cell = [&]() {
+            CellInfo *obuf = pad_net->driver.cell;
+            for (auto &port : obuf->ports) {
+                NetInfo *net = port.second.net;
+                const bool is_driven_input =
+                        port.second.type == PORT_IN && net != nullptr && net->driver.cell != nullptr;
+                if (!is_driven_input)
+                    continue;
+                const bool driver_is_ologic_cell =
+                        net->driver.cell->type.in(id_OLOGICE2_OUTFF, id_OLOGICE3_OUTFF, id_OLOGICE2_TFF,
+                                                  id_OLOGICE3_TFF, id_OSERDESE2_OSERDESE2);
+                if (driver_is_ologic_cell)
+                    return true;
+            }
+            return false;
+        };
         bool is_output = false, is_input = false;
         if (pad_net->driver.cell != nullptr)
             is_output = true;
@@ -1144,11 +1355,23 @@ struct FasmBackend
         std::string tile = uarch->tile_name(pad->bel.tile);
         push(tile);
 
-        if (boost::ends_with(iostandard, "_T_DCI")) {
+        // The DCI variants of a standard (UG471, "7 Series FPGA DCI"): _DCI keeps the pad's split termination
+        // always present, _T_DCI only while its output is 3-stated.  The pad is configured as the standard without
+        // the suffix and the termination is written on top of it, further down.  A right-hand HP bank of kintex7
+        // and zynq7 has the rows for that (measured with Vivado on xc7k160t and xc7z035); anywhere else the suffix
+        // is dropped with a warning, as before.
+        const std::string given_iostandard = iostandard;
+        const bool is_t_dci = boost::ends_with(iostandard, "_T_DCI");
+        const bool is_dci = !is_t_dci && boost::ends_with(iostandard, "_DCI");
+        const bool has_dci_suffix = is_t_dci || is_dci;
+        const bool dci_has_rows = boost::starts_with(tile, "RIOB18_") && !device_is_virtex7();
+        if (has_dci_suffix)
+            iostandard.erase(iostandard.size() - (is_t_dci ? 6 : 4));
+        const bool dci_dropped = has_dci_suffix && !dci_has_rows;
+        if (dci_dropped) {
             if (!warned_dci)
                 log_warning("DCI is not supported, will be removed.\n");
             warned_dci = true;
-            iostandard.erase(iostandard.size() - 6, iostandard.size());
         }
 
         bool is_riob18 = boost::starts_with(tile, "RIOB18_");
@@ -1183,24 +1406,58 @@ struct FasmBackend
         bool has_diff_prefix = boost::starts_with(iostandard, "DIFF_");
         bool is_tmds33 = iostandard == "TMDS_33";
         bool is_lvds25 = iostandard == "LVDS_25";
-        bool is_lvds = boost::starts_with(iostandard, "LVDS");
+        bool is_lvds = boost::starts_with(iostandard, "LVDS") || iostandard == "BLVDS_25";
         bool only_diff = is_tmds33 || is_lvds25;
         bool is_diff = is_tmds33 || is_lvds || has_diff_prefix;
         if (has_diff_prefix)
             iostandard.erase(0, 5);
-        bool is_sstl = iostandard == "SSTL12" || iostandard == "SSTL135" || iostandard == "SSTL15";
-
-        bool is_right_hp_diff_input_master = is_riob18 && is_input && is_diff && is_master_half;
-        if (is_right_hp_diff_input_master)
-            write_bit("IBUFDS_BANK_GLUE");
+        // HSTL and HSUL inputs have the receiver of SSTL, which compares the pad with VREF, and MOBILE_DDR the one of
+        // LVCMOS18.  check_valid_pad leaves only SSTL12, SSTL135 and SSTL15 for the outputs of an HP bank.
+        bool is_sstl = boost::starts_with(iostandard, "SSTL") || boost::starts_with(iostandard, "HSTL") ||
+                       boost::starts_with(iostandard, "HSUL");
+        is_low_volt_lvcmos |= iostandard == "MOBILE_DDR";
 
         int hclk = uarch->hclk_for_iob(pad->bel);
 
-        if (only_diff)
+        // The split termination of a DCI pad, the same three bits per half for SSTL12, SSTL135 and SSTL15 and for
+        // both halves of a DIFF_ pair: two that turn it on, and for _T_DCI a third that keeps it off while the
+        // output drives.  Vivado accepts _T_DCI on a bidirectional port only and the class I _DCI standards on an
+        // input or an output only, and stops on the rest ([Place 30-49]); so does this.  A _DCI output has no
+        // termination, and Vivado writes nothing of DCI for it: not the pad, not the bank, not the device.
+        const bool dci_written = has_dci_suffix && dci_has_rows;
+        if (dci_written) {
+            const bool dci_standard_supported =
+                    iostandard == "SSTL12" || iostandard == "SSTL135" || iostandard == "SSTL15";
+            if (!dci_standard_supported)
+                log_error("'%s': IO standard %s is not supported (DCI is written for SSTL12, SSTL135 and SSTL15 and "
+                          "their DIFF_ forms)\n",
+                          pad->name.c_str(ctx), given_iostandard.c_str());
+            const bool is_bidirectional = is_input && is_output;
+            const bool t_dci_not_bidirectional = is_t_dci && !is_bidirectional;
+            if (t_dci_not_bidirectional)
+                log_error("'%s' is %s but has IO standard %s, which only supports bidirectional ports\n",
+                          pad->name.c_str(ctx), is_input ? "an input" : "an output", given_iostandard.c_str());
+            const bool dci_bidirectional = is_dci && is_bidirectional;
+            if (dci_bidirectional)
+                log_error("'%s' is bidirectional but has IO standard %s, which only supports inputs or outputs\n",
+                          pad->name.c_str(ctx), given_iostandard.c_str());
+            const bool pad_is_terminated = is_t_dci || is_input;
+            if (pad_is_terminated) {
+                write_bit(std::string("SSTL12_SSTL135_SSTL15.") + (is_t_dci ? "T_DCI" : "DCI") + ".SPLIT_TERM");
+                ioconfig_by_hclk[hclk].dci = true;
+            }
+        }
+
+        // The bank bits of LVDS_25 and TMDS_33 belong to their outputs: Vivado sets none for an input, not even for one
+        // with DIFF_TERM.
+        const bool drives_only_diff = is_output && only_diff;
+        if (drives_only_diff)
             ioconfig_by_hclk[hclk].only_diff = true;
-        if (is_tmds33)
+        const bool drives_tmds33 = is_output && is_tmds33;
+        if (drives_tmds33)
             ioconfig_by_hclk[hclk].tmds_33 = true;
-        if (is_lvds25)
+        const bool drives_lvds25 = is_output && is_lvds25;
+        if (drives_lvds25)
             ioconfig_by_hclk[hclk].lvds_25 = true;
 
         if (is_output) {
@@ -1214,19 +1471,48 @@ struct FasmBackend
                 log_error("high performance banks (RIOB18) do not support IO standard %s\n", iostandard.c_str());
 
             bool is_lvcmos15_or_18 = iostandard == "LVCMOS18" || iostandard == "LVCMOS15";
-            if (iostandard == "SSTL135")
+            // On a right-hand HP bank each drive strength of LVCMOS12, LVCMOS15
+            // and LVCMOS18 is a code of its own over thirteen bits per half,
+            // and its row is <standard>.DRIVE.I<mA>.  The grouped rows below
+            // cover only part of those bits.  The LVCMOS15_LVCMOS18 one is
+            // LVCMOS18 at 12 mA exactly, so every other LVCMOS18 strength and
+            // every LVCMOS15 one came out as that one; the LVCMOS12 one is
+            // none of its four.  Measured on Vivado bitstreams of every
+            // strength, with the same codes on z030, z100 and k160, and on the
+            // SING pads (IO_0, IO_25) as on the others.  Virtex-7 keeps the old
+            // rows: the 485T is outside the Vivado licence these were measured
+            // with.
+            const bool drive_has_own_row = is_riob18 && is_low_volt_lvcmos && !device_is_virtex7();
+            // Except for LVCMOS15 at 12 mA (a DDR3 reset), the one LVCMOS15 code
+            // seen in a Vivado bitstream of the 485T.  Its database has the row
+            // on both sides, SING tiles too.
+            const bool is_virtex7_lvcmos15_12ma =
+                    device_is_virtex7() && is_hp_bank && iostandard == "LVCMOS15" && drive == 12;
+            const HrOutputRows *hr_rows = is_hp_bank ? nullptr : hr_output_rows(iostandard);
+            const bool has_hr_rows = hr_rows != nullptr;
+            if (has_hr_rows)
+                write_bit(hr_rows->drive);
+            else if (iostandard == "SSTL135")
                 write_bit("SSTL135.DRIVE.I_FIXED");
+            else if (drive_has_own_row) {
+                const bool is_2_to_8_ma = drive == 2 || drive == 4 || drive == 6 || drive == 8;
+                const bool is_12_or_16_ma = iostandard != "LVCMOS12" && (drive == 12 || drive == 16);
+                const bool drive_exists = is_2_to_8_ma || is_12_or_16_ma;
+                if (!drive_exists)
+                    log_error("'%s': %s has no drive strength of %d mA on a high performance bank\n",
+                              pad->name.c_str(ctx), iostandard.c_str(), drive);
+                write_bit(iostandard + ".DRIVE.I" + std::to_string(drive));
+            } else if (is_virtex7_lvcmos15_12ma)
+                write_bit("LVCMOS15.DRIVE.I12");
             else if (is_hp_bank) {
                 if (is_lvcmos15_or_18) {
                     write_bit("LVCMOS15_LVCMOS18.DRIVE.I12_I16_I2_I4_I6_I8");
-                    // Drive strength is encoded by which of several
-                    // overlapping feature bits are set, not by one bit per
-                    // level: the bit above is shared by {2,4,6,8,12,16} mA and
-                    // narrows to 12 or 8 only when this one joins it.  The
-                    // branch that writes it lived in the non-HP chain below,
-                    // so an HP-bank pad silently got some other strength.
-                    bool lvcmos18_drive_12_or_8 = iostandard == "LVCMOS18" && (drive == 12 || drive == 8);
-                    if (lvcmos18_drive_12_or_8 && !is_sing)
+                    // On Virtex-7 that row alone is LVCMOS18 at 12 mA, the
+                    // one strength check_valid_pad lets an output have there.
+                    // The LIOB18 database also names its bits I12_I8; the
+                    // RIOB18 one has no such row.
+                    const bool has_i12_i8_row = is_liob18 && !is_sing && iostandard == "LVCMOS18";
+                    if (has_i12_i8_row)
                         write_bit("LVCMOS18.DRIVE.I12_I8");
                 }
                 else if (iostandard == "LVCMOS12")
@@ -1245,6 +1531,12 @@ struct FasmBackend
                         write_bit("LVDS.DRIVE.I_FIXED");
                         write_bit("LVDS.OUT");
                     }
+                    // A bank that drives an LVDS pair has bits of its own, as
+                    // one that drives LVDS_25 or TMDS_33 has (Vivado on
+                    // xc7k160t, xc7z030 and xc7z035).
+                    const bool bank_is_measured = is_riob18 && !device_is_virtex7();
+                    if (bank_is_measured)
+                        ioconfig_by_hclk[hclk].only_diff = true;
                 }
                 else if (is_sstl) {
                     write_bit(iostandard + ".DRIVE.I_FIXED");
@@ -1256,21 +1548,24 @@ struct FasmBackend
                 } else if (iostandard == "LVDS_25" && yLoc == 0) {
                     write_bit("LVDS_25.DRIVE.I_FIXED");
                     write_bit("LVDS_25.OUT");
-                } else if ((iostandard == "LVCMOS15" && drive == 16) || iostandard == "SSTL15")
+                } else if (iostandard == "LVCMOS15" && drive == 16)
                     write_bit("LVCMOS15_SSTL15.DRIVE.I16_I_FIXED");
                 else if (iostandard == "LVCMOS18" && (drive == 12 || drive == 8))
                     write_bit("LVCMOS18.DRIVE.I12_I8");
                 // prjxray-db names both patterns as covering DRIVE=12
-                // (I12_I8 and I12_I16), which cannot both be right.  The tie is
-                // broken by the four Vivado-built references in
-                // prjxray-db/artix7/harness/{arty-a7/{swbut,uart,pmod},basys3/swbut}:
-                // across all 35 LVCMOS33 output pads at Vivado's default drive
-                // the pattern is I12_I16, and I12_I8 does not occur once.  So 12
-                // belongs with 16 here, and I12_I8 is left to its other member, 8.
-                else if ((iostandard == "LVCMOS33" && (drive == 16 || drive == 12)) ||
-                         (iostandard == "LVTTL" && (drive == 16 || drive == 12)))
+                // (I12_I8 and I12_I16), which cannot both be right.  Vivado
+                // settles it per standard (a Vivado build of every drive of
+                // each, and the four references in
+                // prjxray-db/artix7/harness/{arty-a7/{swbut,uart,pmod},basys3/swbut}):
+                // LVCMOS33 at its default drive 12 is I12_I16, and its drive
+                // 16 has a pattern of its own, LVCMOS33.DRIVE.I16; LVTTL
+                // drive 12 is I12_I8 and drive 16 is I12_I16.
+                else if (iostandard == "LVCMOS33" && drive == 16)
+                    write_bit("LVCMOS33.DRIVE.I16");
+                else if ((iostandard == "LVCMOS33" && drive == 12) || (iostandard == "LVTTL" && drive == 16))
                     write_bit("LVCMOS33_LVTTL.DRIVE.I12_I16");
-                else if ((iostandard == "LVCMOS33" && drive == 8) || (iostandard == "LVTTL" && drive == 8))
+                else if ((iostandard == "LVCMOS33" && drive == 8) ||
+                         (iostandard == "LVTTL" && (drive == 8 || drive == 12)))
                     write_bit("LVCMOS33_LVTTL.DRIVE.I12_I8");
                 else if ((iostandard == "LVCMOS33" && drive == 4) || (iostandard == "LVTTL" && drive == 4))
                     write_bit("LVCMOS33_LVTTL.DRIVE.I4");
@@ -1290,32 +1585,42 @@ struct FasmBackend
             // SLEW
             bool hp_bank_slow_slew = is_hp_bank && slew == "SLOW";
             if (hp_bank_slow_slew) {
-                if (!is_sing) {
-                    if (iostandard == "SSTL135")
-                        write_bit("SSTL135.SLEW.SLOW");
-                    else if (iostandard == "SSTL15")
-                        write_bit("SSTL15.SLEW.SLOW");
-                    else {
-                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
-                        // A left-hand HP bank sets the wide alias too -- the
-                        // input path above already does, and a golden Vivado
-                        // build of examples/vc707-telegraph sets both on every
-                        // driven LIOB18 half.  segbits_riob18.db defines no
-                        // such key, hence the LIOB18 guard.
-                        if (is_liob18)
-                            write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW."
-                                      "SLOW");
-                    }
+                // SSTL12 and SSTL135 share one slow slew, SSTL15 has its own,
+                // and neither is the all-cleared slow slew of LVCMOS.  A SING
+                // pad takes them too (Vivado on xc7k160t and xc7z035), but the
+                // Virtex-7 database has no such row for its SING tiles.
+                const bool sstl_slow_has_row = is_sstl && !(is_sing && device_is_virtex7());
+                if (sstl_slow_has_row)
+                    write_bit(iostandard == "SSTL15" ? "SSTL15.SLEW.SLOW" : "SSTL12_SSTL135.SLEW.SLOW");
+                const bool takes_lvcmos_slow = !is_sstl && !is_sing;
+                if (takes_lvcmos_slow) {
+                    write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
+                    // A left-hand HP bank sets the wide alias too -- the
+                    // input path above already does, and a golden Vivado
+                    // build of examples/vc707-telegraph sets both on every
+                    // driven LIOB18 half.  segbits_riob18.db defines no
+                    // such key, hence the LIOB18 guard.
+                    if (is_liob18)
+                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW.SLOW");
                 }
             } else if (slew == "SLOW") {
-                if (iostandard != "LVDS_25" && iostandard != "TMDS_33")
+                const bool has_slew = iostandard != "LVDS_25" && iostandard != "TMDS_33" && iostandard != "BLVDS_25";
+                if (has_slew)
                     write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL_SSTL135_SSTL15.SLEW.SLOW");
-            } else if (is_hp_bank)
+            } else if (drive_has_own_row)
+                write_bit(hp_lvcmos_fast_slew_row(iostandard, drive));
+            else if (is_hp_bank)
                 write_bit(iostandard + ".SLEW.FAST");
-            else if (iostandard == "SSTL135" || iostandard == "SSTL15")
-                write_bit("SSTL135_SSTL15.SLEW.FAST");
+            else if (has_hr_rows)
+                write_bit(hr_rows->fast_slew);
             else
                 write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVTTL.SLEW.FAST");
+
+            // DCITERMDISABLE.I, like IBUFDISABLE.I below, is a site feature
+            // that the route to the pin does not set.
+            const bool term_disable_is_used = pad_net->driver.cell->getPort(id_DCITERMDISABLE) != nullptr;
+            if (term_disable_is_used)
+                write_bit("DCITERMDISABLE.I");
 
             // The mirror of IBUF_HP_BANK_GLUE on the input path: a driven half
             // of a left-hand HP bank carries a bank-level glue bit.  The
@@ -1324,8 +1629,17 @@ struct FasmBackend
             // driven LIOB18 output half.  SING tiles are included: their own
             // segbits_liob18_sing.db defines IOB_Y{0,1}.OBUF_HP_BANK_GLUE, so
             // the earlier !is_sing skip dropped a real, expressible bit.
+            //
+            // Its three bits are not the IOB's, though: they are OQUSED, OMUX.D1
+            // and OSERDES.DATA_RATE_TQ.BUF of the OLOGIC beside it, which is how
+            // an OLOGIC is set when it only passes the fabric signal through.
+            // When an OLOGIC cell drives the pad, that cell configures the site,
+            // and the glue would add OMUX.D1, driving the pad from D1 around the
+            // register, and DATA_RATE_TQ.BUF, which contradicts the
+            // DATA_RATE_TQ.DDR of an ODDR on T.  Vivado writes neither there.
             bool is_left_hp_single_ended = is_liob18 && !is_diff;
-            if (is_left_hp_single_ended)
+            const bool ologic_passes_through = is_left_hp_single_ended && !pad_driven_by_ologic_cell();
+            if (ologic_passes_through)
                 write_bit("OBUF_HP_BANK_GLUE");
         }
 
@@ -1376,7 +1690,10 @@ struct FasmBackend
                     // the IN_ONLY keys.  Taken from bit2fasm of the same SoC
                     // (LIOB18_X81Y6), not inferred.
                     if (!partner_pad_is_input()) {
-                        write_bit("IBUF_HP_BANK_GLUE");
+                        // The bit of ILOGIC_Y0.ZINV_D under another name.
+                        const bool ilogic_inverts_d = pad_nets_inverted.count(pad_net->name) != 0;
+                        if (!ilogic_inverts_d)
+                            write_bit("IBUF_HP_BANK_GLUE");
                         write_bit("LVCMOS12_LVCMOS15.IN");
                     }
                     write_bit("LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY");
@@ -1402,20 +1719,33 @@ struct FasmBackend
             // left-hand block above is the mirror of this one, but the two
             // tile types do not share a feature vocabulary: RIOB18 has no
             // IBUF_HP_BANK_GLUE, no STEPDOWN and no wide
-            // LVCMOS..._LVTTL_SSTL135_SSTL15.SLEW.SLOW alias.  The set below
-            // is what a reference bitstream sets for an LVCMOS18 input on
-            // bank 38, including the partner half's slew and pulldown.
-            bool is_right_hp_single_ended_input_master = is_riob18 && !is_output && !is_diff && is_master_half;
+            // LVCMOS..._LVTTL_SSTL135_SSTL15.SLEW.SLOW alias.
+            //
+            // The enable and IN_ONLY are written below, for either half, as
+            // LVCMOS12_LVCMOS15_LVCMOS18.IN and
+            // LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY: the
+            // names a Vivado bitstream for such an input decodes to on zynq7.
+            // This block wrote LVCMOS12_LVCMOS15.IN and
+            // LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY on top.  The
+            // zynq7 database has neither for RIOB18, so an input on IOB_Y0 of
+            // a z030/z045/z100 HP bank did not assemble; and kintex7's short
+            // .IN also clears 39_01, IOB_Y1's enable, so neither did a tile
+            // whose IOB_Y1 receives too.
+            const bool is_right_hp_single_ended_input_master = is_riob18 && !is_output && !is_diff && is_master_half;
             if (is_right_hp_single_ended_input_master) {
                 write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
-                write_bit("LVCMOS12_LVCMOS15.IN");
-                write_bit("LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY");
 
-                std::string saved = fasm_ctx.back();
-                fasm_ctx.back() = "IOB_Y1";
-                write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
-                write_bit("PULLTYPE.PULLDOWN");
-                fasm_ctx.back() = saved;
+                // The partner half, when nothing is bound to it, takes the
+                // bank's slew and is pulled down.  A partner in use describes
+                // itself, and its own PULLTYPE contradicts the pulldown.
+                const bool describe_unused_partner = partner_pad_unused();
+                if (describe_unused_partner) {
+                    std::string saved = fasm_ctx.back();
+                    fasm_ctx.back() = "IOB_Y1";
+                    write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
+                    write_bit("PULLTYPE.PULLDOWN");
+                    fasm_ctx.back() = saved;
+                }
             }
             if (!is_diff) {
                 if (iostandard == "LVCMOS33" || iostandard == "LVTTL" || iostandard == "LVCMOS25") {
@@ -1427,7 +1757,7 @@ struct FasmBackend
                 }
 
                 if (is_sstl) {
-                    ioconfig_by_hclk[hclk].vref = true;
+                    set_bank_vref(pad, hclk, iostandard);
                     if (!is_riob18)
                         write_bit("SSTL135_SSTL15.IN");
 
@@ -1437,6 +1767,12 @@ struct FasmBackend
 
                     if (!is_riob18 && pad->attrs.count(id_IN_TERM))
                         write_bit("IN_TERM." + pad->attrs.at(id_IN_TERM).as_string());
+
+                    // IBUF_LOW_PWR, which pack_io() leaves on the pad
+                    const bool is_low_power = boolstr_or_default(pad->attrs, ctx->id("IBUF_LOW_PWR"), true);
+                    const bool high_performance_receiver = !is_low_power && !device_is_virtex7();
+                    if (high_performance_receiver)
+                        write_bit("ZIBUF_LOW_PWR");
                 }
 
                 // The two halves share this bit, with opposite polarity, so
@@ -1460,14 +1796,32 @@ struct FasmBackend
                         write_bit("LVCMOS12_LVCMOS15_LVCMOS18.IN");
                     else if (is_output) {
                         // Both halves drive as well as receive -- SD cmd and
-                        // data.  Vivado sets the shared bit once, from IOB_Y1,
-                        // and gives IOB_Y0 the bank glue (LIOB18_X81Y10).
+                        // data.  IOB_Y1 sets its .IN and IOB_Y0 the bank glue
+                        // (LIOB18_X81Y10).  IOB_Y0 also needs its own .IN: the
+                        // VC707's BPI flash data pads (a Vivado bitstream,
+                        // LIOB18_X81Y83) set it, and without it those pads read
+                        // as constants -- the flash then looked silent.
+                        // The glue is a left-bank key only: RIOB18 has no
+                        // IOB_Y0.IBUF_HP_BANK_GLUE and fasm2frames stops at
+                        // it, while Vivado sets just the two .IN there
+                        // (xc7z030/z100/k160t, the two halves as IOBUF and
+                        // input, site bits identical without the glue).
                         if (yLoc == 1)
                             write_bit("LVCMOS12_LVCMOS15_LVCMOS18.IN");
-                        else
-                            write_bit("IBUF_HP_BANK_GLUE");
+                        else {
+                            if (is_liob18)
+                                write_bit("IBUF_HP_BANK_GLUE");
+                            write_bit("LVCMOS12_LVCMOS15_LVCMOS18.IN");
+                        }
                     }
-                    // else: two pure inputs, and Vivado describes neither.
+                    else {
+                        // Two pure inputs.  Vivado sets each half's own .IN (bit2fasm of LIOB18_X81Y128,
+                        // the VC707 CPU_RESET tile, shows IOB_Y0.IN and IOB_Y1.IN both set).  This used
+                        // to write neither, because the database's IOB_Y0.IN carried IOB_Y1's bit as a
+                        // negated !39_01 and the pair could not be described; the database no longer does
+                        // (prjxray-db 43af59b), and with neither written both inputs read as constant high.
+                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18.IN");
+                    }
                 }
             } else /* is_diff */ {
                 if (is_riob18) {
@@ -1475,11 +1829,19 @@ struct FasmBackend
                     // on the P half; both halves use the high-performance slew.
                     if (yLoc == 0) {
                         write_bit("LVDS_SSTL12_SSTL135_SSTL15.IN_DIFF");
-                        write_bit("SSTL12_SSTL135_SSTL15.IN_DIFF");
-                        std::string saved = fasm_ctx.back();
-                        fasm_ctx.back() = "DIFF";
-                        write_bit("ZIBUF_LOW_PWR");
-                        fasm_ctx.back() = saved;
+                        // The 100 ohm termination of an LVDS pair, which the
+                        // Kintex-7 and Virtex-7 databases call a glue.
+                        const bool emit_hp_diff_term = is_lvds && pad_inbuf_property(pad, id_DIFF_TERM, false);
+                        if (emit_hp_diff_term)
+                            write_bit(device_is_zynq7() ? "LVDS.DIFF_TERM" : "IBUFDS_BANK_GLUE");
+                        const bool low_power = pad_inbuf_property(pad, ctx->id("IBUF_LOW_PWR"), true);
+                        const bool high_performance_receiver = !low_power;
+                        if (high_performance_receiver) {
+                            std::string saved = fasm_ctx.back();
+                            fasm_ctx.back() = "DIFF";
+                            write_bit("ZIBUF_LOW_PWR");
+                            fasm_ctx.back() = saved;
+                        }
                     }
                     // ...but only on an input-ONLY pad.  HP-bank slew is one
                     // shared bit, so on a bidirectional diff pad (DDR3 DQS,
@@ -1489,30 +1851,85 @@ struct FasmBackend
                     // direction owns the slew choice.
                     if (!is_output)
                         write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
+                } else if (is_liob18) {
+                    // The left-hand HP receiver, from a reference bitstream (an
+                    // IBUFDS LVDS on the VC707 USER_CLOCK pins, LIOB18_X81Y79):
+                    // the P half alone is set, with the same IN_DIFF bits as the
+                    // right-hand side.  The database's LIOB18 LVDS.IN_DIFF key
+                    // clears one of them (!38_126), so the SSTL key is the one
+                    // that matches; nothing on the N half.
+                    const bool is_p_half = yLoc == 0;
+                    if (is_p_half) {
+                        write_bit("SSTL12_SSTL135_SSTL15.IN_DIFF");
+                        if (!is_output)
+                            write_bit("IBUF_HP_BANK_GLUE");
+                        std::string saved = fasm_ctx.back();
+                        fasm_ctx.back() = "DIFF";
+                        write_bit("ZIBUF_LOW_PWR");
+                        fasm_ctx.back() = saved;
+                    }
+                    // As on the right-hand side, and as Vivado's bitstream
+                    // decodes (both halves of LIOB18_X81Y79 for an input-only
+                    // IBUFDS).  The feature is all cleared bits in the
+                    // database, so the frames are the same either way.
+                    if (!is_output)
+                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18.SLEW.SLOW");
+                } else if (is_tmds33) {
+                    // TMDS_33 has a receiver key of its own, on both halves.
+                    write_bit("TMDS_33.IN_DIFF");
                 } else {
-                    if (iostandard == "TDMS_33")
-                        write_bit("TDMS_33.IN_DIFF");
-                    else
-                        write_bit("LVDS_25_SSTL135_SSTL15.IN_DIFF");
+                    write_bit("LVDS_25_SSTL135_SSTL15.IN_DIFF");
+                    // The 100 ohm termination of an LVDS_25 input pair (DIFF_TERM TRUE, from the
+                    // XDC or the IBUFDS), configured on the P half as Vivado does. It needs a
+                    // database with the HR IOB33 LVDS_25.DIFF_TERM feature.
+                    const bool emit_diff_term =
+                            is_lvds25 && is_master_half && pad_inbuf_property(pad, id_DIFF_TERM, false);
+                    if (emit_diff_term)
+                        // The driver of a bidirectional pair sets these bits, and the row clears another of its bits.
+                        write_bit("LVDS_25.DIFF_TERM", !is_output);
                 }
 
                 if (pad->attrs.count(id_IN_TERM))
                     write_bit("IN_TERM." + pad->attrs.at(id_IN_TERM).as_string());
+
+                // IBUF_LOW_PWR FALSE, which pack_io() leaves on the pad: one feature for the two halves of an HR pair
+                const bool is_hr_master_half = !is_hp_bank && is_master_half;
+                const bool is_low_power = boolstr_or_default(pad->attrs, ctx->id("IBUF_LOW_PWR"), true);
+                const bool high_performance_hr_pair = is_hr_master_half && !is_low_power;
+                if (high_performance_hr_pair) {
+                    std::string saved = fasm_ctx.back();
+                    fasm_ctx.back() = "DIFF";
+                    write_bit("ZIBUF_LOW_PWR");
+                    fasm_ctx.back() = saved;
+                }
             }
 
             // IN_ONLY
             if (!is_output) {
-                if (is_riob18) {
-                    bool is_diff_master_half = is_diff && is_master_half;
-                    if (is_diff_master_half) {
-                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY");
-                        write_bit("LVCMOS12_LVCMOS15_SSTL12_SSTL135_SSTL15.IN_ONLY");
-                    } else
-                        write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY");
-                } else
+                if (is_riob18)
+                    write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY");
+                else
                     write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVDS_25_LVTTL_SSTL135_SSTL15_TMDS_33.IN_"
                               "ONLY");
             }
+
+            // IBUFDISABLE.I and INTERMDISABLE.I are site features, not pips.
+            // The route into the IOI does not set them. Vivado sets each on
+            // every half whose input buffer has that port connected.
+            CellInfo *pad_inbuf = nullptr;
+            for (auto &usr : pad_net->users) {
+                const bool user_is_inbuf = boost::contains(usr.cell->type.str(ctx), "INBUF");
+                const bool on_pad_port = usr.port == id_PAD;
+                const bool this_pad_inbuf = user_is_inbuf && on_pad_port;
+                if (this_pad_inbuf)
+                    pad_inbuf = usr.cell;
+            }
+            const bool disable_is_used = pad_inbuf != nullptr && pad_inbuf->getPort(id_IBUFDISABLE) != nullptr;
+            if (disable_is_used)
+                write_bit("IBUFDISABLE.I");
+            const bool interm_is_used = pad_inbuf != nullptr && pad_inbuf->getPort(id_INTERMDISABLE) != nullptr;
+            if (interm_is_used)
+                write_bit("INTERMDISABLE.I");
         }
 
         // STEPDOWN is a left-hand HP feature: segbits_riob18.db defines no
@@ -1524,11 +1941,12 @@ struct FasmBackend
         // implicitly by only firing for inputs; widening it to outputs has to
         // exclude SING explicitly.
         bool bank_supports_stepdown = !is_hp_bank || (is_liob18 && !is_diff && !is_sing);
-        bool standard_uses_stepdown = is_low_volt_lvcmos || is_sstl;
-        if (bank_supports_stepdown && standard_uses_stepdown) {
-            if (iostandard == "SSTL12") {
-                log_error("SSTL12 is only available on high performance banks.");
-            }
+        const bool sstl12_is_misplaced = bank_supports_stepdown && iostandard == "SSTL12";
+        if (sstl12_is_misplaced)
+            log_error("SSTL12 is only available on high performance banks.\n");
+        const bool bank_is_low_voltage = is_hp_bank ? is_low_volt_lvcmos || is_sstl : low_vcco_hclks.count(hclk) != 0;
+        const bool writes_stepdown = bank_supports_stepdown && bank_is_low_voltage;
+        if (writes_stepdown) {
             write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL135_SSTL15.STEPDOWN");
             ioconfig_by_hclk[hclk].stepdown = true;
             is_stepdown = true;
@@ -1553,6 +1971,11 @@ struct FasmBackend
             bool is_hp_lvds_slave_half = is_hp_bank && iostandard == "LVDS" && yLoc == 1;
             if (is_hp_lvds_slave_half)
                 write_bit("LVCMOS12_LVCMOS15_LVCMOS18_SSTL12_SSTL135_SSTL15.IN_ONLY");
+            // The same holds for LVDS_25 on a high-range bank: the slave half
+            // is input-only, as it already is for TMDS_33 below.
+            const bool is_hr_lvds25_slave_half = !is_hp_bank && is_lvds25 && yLoc == 1;
+            if (is_hr_lvds25_slave_half)
+                write_bit("LVCMOS12_LVCMOS15_LVCMOS18_LVCMOS25_LVCMOS33_LVDS_25_LVTTL_SSTL135_SSTL15_TMDS_33.IN_ONLY");
             if (is_tmds33 && yLoc == 1) {
                 if (pad->attrs.count(id_IN_TERM))
                     write_bit("IN_TERM." + pad->attrs.at(id_IN_TERM).as_string());
@@ -1577,10 +2000,13 @@ struct FasmBackend
         // OUT_DIFF belongs to the pseudo-differential outputs (DIFF_SSTL*),
         // whose S half is really driven through the inverter.  A true LVDS
         // driver on a high-performance bank is enabled by IOB_Y0.LVDS.OUT
-        // instead, and a reference bitstream for one sets no OUT_DIFF.
+        // instead, and a reference bitstream for one sets no OUT_DIFF.  The
+        // same holds for LVDS_25 and TMDS_33 on a high-range bank
+        // (IOB_Y0.LVDS_25.OUT / IOB_Y0.TMDS_33.OUT).
         bool output_inverter_used = inv != BelId() && ctx->getBoundBelCell(inv) != nullptr;
         bool is_true_hp_lvds_driver = is_hp_bank && iostandard == "LVDS";
-        if (output_inverter_used && !is_true_hp_lvds_driver)
+        bool is_true_hr_diff_driver = !is_hp_bank && (is_lvds25 || is_tmds33);
+        if (output_inverter_used && !is_true_hp_lvds_driver && !is_true_hr_diff_driver)
             write_bit("OUT_DIFF");
 
         if (is_stepdown && !is_sing)
@@ -1597,6 +2023,47 @@ struct FasmBackend
     // reason for putting a register at the pad at all.  Vivado sets OQUSED and
     // the DDR rate and leaves OMUX alone.
     std::set<std::string> ologic_registered;
+    // OLOGIC sites whose OSERDESE2 has T1 tied to GND or inverted: the pad-tristate pseudo-pip must not set
+    // ZINV_T1 there (the GND arrives as VCC_WIRE and needs the site inverter active).
+    std::set<std::string> ologic_t1_low;
+
+    // ILOGIC sites whose IDDR or ISERDESE2 inverts D, as "TILE/ILOGIC_Yn", and
+    // the nets of their pads.  The inverter is the one that ZINV_D turns off.
+    std::set<std::string> ilogic_d_inverted;
+    pool<IdString> pad_nets_inverted;
+
+    // OLOGIC sites whose tristate flip-flop (TFF) holds an ODDR that drives the
+    // pad's T input, as "TILE/OLOGIC_Yn".  The pseudo-pip that crosses the site
+    // for the fabric data (D1 -> OQ) also sets DATA_RATE_TQ.BUF, the unregistered
+    // tristate; Vivado sets DATA_RATE_TQ.DDR for such a site instead, and the two
+    // are alternatives of one field.
+    std::set<std::string> ologic_t_registered;
+
+    bool ilogic_cell_inverts_d(const CellInfo *ci) const
+    {
+        return ci->type.in(id_ILOGICE3_IFF, id_ISERDESE2_ISERDESE2) && ci->getPort(id_D) != nullptr &&
+               bool_or_default(ci->params, id_IS_D_INVERTED, false);
+    }
+
+    void find_inverted_pad_nets()
+    {
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            const bool inverts_d = ilogic_cell_inverts_d(ci);
+            if (!inverts_d)
+                continue;
+            const CellInfo *drv = ci->getPort(id_D)->driver.cell;
+            const bool comes_delayed = drv != nullptr && drv->type == id_IDELAYE2_IDELAYE2;
+            if (comes_delayed) {
+                const NetInfo *delay_input = drv->getPort(id_IDATAIN); // none in a delay fed from the fabric
+                drv = delay_input != nullptr ? delay_input->driver.cell : nullptr;
+            }
+            const NetInfo *pad_net = drv != nullptr ? drv->getPort(id_PAD) : nullptr;
+            const bool comes_from_a_pad = pad_net != nullptr;
+            if (comes_from_a_pad)
+                pad_nets_inverted.insert(pad_net->name);
+        }
+    }
 
     void write_iol_config(CellInfo *ci)
     {
@@ -1614,6 +2081,22 @@ struct FasmBackend
         push(site_y);
         if (ci->type.in(id_OLOGICE2_OUTFF, id_OLOGICE3_OUTFF))
             ologic_registered.insert(tile + "/" + site_y);
+        if (ci->type.in(id_OLOGICE2_TFF, id_OLOGICE3_TFF))
+            ologic_t_registered.insert(tile + "/" + site_y);
+        const bool inverts_d = ilogic_cell_inverts_d(ci);
+        if (inverts_d)
+            ilogic_d_inverted.insert(tile + "/" + site_y);
+        const bool is_oserdese2 = ci->type == id_OSERDESE2_OSERDESE2;
+        if (is_oserdese2) {
+            // pack_constants turns a GND tie on an invertible pin into the VCC net plus
+            // IS_T1_INVERTED, so "tied low" is either form.
+            NetInfo *t1 = ci->getPort(ctx->id("T1"));
+            const bool inverted = bool_or_default(ci->params, ctx->id("IS_T1_INVERTED"), false);
+            const bool tied_to_gnd = t1 != nullptr && t1->name == ctx->id("$PACKER_GND_NET");
+            const bool t1_needs_the_inverter = tied_to_gnd || inverted;
+            if (t1_needs_the_inverter)
+                ologic_t1_low.insert(tile + "/" + site_y);
+        }
 
         if (ci->type == id_ILOGICE3_IFF) {
             write_bit("IDDR.IN_USE");
@@ -1621,15 +2104,22 @@ struct FasmBackend
             write_bit("ISERDES.MODE.MASTER");
             write_bit("ISERDES.NUM_CE.N1");
 
-            // Switch IDELMUXE3 to include the IDELAY element, if we have an IDELAYE2 driving D
+            // When an IDELAYE2 drives D the IFF must capture the delayed
+            // path: IFFDELMUXE3.P0, the same state the ISERDESE2 branch
+            // below writes for IOBDELAY=IFD.  Vivado golden, measured on
+            // xc7a100t across all three edge modes (issue #22): with an
+            // IDELAYE2 in front of the IDDR Vivado sets IFFDELMUXE3.P0 and
+            // leaves IDELMUXE3 at P1; with the IDDR fed straight from the
+            // IBUF it leaves both at P1 -- it never switches the
+            // combinatorial-path mux for an IDDR, so no IDELMUXE3 write
+            // belongs on this path at all.  (Port of nextpnr-xilinx
+            // 8b33d912's polarity, resolved by that golden.)
             NetInfo *d = ci->getPort(id_D);
             if (d == nullptr || d->driver.cell == nullptr)
                 log_error("%s '%s' has disconnected D input\n", ci->type.c_str(ctx), ctx->nameOf(ci));
             CellInfo *drv = d->driver.cell;
             if (boost::contains(drv->type.str(ctx), "IDELAYE2"))
-                write_bit("IDELMUXE3.P0");
-            else
-                write_bit("IDELMUXE3.P1");
+                write_bit("IFFDELMUXE3.P0");
 
             // Clock edge.  DDR_CLK_EDGE is a three-valued parameter encoded in
             // two bits, and the third value is the state where BOTH bits are
@@ -1651,7 +2141,7 @@ struct FasmBackend
             else if (edge == "SAME_EDGE_PIPELINED") { /* both bits clear: write nothing */
             } else
                 log_error("unsupported clock edge parameter for cell '%s' at %s: %s. Supported are: SAME_EDGE, "
-                          "OPPOSITE_EDGE and SAME_EDGE_PIPELINED",
+                          "OPPOSITE_EDGE and SAME_EDGE_PIPELINED\n",
                           ci->name.c_str(ctx), site.c_str(), edge.c_str());
 
             std::string srtype = str_or_default(ci->params, id_SRTYPE, "SYNC");
@@ -1666,11 +2156,20 @@ struct FasmBackend
             // The IFF is physically a four-flop block shared with ISERDESE2;
             // an IDDR only exposes Q1/Q2, so Q3/Q4 were left unwritten -- and
             // on silicon that is observable (outputs read the wrong value
-            // despite programmed INIT).  IDDR has no INIT_Q3/Q4 parameters,
-            // so those default to 0.  (Port of nextpnr-xilinx d455ae52.)
+            // despite programmed INIT).  IDDR has no INIT_Q3/Q4 parameters;
+            // Vivado derives them from the mode (measured with a Vivado build
+            // of an IDDR for every mode and every INIT_Q1/INIT_Q2): Q3 and Q4
+            // copy INIT_Q1 and INIT_Q2 in SAME_EDGE and SAME_EDGE_PIPELINED,
+            // and are 1 in OPPOSITE_EDGE.  (Port of nextpnr-xilinx d455ae52.)
+            const bool q3_q4_copy_q1_q2 = edge != "OPPOSITE_EDGE";
+            int init_q[5] = {0, 0, 0, 0, 0};
+            for (int i = 1; i <= 2; i++)
+                init_q[i] = int_or_default(ci->params, ctx->id("INIT_Q" + std::to_string(i)), 0);
+            init_q[3] = q3_q4_copy_q1_q2 ? init_q[1] : 1;
+            init_q[4] = q3_q4_copy_q1_q2 ? init_q[2] : 1;
             for (int i = 1; i <= 4; i++) {
-                auto init = int_or_default(ci->params, ctx->id("INIT_Q" + std::to_string(i)), 0);
-                if (init == 0)
+                const bool init_is_zero = init_q[i] == 0;
+                if (init_is_zero)
                     write_bit("IFF.ZINIT_Q" + std::to_string(i));
             }
 
@@ -1680,14 +2179,20 @@ struct FasmBackend
                     write_bit("IFF.ZSRVAL_Q" + std::to_string(i));
             }
         } else if (ci->type.in(id_OLOGICE2_OUTFF, id_OLOGICE3_OUTFF)) {
+            // Vivado 2026.1 flips the edge bit when the clock is inverted: with
+            // IS_C_INVERTED (or a folded .C(!clk)) SAME_EDGE clears it and
+            // OPPOSITE_EDGE sets it.
             std::string edge = str_or_default(ci->params, id_DDR_CLK_EDGE, "OPPOSITE_EDGE");
-            if (edge == "SAME_EDGE")
-                write_bit("ODDR.DDR_CLK_EDGE.SAME_EDGE");
+            const bool clk_inv = bool_or_default(ci->params, id_IS_CLK_INVERTED);
+            write_bit("ODDR.DDR_CLK_EDGE.SAME_EDGE", (edge == "SAME_EDGE") != clk_inv);
 
             write_bit("ODDR_TDDR.IN_USE");
             write_bit("OQUSED");
             write_bit("OSERDES.DATA_RATE_OQ.DDR");
-            write_bit("OSERDES.DATA_RATE_TQ.BUF");
+            const BelId tff_bel = uarch->get_site_bel(site_key, ctx->id("TFF"));
+            const bool tristate_is_an_oddr = tff_bel != BelId() && ctx->getBoundBelCell(tff_bel) != nullptr;
+            if (!tristate_is_an_oddr)
+                write_bit("OSERDES.DATA_RATE_TQ.BUF");
 
             std::string srtype = str_or_default(ci->params, id_SRTYPE, "SYNC");
             if (srtype == "SYNC")
@@ -1697,7 +2202,7 @@ struct FasmBackend
                 write_bit("IS_" + d + "_INVERTED",
                           bool_or_default(ci->params, ctx->id("IS_" + d + "_INVERTED"), false));
 
-            auto init = int_or_default(ci->params, id_INIT, 1);
+            auto init = int_or_default(ci->params, id_INIT, 0);
             if (init == 0)
                 write_bit("ZINIT_OQ");
 
@@ -1706,11 +2211,42 @@ struct FasmBackend
             if (sr_name == "R")
                 write_bit("ZSRVAL_OQ");
 
-            auto clk_inv = bool_or_default(ci->params, id_IS_CLK_INVERTED);
             if (!clk_inv)
                 write_bit("ZINV_CLK");
+        } else if (ci->type.in(id_OLOGICE2_TFF, id_OLOGICE3_TFF)) {
+            // An ODDR on the pad's T input.  Measured against Vivado 2026.1 (T1 = D1, T2 = D2):
+            // the tristate register runs in DDR mode, SRTYPE has its own bit, INIT is
+            // ZINIT_TQ (the library default is 0), T2 is not inverted.  The site's clock and
+            // edge bits come from the output ODDR when there is one; alone, Vivado sets
+            // SAME_EDGE whichever edge the ODDR asks for.
+            const bool is_d1_inverted = bool_or_default(ci->params, ctx->id("IS_D1_INVERTED"), false);
+            const bool is_d2_inverted = bool_or_default(ci->params, ctx->id("IS_D2_INVERTED"), false);
+            if (is_d1_inverted || is_d2_inverted)
+                log_error("%s '%s' drives a tristate input with an inverted D1 or D2, which is not supported\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci));
+
+            write_bit("OSERDES.DATA_RATE_TQ.DDR");
+            std::string srtype = str_or_default(ci->params, id_SRTYPE, "SYNC");
+            if (srtype == "SYNC")
+                write_bit("OSERDES.TSRTYPE.SYNC");
+            write_bit("TDDR.SRUSED", ci->getPort(id_SR) != nullptr);
+            auto init = int_or_default(ci->params, id_INIT, 0);
+            if (init == 0)
+                write_bit("ZINIT_TQ");
+            write_bit("ZINV_T2");
+
+            const BelId outff_bel = uarch->get_site_bel(site_key, ctx->id("OUTFF"));
+            const bool output_is_an_oddr = outff_bel != BelId() && ctx->getBoundBelCell(outff_bel) != nullptr;
+            if (!output_is_an_oddr) {
+                // Flipped by an inverted clock, as for the output ODDR.
+                auto clk_inv = bool_or_default(ci->params, id_IS_CLK_INVERTED);
+                write_bit("ODDR.DDR_CLK_EDGE.SAME_EDGE", !clk_inv);
+                if (!clk_inv)
+                    write_bit("ZINV_CLK");
+            }
         } else if (ci->type == id_OSERDESE2_OSERDESE2) {
-            write_bit("ODDR.DDR_CLK_EDGE.SAME_EDGE");
+            // Vivado 2026.1 clears the edge bit when CLK is inverted.
+            write_bit("ODDR.DDR_CLK_EDGE.SAME_EDGE", !bool_or_default(ci->params, id_IS_CLK_INVERTED, false));
             write_bit("ODDR.SRUSED");
             write_bit("ODDR_TDDR.IN_USE");
 
@@ -1720,9 +2256,15 @@ struct FasmBackend
             // For cascaded OSERDESE2, OQUSED must be set even though OQ is not connected
             write_bit("OQUSED", is_cascaded || ci->getPort(id_OQ));
             write_bit("ZINV_CLK", !bool_or_default(ci->params, id_IS_CLK_INVERTED, false));
-            for (std::string t : {"T1", "T2", "T3", "T4"})
-                write_bit("ZINV_" + t, (ci->getPort(ctx->id(t)) != nullptr || t == "T1") &&
+            // A Tn tied to GND reaches the site through the interconnect VCC_WIRE (the only constant
+            // an IMUX can select), so the site inverter must stay active: ZINV_Tn clear. Setting it
+            // turned "always drive" (T1 = 0) into a permanently tri-stated pin.
+            for (std::string t : {"T1", "T2", "T3", "T4"}) {
+                NetInfo *tn = ci->getPort(ctx->id(t));
+                bool tied_low = tn != nullptr && tn->name == ctx->id("$PACKER_GND_NET");
+                write_bit("ZINV_" + t, (tn != nullptr || t == "T1") && !tied_low &&
                                                !bool_or_default(ci->params, ctx->id("IS_" + t + "_INVERTED"), false));
+            }
             for (std::string d : {"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"})
                 write_bit("IS_" + d + "_INVERTED",
                           bool_or_default(ci->params, ctx->id("IS_" + d + "_INVERTED"), false));
@@ -1794,9 +2336,16 @@ struct FasmBackend
             // IS_OCLK_INVERTED=TRUE with neither bit set, an unprogrammed
             // state that corresponds to no value of the parameter.
             // (Port of nextpnr-xilinx c05f0d05.)
-            bool oclk_inv = bool_or_default(ci->params, id_IS_OCLK_INVERTED, false);
-            write_bit("IFF.INV_OCLK", oclk_inv);
-            write_bit("IFF.ZINV_OCLK", !oclk_inv);
+            // Vivado writes neither when OCLK is unused (NETWORKING mode, or OCLK tied): seen on every ISERDES of a
+            // VC707 design's Vivado bitstream.
+            NetInfo *oclk = ci->getPort(ctx->id("OCLK"));
+            const bool oclk_used = oclk != nullptr && oclk->driver.cell != nullptr &&
+                                   !oclk->driver.cell->type.in(id_PSEUDO_GND, id_PSEUDO_VCC);
+            if (oclk_used) {
+                bool oclk_inv = bool_or_default(ci->params, id_IS_OCLK_INVERTED, false);
+                write_bit("IFF.INV_OCLK", oclk_inv);
+                write_bit("IFF.ZINV_OCLK", !oclk_inv);
+            }
 
             std::string iobdelay = str_or_default(ci->params, id_IOBDELAY, "NONE");
             write_bit("IFFDELMUXE3.P0", (iobdelay == "IFD"));
@@ -1804,6 +2353,13 @@ struct FasmBackend
 
             push("ISERDES");
             write_bit("IN_USE");
+            // A capture that comes from the partner OSERDESE2's feedback (the
+            // read-training reference of a DDR3 PHY) needs the OFB input mux
+            // selected; the packer places the pair either way, but without this
+            // bit the datapath still reads the pad side and the reference never
+            // carries the training pattern.  (The fork wrote it from the same
+            // parameter: nextpnr-xilinx fasm.cc.)
+            write_bit("OFB_USED", str_or_default(ci->params, ctx->id("OFB_USED"), "FALSE") == "TRUE");
             int width = int_or_default(ci->params, id_DATA_WIDTH, 8);
             std::string mode = str_or_default(ci->params, id_INTERFACE_TYPE, "NETWORKING");
             std::string rate = str_or_default(ci->params, id_DATA_RATE, "DDR");
@@ -1840,6 +2396,14 @@ struct FasmBackend
 
     void write_io()
     {
+        find_inverted_pad_nets();
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            const bool is_hr_pad = ci->type == id_PAD && boost::contains(ctx->nameOfBel(ci->bel), "IOB33");
+            const bool sets_low_vcco = is_hr_pad && pad_needs_low_vcco(ci);
+            if (sets_low_vcco)
+                low_vcco_hclks.insert(uarch->hclk_for_iob(ci->bel));
+        }
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
             if (ci->type == id_PAD) {
@@ -1858,7 +2422,8 @@ struct FasmBackend
                 }
                 write_io_config(ci);
                 blank();
-            } else if (ci->type.in(id_ILOGICE3_IFF, id_OLOGICE2_OUTFF, id_OLOGICE3_OUTFF, id_OSERDESE2_OSERDESE2,
+            } else if (ci->type.in(id_ILOGICE3_IFF, id_OLOGICE2_OUTFF, id_OLOGICE3_OUTFF, id_OLOGICE2_TFF,
+                                   id_OLOGICE3_TFF, id_OSERDESE2_OSERDESE2,
                                    id_ISERDESE2_ISERDESE2, id_IDELAYE2_IDELAYE2, id_ODELAYE2_ODELAYE2)) {
                 write_iol_config(ci);
                 blank();
@@ -1867,12 +2432,81 @@ struct FasmBackend
         for (auto &hclk : ioconfig_by_hclk) {
             push(uarch->tile_name(hclk.first));
             write_bit("STEPDOWN", hclk.second.stepdown);
-            write_bit("VREF.V_675_MV", hclk.second.vref);
+            const bool bank_needs_vref = hclk.second.vref_mv != 0;
+            if (bank_needs_vref)
+                write_bit("VREF.V_" + std::to_string(hclk.second.vref_mv) + "_MV");
             write_bit("ONLY_DIFF_IN_USE", hclk.second.only_diff);
             write_bit("TMDS_33_IN_USE", hclk.second.tmds_33);
             write_bit("LVDS_25_IN_USE", hclk.second.lvds_25);
+            write_bit("DCI_IN_USE", hclk.second.dci);
             pop();
         }
+        write_dci_references();
+    }
+
+    // A bank with a DCI pad calibrates against the resistors on its own VRN and VRP pins (UG471, "Xilinx DCI"),
+    // the two SING tiles of the bank: VRN is IO_0 at the top, VRP is IO_25 at the bottom.  Vivado configures both
+    // pads for that, sets the bank's DCI_IN_USE (written above) and one enable for the device in CFG_CENTER_MID
+    // (xc7k160t banks 32-34, xc7z035 banks 33-35, the same bits in each).  Neither pin can then hold a user I/O.
+    // DCI_CASCADE, which lets a bank take the reference of another bank of its column, is not supported (xdc.cc):
+    // every bank with DCI uses its own pins.
+    void write_dci_references()
+    {
+        pool<int> dci_hclks;
+        for (auto &hclk : ioconfig_by_hclk) {
+            const bool bank_uses_dci = hclk.second.dci;
+            if (bank_uses_dci)
+                dci_hclks.insert(hclk.first);
+        }
+        const bool no_bank_uses_dci = dci_hclks.empty();
+        if (no_bank_uses_dci)
+            return;
+        dict<int, int> references_by_hclk;
+        for (int tile = 0; tile < int(ctx->chip_info->tile_insts.ssize()); tile++) {
+            const std::string tile_type = IdString(chip_tile_info(ctx->chip_info, tile).type_name).str(ctx);
+            const bool is_hp_sing_tile = boost::starts_with(tile_type, "RIOB18_SING");
+            if (!is_hp_sing_tile)
+                continue;
+            int x, y;
+            tile_xy(ctx->chip_info, tile, x, y);
+            for (auto bel : ctx->getBelsByTile(x, y)) {
+                const bool is_pad_bel = ctx->getBelType(bel) == id_PAD;
+                if (!is_pad_bel)
+                    continue;
+                const int hclk = uarch->hclk_for_iob(bel);
+                const bool bank_uses_dci = dci_hclks.count(hclk) != 0;
+                if (!bank_uses_dci)
+                    continue;
+                // the top SING tile, as is_top_sing in write_io_config
+                const bool is_vrn = bel.tile < hclk;
+                const CellInfo *user = ctx->getBoundBelCell(bel);
+                const bool pin_holds_user_io = user != nullptr;
+                if (pin_holds_user_io)
+                    log_error("'%s' is placed on the %s pin of a bank whose I/O use DCI: that pin takes the bank's "
+                              "reference resistor\n",
+                              ctx->nameOf(user), is_vrn ? "VRN" : "VRP");
+                push(uarch->tile_name(tile));
+                push(is_vrn ? "IOB_Y1" : "IOB_Y0");
+                write_bit(is_vrn ? "VRN" : "VRP");
+                pop(2);
+                blank();
+                references_by_hclk[hclk]++;
+            }
+        }
+        for (int hclk : dci_hclks) {
+            const bool bank_has_both_pins = references_by_hclk.count(hclk) != 0 && references_by_hclk.at(hclk) == 2;
+            if (!bank_has_both_pins)
+                log_error("the bank of %s uses DCI, but its VRN and VRP pins were not found\n",
+                          uarch->tile_name(hclk).c_str());
+        }
+        std::string cfg_center_mid = cfg_center_mid_tile();
+        const bool no_cfg_center_mid = cfg_center_mid.empty();
+        if (no_cfg_center_mid)
+            log_error("DCI: no CFG_CENTER_MID tile for its enable.\n");
+        push(cfg_center_mid);
+        write_bit("DCI_IN_USE");
+        pop();
+        blank();
     }
 
     // An input that goes straight to the fabric has no ILOGIC *cell*: the
@@ -1911,19 +2545,23 @@ struct FasmBackend
             }
             if (ilogics.empty())
                 continue;
-            // Only three tile types define the bit: segbits_lioi.db,
-            // segbits_lioi_tbytesrc.db and segbits_lioi_tbyteterm.db.  The
-            // SING variants and every right-hand RIOI* tile have no ZINV_D at
-            // all, so an input there cannot have its inversion set from FASM
-            // -- a real gap in the database, and emitting the key anyway is
-            // only a FasmLookupError.
+            // Both I/O columns of Virtex-7.  On the other families the bit comes
+            // with the pip through the ILOGIC (xlnx_build_pseudo_pip_config).
             std::string tile_name = uarch->tile_name(tile);
-            bool tile_defines_zinv_d = boost::starts_with(tile_name, "LIOI_") && !boost::contains(tile_name, "_SING");
-            if (!tile_defines_zinv_d)
+            const bool is_io_column = boost::starts_with(tile_name, "LIOI_") || boost::starts_with(tile_name, "RIOI_");
+            const bool bit_comes_with_the_pip = !device_is_virtex7() || !is_io_column;
+            if (bit_comes_with_the_pip)
                 continue;
+            // The one ILOGIC of a SING tile is ILOGIC0 in the wire names and
+            // ILOGIC_Y1 in the database if the tile is the top one of its bank.
+            const bool is_top_sing = boost::contains(tile_name, "_SING_") && tile < uarch->hclk_for_ioi(tile);
             push(tile_name);
             for (int index : ilogics) {
-                push(stringf("ILOGIC_Y%d", index));
+                const std::string site = stringf("ILOGIC_Y%d", is_top_sing ? 1 : index);
+                const bool site_inverts_d = ilogic_d_inverted.count(tile_name + "/" + site) != 0;
+                if (site_inverts_d)
+                    continue;
+                push(site);
                 write_bit("ZINV_D");
                 pop();
             }
@@ -1964,12 +2602,123 @@ struct FasmBackend
         return s.find("BUFRCLK");
     }
 
+    // A global clock lane runs along the clock column from the BUFG that
+    // drives it, and each clock row (CLK_HROW tile) it passes through must
+    // have CLK_HROW_R_CK_GCLK<n>_ACTIVE set, not only the rows that tap it: a
+    // row left inactive stops the lane there, and the rows beyond it get no
+    // clock. Vivado sets the bit over the whole stretch, from the BUFG to the
+    // furthest row that uses the lane. (As nextpnr-xilinx f0975539 does; here
+    // the BUFG row comes from where the BUFGCTRL was placed.)
+    //
+    // Returns, per CLK_HROW tile, the lanes that tile only crosses: inside
+    // the stretch of a lane, in the BUFG's column, and not tapped there.
+    dict<int, std::set<int>> crossed_gclk_lanes()
+    {
+        const std::string bufg_lane_prefix = "CLK_BUFG_CK_GCLK";
+        const std::string hrow_lane_prefix = "CLK_HROW_R_CK_GCLK";
+        const int width = ctx->chip_info->width;
+
+        // The lane each placed BUFGCTRL drives: the pip its output net takes
+        // inside the BUFGCTRL's own tile.
+        dict<int, int> bufg_tile_of_lane;
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            const bool is_placed_bufgctrl = (ci->type == id_BUFGCTRL) && (ci->bel != BelId());
+            if (!is_placed_bufgctrl)
+                continue;
+            NetInfo *out_net = ci->getPort(id_O);
+            const bool has_no_output_net = (out_net == nullptr);
+            if (has_no_output_net)
+                continue;
+            for (auto &w : out_net->wires) {
+                PipId pip = w.second.pip;
+                const bool is_pip_in_bufg_tile = (pip != PipId()) && (pip.tile == ci->bel.tile);
+                if (!is_pip_in_bufg_tile)
+                    continue;
+                auto &pd = chip_pip_info(ctx->chip_info, pip);
+                std::string dst = IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
+                const bool drives_a_lane = boost::starts_with(dst, bufg_lane_prefix);
+                if (drives_a_lane)
+                    bufg_tile_of_lane[std::stoi(dst.substr(bufg_lane_prefix.size()))] = ci->bel.tile;
+            }
+        }
+
+        // The clock rows, and the rows that tap each lane.
+        std::vector<int> hrow_tiles;
+        dict<int, std::vector<int>> tap_rows_of_lane;
+        std::set<std::pair<int, int>> tapped; // (tile, lane)
+        for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+            const bool is_clock_row = boost::starts_with(ctx->get_tile_type(tile).str(ctx), "CLK_HROW");
+            if (!is_clock_row)
+                continue;
+            hrow_tiles.push_back(tile);
+            for (auto &s : used_wires_starting_with(tile, hrow_lane_prefix, true)) {
+                int lane = std::stoi(s.substr(hrow_lane_prefix.size()));
+                tap_rows_of_lane[lane].push_back(tile / width);
+                tapped.insert({tile, lane});
+            }
+        }
+
+        dict<int, std::set<int>> crossed;
+        for (auto &entry : tap_rows_of_lane) {
+            int lane = entry.first;
+            const bool lane_has_placed_bufg = bufg_tile_of_lane.count(lane) > 0;
+            if (!lane_has_placed_bufg)
+                continue;
+            int bufg_tile = bufg_tile_of_lane.at(lane);
+            int lo = bufg_tile / width, hi = bufg_tile / width;
+            for (int row : entry.second) {
+                lo = std::min(lo, row);
+                hi = std::max(hi, row);
+            }
+            for (int tile : hrow_tiles) {
+                int row = tile / width;
+                const bool is_in_bufg_column = (tile % width) == (bufg_tile % width);
+                const bool is_in_stretch = is_in_bufg_column && (row >= lo) && (row <= hi);
+                const bool is_only_crossed = is_in_stretch && !tapped.count({tile, lane});
+                if (is_only_crossed)
+                    crossed[tile].insert(lane);
+            }
+        }
+        return crossed;
+    }
+
     void write_clocking()
     {
         std::string name, type;
 
         std::set<std::string> all_gclk;
         dict<int, std::set<std::string>> hclk_by_row;
+        dict<int, std::set<int>> crossed_lanes = crossed_gclk_lanes();
+        // the tile rows each global clock lane is driven or used in ("GCLK<n>" -> rows): a CLK_BUFG_REBUF passes
+        // the lane up or down only towards rows that have it, as Vivado enables them
+        dict<std::string, std::set<int>> gclk_rows;
+        const int grid_width = ctx->chip_info->width;
+        std::set<int> rebuf_rows;
+        for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+            const bool is_rebuf = ctx->get_tile_type(tile) == ctx->id("CLK_BUFG_REBUF");
+            if (is_rebuf)
+                rebuf_rows.insert(tile / grid_width);
+        }
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            NetInfo *out_net = ci->type == id_BUFGCTRL && ci->bel != BelId() ? ci->getPort(id_O) : nullptr;
+            const bool drives_nothing = out_net == nullptr;
+            if (drives_nothing)
+                continue;
+            for (auto &w : out_net->wires) {
+                PipId pip = w.second.pip;
+                const bool not_at_the_bufg = pip == PipId() || pip.tile != ci->bel.tile;
+                if (not_at_the_bufg)
+                    continue;
+                auto &pd = chip_pip_info(ctx->chip_info, pip);
+                std::string dst = IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
+                const bool onto_a_lane = boost::starts_with(dst, "CLK_BUFG_CK_GCLK");
+                if (onto_a_lane)
+                    gclk_rows["GCLK" + dst.substr(std::string("CLK_BUFG_CK_GCLK").size())].insert(pip.tile /
+                                                                                                  grid_width);
+            }
+        }
 
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
@@ -1979,8 +2728,12 @@ struct FasmBackend
                 push(stringf("BUFGCTRL.BUFGCTRL_X%dY%d", xy.x, xy.y));
                 write_bit("IN_USE");
                 write_bit("INIT_OUT", bool_or_default(ci->params, id_INIT_OUT));
-                write_bit("IS_IGNORE0_INVERTED", bool_or_default(ci->params, id_IS_IGNORE0_INVERTED));
-                write_bit("IS_IGNORE1_INVERTED", bool_or_default(ci->params, id_IS_IGNORE1_INVERTED));
+                // Set for the true polarity of the pin, like the ZINV_* bits:
+                // prjxray named them after the parameter its fuzzer varied
+                // with IGNORE left at ground. Vivado sets the bit for a signal
+                // that is not inverted and for IGNORE tied high.
+                write_bit("IS_IGNORE0_INVERTED", !bool_or_default(ci->params, id_IS_IGNORE0_INVERTED));
+                write_bit("IS_IGNORE1_INVERTED", !bool_or_default(ci->params, id_IS_IGNORE1_INVERTED));
                 write_bit("ZINV_CE0", !bool_or_default(ci->params, id_IS_CE0_INVERTED));
                 write_bit("ZINV_CE1", !bool_or_default(ci->params, id_IS_CE1_INVERTED));
                 write_bit("ZINV_S0", !bool_or_default(ci->params, id_IS_S0_INVERTED));
@@ -2033,6 +2786,18 @@ struct FasmBackend
                 for (auto s : used_gclk) {
                     write_bit(s + "_ACTIVE");
                     all_gclk.insert(s.substr(s.find("GCLK")));
+                    gclk_rows[s.substr(s.find("GCLK"))].insert(tile / grid_width);
+                }
+                // The lanes this row only crosses (see crossed_gclk_lanes):
+                // a lane is crossed only where it is tapped elsewhere, so it
+                // is already in all_gclk.
+                auto crossed = crossed_lanes.find(tile);
+                const bool row_is_crossed = (crossed != crossed_lanes.end());
+                if (row_is_crossed) {
+                    for (int lane : crossed->second) {
+                        write_bit(stringf("CLK_HROW_R_CK_GCLK%d_ACTIVE", lane));
+                        gclk_rows[stringf("GCLK%d", lane)].insert(tile / grid_width);
+                    }
                 }
                 for (auto s : used_ck_in) {
                     if (boost::contains(s, "HROW_CK_INT"))
@@ -2040,10 +2805,29 @@ struct FasmBackend
                     write_bit(s + "_ACTIVE");
                 }
             } else if (boost::starts_with(type, "HCLK_CMT")) {
-                auto used_ccio = used_wires_starting_with(tile, "HCLK_CMT_CCIO", true);
-                for (auto s : used_ccio) {
-                    write_bit(s + "_ACTIVE");
-                    write_bit(s + "_USED");
+                // A CCIO feeding only a BUFMR (HCLK_CMT_BUFMR_INP*) is
+                // ACTIVE but not USED: Vivado sets USED only when the pad's
+                // clock also leaves the tile (HCLK_CMT_MUX_CLK* towards the
+                // BUFGs), as seen with a pad driving both a BUFG and a BUFMR.
+                std::map<std::string, bool> ccio_used;
+                const bool tile_has_used_pips = pips_by_tile.count(tile);
+                if (tile_has_used_pips) {
+                    for (auto pip : pips_by_tile[tile]) {
+                        auto &pd = chip_pip_info(ctx->chip_info, pip);
+                        std::string src =
+                                IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.src_wire)).name).str(ctx);
+                        const bool src_is_a_ccio = boost::starts_with(src, "HCLK_CMT_CCIO");
+                        if (!src_is_a_ccio)
+                            continue;
+                        std::string dst =
+                                IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
+                        const bool feeds_only_a_bufmr = boost::starts_with(dst, "HCLK_CMT_BUFMR_INP");
+                        ccio_used[src] = ccio_used[src] || !feeds_only_a_bufmr;
+                    }
+                }
+                for (auto &c : ccio_used) {
+                    write_bit(c.first + "_ACTIVE");
+                    write_bit(c.first + "_USED", c.second);
                 }
                 auto used_hclk = used_wires_starting_with(tile, "HCLK_CMT_CK_", true);
                 for (auto s : used_hclk) {
@@ -2064,9 +2848,24 @@ struct FasmBackend
             std::string type = ctx->get_tile_type(tile).str(ctx);
             push(name);
             if (type == "CLK_BUFG_REBUF") {
+                // A lane runs from its BUFG to the rows that tap it.  Vivado enables both sides of every rebuffer
+                // inside that extent, ENABLE_ABOVE alone on the nearest rebuffer before its first row and
+                // ENABLE_BELOW alone on the nearest one past its last, and nothing on the others (measured on every
+                // lane of a VC707 design).
+                const int row = tile / grid_width;
                 for (auto &gclk : all_gclk) {
-                    write_bit(gclk + "_ENABLE_ABOVE");
-                    write_bit(gclk + "_ENABLE_BELOW");
+                    auto rows = gclk_rows.find(gclk);
+                    const bool lane_has_no_rows = rows == gclk_rows.end();
+                    if (lane_has_no_rows)
+                        continue;
+                    const int first = *rows->second.begin(), last = *rows->second.rbegin();
+                    const bool inside = first < row && row < last;
+                    auto next_after = rebuf_rows.upper_bound(last);
+                    auto before_first = rebuf_rows.lower_bound(first);
+                    const bool nearest_before = before_first != rebuf_rows.begin() && *std::prev(before_first) == row;
+                    const bool nearest_after = next_after != rebuf_rows.end() && *next_after == row;
+                    write_bit(gclk + "_ENABLE_ABOVE", inside || nearest_before);
+                    write_bit(gclk + "_ENABLE_BELOW", inside || nearest_after);
                 }
             } else if (boost::starts_with(type, "HCLK_CMT")) {
                 for (auto &hclk : hclk_by_row[tile / ctx->chip_info->width]) {
@@ -2089,6 +2888,9 @@ struct FasmBackend
         //     width-1 default kills the B-side read path on silicon.
         //   - RAMB18E1 READ_WIDTH_A=36: READ_WIDTH_B_18.
         //   - RAMB18E1 WRITE_WIDTH_B=36: WRITE_WIDTH_A_18.
+        //   - RAMB36E1 WRITE_WIDTH_B=72: WRITE_WIDTH_A_18 on BOTH halves (yosys
+        //     leaves WRITE_WIDTH_A at 0; the 72-bit write is the B port plus
+        //     the 36 low bits on the A port).
         // (Port of nextpnr-xilinx f1c77134.)
         const int read_width_a = int_or_default(ci->params, ctx->id("READ_WIDTH_A"), 0);
         const int write_width_b = int_or_default(ci->params, ctx->id("WRITE_WIDTH_B"), 0);
@@ -2097,7 +2899,9 @@ struct FasmBackend
         const bool this_param_is_read_width_b = (name == "READ_WIDTH_B");
         const bool this_param_is_write_width_a = (name == "WRITE_WIDTH_A");
         const bool b_side_reads_half_the_word = (is_36 ? (read_width_a == 72) : (read_width_a == 36));
-        const bool a_side_writes_half_the_word = (!is_36 && (write_width_b == 36));
+        const bool is_18_sdp_write = (!is_36 && (write_width_b == 36));
+        const bool is_36_sdp_write = (is_36 && (write_width_b == 72));
+        const bool a_side_writes_half_the_word = (is_18_sdp_write || is_36_sdp_write);
 
         const bool widen_unset_read_width_b =
                 this_width_param_is_unset && this_param_is_read_width_b && b_side_reads_half_the_word;
@@ -2114,8 +2918,21 @@ struct FasmBackend
         }
 
         int width = this_width;
-        if (width == 0)
+        const bool width_unset = width == 0;
+        if (width_unset) {
+            // A port the design never uses keeps its width field clear, the
+            // _1 encoding.  That is what Vivado writes for an instantiated
+            // RAMB with a port width of 0, decoded from its bitstreams: on
+            // this tree's x1 ROMs, its 9-bit RAMs and its 36-bit buffers, the
+            // unused write port of each is _1, and on RAMs whose ports
+            // differ (written 36 wide on A and read 9 on B, and the reverse)
+            // both unused directions are _1.  Taking another port's width
+            // instead put the wrong port's width on the unused one wherever
+            // the widths differ.  (Vivado's own synthesis gives an unused port
+            // the memory's width as a parameter, which is where an earlier
+            // comparison against it saw all four markers set.)
             return;
+        }
         int actual_width = width;
         if (is_36) {
             if (width == 1)
@@ -2199,6 +3016,69 @@ struct FasmBackend
         }
     }
 
+    // The word bit that Z{INIT,SRVAL}_{A,B}[k] of one RAMB18 half holds, as
+    // Vivado's golden bitstreams place it (the index runs from the top of the
+    // 18-bit half word down).  A 9-bit word ends in its parity bit, which
+    // Vivado stores in slot 1, the parity slot of the 18-bit word.
+    int bram_output_word_bit(bool is_36, int half, int port_width, int k)
+    {
+        const int top_down_bit = 17 - k;
+        const bool is_18_nine_wide = (!is_36 && port_width == 9);
+        if (is_18_nine_wide) {
+            // The parity bit and bit 16 trade places.
+            const bool k_is_parity_slot = (k == 1);
+            if (k_is_parity_slot)
+                return 8;
+            const bool k_is_displaced_slot = (k == 9);
+            if (k_is_displaced_slot)
+                return 16;
+            return top_down_bit;
+        }
+        // In a RAMB36 the 9-bit halves of an 18-bit port, and the low half of
+        // a 9-bit port, end in a parity bit; it takes slot 1 and the bits
+        // above it move down one slot.
+        const bool is_36_eighteen_wide = (is_36 && port_width == 18);
+        const bool is_36_nine_wide_low_half = (is_36 && port_width == 9 && half == 0);
+        const int parity_bit = is_36_eighteen_wide ? 8 : (is_36_nine_wide_low_half ? 4 : -1);
+        const bool word_has_parity_to_move = (parity_bit >= 0);
+        if (word_has_parity_to_move) {
+            const bool k_is_parity_slot = (k == 1);
+            if (k_is_parity_slot)
+                return parity_bit;
+            const bool k_is_shifted_slot = (k >= 2 && k <= 17 - parity_bit);
+            if (k_is_shifted_slot)
+                return 18 - k;
+        }
+        return top_down_bit;
+    }
+
+    // INIT_A/B and SRVAL_A/B give the value of the output register of port A
+    // or B at power-up and on reset.  The fabric stores them inverted, like
+    // the other Z* bits.  The 36 bits of a RAMB36 word alternate between its
+    // two RAMB18 halves: even bits in Y0, odd bits in Y1.  The word that
+    // counts is the one of the read port.
+    void write_bram_output_values(CellInfo *ci, int half, bool is_36)
+    {
+        for (const char *value : {"INIT", "SRVAL"}) {
+            for (const char *port : {"A", "B"}) {
+                const int port_width = int_or_default(ci->params, ctx->idf("READ_WIDTH_%s", port), 0);
+                std::vector<bool> stored(18, true);
+                const IdString param = ctx->idf("%s_%s", value, port);
+                const bool param_is_given = ci->params.count(param) && !ci->params.at(param).is_string;
+                if (param_is_given) {
+                    const std::string &bits = ci->params.at(param).str;
+                    for (int k = 0; k < 18; k++) {
+                        const int word_bit = bram_output_word_bit(is_36, half, port_width, k);
+                        const int param_bit = is_36 ? (2 * word_bit + half) : word_bit;
+                        const bool bit_is_set = (param_bit < int(bits.size()) && bits[param_bit] == Property::S1);
+                        stored[k] = !bit_is_set;
+                    }
+                }
+                write_vector(stringf("Z%s_%s[17:0]", value, port), stored);
+            }
+        }
+    }
+
     void write_bram_half(int tile, int half, CellInfo *ci)
     {
         push(uarch->tile_name(tile));
@@ -2217,17 +3097,24 @@ struct FasmBackend
                           !bool_or_default(ci->params, ctx->id("IS_" + invpin.str(ctx) + "_INVERTED"), false));
             // REGCLKARDRCLK and REGCLKB are SITE pins, not RAMB18E1/RAMB36E1
             // cell ports, so they are absent from invertible_pins.  prjxray's
-            // fuzzer rule: with DO*_REG == 1 the output-register clock FOLLOWS
-            // the corresponding data clock, with DO*_REG == 0 it is always
-            // inverted -- i.e. tag 0, the bit clear, which is what emitting
-            // nothing already gives.  So only the registered case needs
-            // anything written.  (Port of nextpnr-xilinx e71acda2.)
+            // fuzzer solved this only for a port narrower than 36 bits: with
+            // DO*_REG == 1 the output-register clock follows the corresponding
+            // data clock, and with DO*_REG == 0 it is always inverted (tag 0,
+            // the bit clear, which is what emitting nothing already gives).
+            // (Port of nextpnr-xilinx e71acda2.)
+            // A wide SDP read is outside that solve.  Vivado clocks both output
+            // registers from REGCLKARDRCLK and leaves REGCLKB unconnected, so
+            // ZINV_REGCLKB stays clear on both halves even when DOB_REG is 1.
+            // Applying the narrow-port rule there sets the bit.
             bool port_a_output_registered = bool_or_default(ci->params, ctx->id("DOA_REG"), false);
             bool port_b_output_registered = bool_or_default(ci->params, ctx->id("DOB_REG"), false);
             if (port_a_output_registered)
                 write_bit("ZINV_REGCLKARDRCLK",
                           !bool_or_default(ci->params, ctx->id("IS_CLKARDCLK_INVERTED"), false));
-            if (port_b_output_registered)
+            const std::string ram_mode = str_or_default(ci->params, ctx->id("RAM_MODE"), "TDP");
+            const bool sdp_leaves_regclkb_clear = ram_mode == "SDP";
+            const bool emit_regclkb_invert = port_b_output_registered && !sdp_leaves_regclkb_clear;
+            if (emit_regclkb_invert)
                 write_bit("ZINV_REGCLKB",
                           !bool_or_default(ci->params, ctx->id("IS_CLKBWRCLK_INVERTED"), false));
             for (auto wrmode : {"WRITE_MODE_A", "WRITE_MODE_B"}) {
@@ -2235,10 +3122,7 @@ struct FasmBackend
                 if (mode != "WRITE_FIRST")
                     write_bit(std::string(wrmode) + "_" + mode);
             }
-            write_vector("ZINIT_A[17:0]", std::vector<bool>(18, true));
-            write_vector("ZINIT_B[17:0]", std::vector<bool>(18, true));
-            write_vector("ZSRVAL_A[17:0]", std::vector<bool>(18, true));
-            write_vector("ZSRVAL_B[17:0]", std::vector<bool>(18, true));
+            write_bram_output_values(ci, half, is_36);
 
             write_bram_init(half, ci, is_36);
         }
@@ -2254,12 +3138,26 @@ struct FasmBackend
             // each half at 4 plus the same bit (prjxray's 027-bram36-config).
             // Without it the halves act as two independent memories and a
             // read returns the wrong bits.
+            // A port the design never uses (width 0) leaves its bit clear,
+            // as Vivado does: on an x1 ROM it sets the bit for both reads and
+            // the write it has, not for the unused write port, and on a RAM
+            // written 9 wide and read 36 wide only the 9-wide port's bit.
             bool is_ramb36 = ci != nullptr && ci->type == id_RAMB36E1_RAMB36E1;
             if (is_ramb36) {
-                for (const char *width : {"READ_WIDTH_A", "READ_WIDTH_B", "WRITE_WIDTH_A", "WRITE_WIDTH_B"}) {
+                static const char *kWidths[] = {"READ_WIDTH_A", "READ_WIDTH_B", "WRITE_WIDTH_A",
+                                                "WRITE_WIDTH_B"};
+                for (const char *width : kWidths) {
                     int bits = int_or_default(ci->params, ctx->id(width), 0);
                     bool odd_width = bits == 1 || bits == 9;
                     write_bit(std::string("RAMB36.BRAM36_") + width + "_1", odd_width);
+                }
+                // The LOWER block of a cascaded pair is the one that drives
+                // CASCADEOUTA/B; an UPPER block and a block on its own share
+                // the cleared bit (prjxray's RAM_EXTENSION_*_NONE_OR_UPPER).
+                for (char port : {'A', 'B'}) {
+                    std::string extension = str_or_default(ci->params, ctx->idf("RAM_EXTENSION_%c", port), "NONE");
+                    const bool lower_of_a_pair = extension == "LOWER";
+                    write_bit(stringf("RAMB36.RAM_EXTENSION_%c_LOWER", port), lower_of_a_pair);
                 }
             }
             // Ported from nextpnr-xilinx f0975539. Vivado sets both offsets
@@ -2307,31 +3205,70 @@ struct FasmBackend
             return prop.as_int64();
     }
 
+    // A PLL/MMCM output phase in degrees.  Vivado takes -360..360 (both ends included); outside
+    // that range it drops the value with a critical warning (Netlist 29-72) and programs a phase
+    // of 0, so the clock is not the one the design asks for.  Stop instead.
+    double clkout_phase(CellInfo *ci, const std::string &name)
+    {
+        const double phase = float_or_default(ci, name + "_PHASE", 0);
+        const bool phase_in_range = phase >= -360 && phase <= 360;
+        if (!phase_in_range)
+            log_error("%s: %s_PHASE must be in the range -360..360 (got %.10g)\n", ctx->nameOf(ci), name.c_str(),
+                      phase);
+        return phase;
+    }
+
+    // Counter settings of one divider, as Vivado 2026.1 programs them (measured against it for
+    // DIVIDE 2..128 x DUTY_CYCLE 0.05..0.95 x PHASE -360..360 in the PLL and the MMCM).  HIGH and LOW
+    // follow the duty cycle at half-cycle resolution (EDGE is the half cycle), clamped so each phase
+    // keeps at least one cycle; the six bit fields drop the 64 of a 128 divide exactly as Vivado does.
+    // The phase is in eighths of a VCO period: the MMCM rounds to the nearest eighth, the PLL
+    // truncates and saturates at 511; a negative phase is taken modulo 360.
+    struct ClkoutCounter
+    {
+        int high = 1, low = 1, phasemux = 0, delaytime = 0;
+        bool no_count = false, edge = false;
+    };
+
+    ClkoutCounter calc_clkout_counter(double divide, double duty, double phase, bool is_mmcm)
+    {
+        ClkoutCounter counter;
+        const bool is_bypassed = divide <= 1;
+        if (is_bypassed) {
+            counter.no_count = true;
+            return counter;
+        }
+        const int integer_divide = int(floor(divide));
+        const int duty_fixed = int(round(duty * 100000));
+        const int half_cycles_high = (2 * integer_divide * duty_fixed + 50000) / 100000;
+        const int half_cycles = std::max(2, std::min(half_cycles_high, 2 * integer_divide - 1));
+        counter.high = half_cycles / 2;
+        counter.low = integer_divide - counter.high;
+        counter.edge = half_cycles & 1;
+        const double phase_normalized = phase < 0 ? phase + 360 : phase;
+        const double eighths = phase_normalized / 360 * divide * 8;
+        const int phase_eighths = is_mmcm ? int(floor(eighths + 0.5)) : std::min(int(floor(eighths)), 511);
+        counter.phasemux = phase_eighths % 8;
+        counter.delaytime = phase_eighths / 8;
+        return counter;
+    }
+
     void write_pll_clkout(const std::string &name, CellInfo *ci)
     {
-        // FIXME: variable duty cycle
-        int high = 1, low = 1, phasemux = 0, delaytime = 0, frac = 0;
-        bool no_count = false, edge = false;
+        int frac = 0;
         double divide = float_or_default(ci, name + ((name == "CLKFBOUT") ? "_MULT" : "_DIVIDE"), 1);
         // Xilinx's default for every *_PHASE attribute is 0.0 degrees, not 1.
         // With the old default of 1, a PLL whose RTL omits CLKFBOUT_PHASE got
         // phase_eights = floor((1/360) * MULT * 8), which for MULT=48 is 1 --
         // so we emitted CLKFBOUT_CLKOUT1_PHASE_MUX = 001 and shifted the
         // FEEDBACK clock by an eighth of a VCO period.  Vivado emits 0.
-        double phase = float_or_default(ci, name + "_PHASE", 0);
-        if (divide <= 1) {
-            no_count = true;
-        } else {
-            high = floor(divide / 2);
-            low = int(floor(divide) - high);
-            if (high != low)
-                edge = true;
-            if (name == "CLKOUT1" || name == "CLKFBOUT")
-                frac = floor(divide * 8) - floor(divide) * 8;
-            int phase_eights = floor((phase / 360) * divide * 8);
-            phasemux = phase_eights % 8;
-            delaytime = phase_eights / 8;
-        }
+        double phase = clkout_phase(ci, name);
+        double duty = float_or_default(ci, name + "_DUTY_CYCLE", 0.5);
+        const ClkoutCounter counter = calc_clkout_counter(divide, duty, phase, false);
+        const int high = counter.high, low = counter.low, phasemux = counter.phasemux, delaytime = counter.delaytime;
+        const bool edge = counter.edge, no_count = counter.no_count;
+        if (divide > 1 && (name == "CLKOUT1" || name == "CLKFBOUT"))
+            frac = floor(divide * 8) - floor(divide) * 8;
         bool used = false;
         if (name == "DIVCLK" || name == "CLKFBOUT") {
             used = true;
@@ -2391,7 +3328,8 @@ struct FasmBackend
             // write_bit("INTERNAL");
             write_bit("Z_ZHOLD_OR_CLKIN_BUF");
         } else {
-            NPNR_ASSERT_FALSE("unsupported compensation type");
+            log_error("unsupported COMPENSATION type '%s' for PLL '%s' (supported compensation types: INTERNAL)\n",
+                      comp.c_str(), ci->name.c_str(ctx));
         }
         pop();
 
@@ -2462,31 +3400,31 @@ struct FasmBackend
         pop(2);
     }
 
-    void write_mmcm_clkout(const std::string &name, CellInfo *ci)
+    // The counter of an MMCME2 output from its CLKOUTn_DIVIDE(_F) / CLKFBOUT_MULT_F, DUTY_CYCLE and PHASE.
+    ClkoutCounter calc_mmcm_clkout_counter(const std::string &name, CellInfo *ci, double &divide)
     {
-        // FIXME: variable duty cycle
-        int high = 1, low = 1, phasemux = 0, delaytime = 0, frac = 0;
-        bool no_count = false, edge = false;
-        double divide = float_or_default(
+        divide = float_or_default(
                 ci, name + ((name == "CLKFBOUT") ? "_MULT_F" : (name == "CLKOUT0" ? "_DIVIDE_F" : "_DIVIDE")), 1);
         // Xilinx's default for every *_PHASE attribute is 0.0 degrees, not 1;
         // the PLL writer above was corrected, this is the matching MMCM fix
         // (nextpnr-xilinx#191).  An unset CLKOUT*_PHASE otherwise shifts the
         // clock by an eighth of a VCO period.
-        double phase = float_or_default(ci, name + "_PHASE", 0);
-        if (divide <= 1) {
-            no_count = true;
-        } else {
-            high = floor(divide / 2);
-            low = int(floor(divide) - high);
-            if (high != low)
-                edge = true;
-            if (name == "CLKOUT0" || name == "CLKFBOUT")
-                frac = floor(divide * 8) - floor(divide) * 8;
-            int phase_eights = floor((phase / 360) * divide * 8);
-            phasemux = phase_eights % 8;
-            delaytime = phase_eights / 8;
-        }
+        const double phase = clkout_phase(ci, name);
+        const double duty = float_or_default(ci, name + "_DUTY_CYCLE", 0.5);
+        return calc_clkout_counter(divide, duty, phase, true);
+    }
+
+    void write_mmcm_clkout(const std::string &name, CellInfo *ci)
+    {
+        int frac = 0;
+        double divide;
+        const ClkoutCounter counter = calc_mmcm_clkout_counter(name, ci, divide);
+        int high = counter.high, low = counter.low;
+        const int phasemux = counter.phasemux, delaytime = counter.delaytime;
+        const bool edge = counter.edge;
+        const bool no_count = counter.no_count;
+        if (divide > 1 && (name == "CLKOUT0" || name == "CLKFBOUT"))
+            frac = floor(divide * 8) - floor(divide) * 8;
         bool used = false;
         if (name == "DIVCLK" || name == "CLKFBOUT") {
             used = true;
@@ -2503,18 +3441,32 @@ struct FasmBackend
             auto is_clkout0 = name == "CLKOUT0";
             auto is_clkfbout = name == "CLKFBOUT";
 
-            if ((is_clkout0 || is_clkfbout) && frac != 0) {
-                --high;
-                --low;
-
-                auto frac_shifted = frac >> 1;
+            // Fractional divide, as Vivado programs it (measured over DIVIDE_F = 2.125..127.875
+            // for CLKOUT0 and CLKFBOUT): the integer counter splits on the parity of the integer
+            // part, and the fall of the fractional output goes to the CLKOUT5 (CLKOUT0) or
+            // CLKOUT6 (CLKFBOUT) fractional registers.
+            // EDGE stays what the duty cycle gives for the integer part (the odd/even split at 50 %).
+            const bool is_fractional_counter = (is_clkout0 || is_clkfbout) && frac != 0;
+            bool frac_wf_r = false;
+            if (is_fractional_counter) {
+                const int integer_part = int(floor(divide));
+                const bool integer_part_odd = integer_part & 1;
+                const bool one_eighth = frac == 1;
+                const bool integer_part_above_three = integer_part >= 4;
+                if (integer_part_odd) {
+                    high = (integer_part - 1) / 2;
+                    low = one_eighth ? high - 1 : high;
+                } else {
+                    high = low = integer_part / 2 - 1;
+                }
+                frac_wf_r = !integer_part_odd;
+                const bool frac_wf_f = integer_part_odd ? one_eighth : !(one_eighth && integer_part_above_three);
+                // the fall moves with the phase: PHASE_MUX_F = (base + phase in eighths) mod 8
+                const int frac_phase_mux_f = (4 * integer_part_odd + (frac >> 1) + phasemux) & 7;
                 // CLKOUT0 controls CLKOUT5_CLKOUT2, CLKFBOUT controls CLKOUT6_CLKOUT2
                 std::string frac_conf_name = is_clkout0 ? "CLKOUT5_CLKOUT2_" : "CLKOUT6_CLKOUT2_";
-
-                if (1 <= frac_shifted) {
-                    write_bit(frac_conf_name + "FRACTIONAL_FRAC_WF_F[0]");
-                    write_int_vector(frac_conf_name + "FRACTIONAL_PHASE_MUX_F[1:0]", frac_shifted, 2);
-                }
+                write_bit(frac_conf_name + "FRACTIONAL_FRAC_WF_F[0]", frac_wf_f);
+                write_int_vector(frac_conf_name + "FRACTIONAL_PHASE_MUX_F[2:0]", frac_phase_mux_f, 3);
             }
 
             write_bit(name + "_CLKOUT1_OUTPUT_ENABLE[0]");
@@ -2536,9 +3488,16 @@ struct FasmBackend
                     name + (is_clkout_5_or_6 ? "_CLKOUT2_FRACTIONAL_DELAY_TIME[5:0]" : "_CLKOUT2_DELAY_TIME[5:0]");
             write_int_vector(delay_time_feature, delaytime, 6);
 
+            // An output using the dynamic fine phase shift has MX = 01 (Vivado 2024.1, measured
+            // for CLKFBOUT, CLKOUT0 and CLKOUT1; not measured for CLKOUT5/6, whose CLKOUT2 is
+            // the FRACTIONAL register).
+            const bool uses_fine_ps = str_or_default(ci->params, ctx->id(name + "_USE_FINE_PS"), "FALSE") == "TRUE";
+            if (!is_clkout_5_or_6 && uses_fine_ps)
+                write_bit(name + "_CLKOUT2_MX[0]");
+
             if (!is_clkout_5_or_6 && frac != 0) {
                 write_bit(name + "_CLKOUT2_FRAC_EN[0]", 1);
-                write_bit(name + "_CLKOUT2_FRAC_WF_R[0]", 1);
+                write_bit(name + "_CLKOUT2_FRAC_WF_R[0]", frac_wf_r);
                 write_int_vector(name + "_CLKOUT2_FRAC[2:0]", frac, 3);
             }
         }
@@ -2581,11 +3540,21 @@ struct FasmBackend
         }
         pop();
 
-        auto clkfbout_mult = (int)float_or_default(ci, "CLKFBOUT_MULT_F", 5.000);
-        if (63 < clkfbout_mult)
-            log_error("MMCME2_ADV: CLKFBOUT_MULT_F must not be greater than 63");
-        if (0 == clkfbout_mult)
-            log_error("MMCME2_ADV: CLKFBOUT_MULT_F must not be 0");
+        double clkfbout_mult_f = float_or_default(ci, "CLKFBOUT_MULT_F", 5.000);
+        // lk_table[] and the filter_lookup*[] tables hold 64 rows, read at
+        // [mult-1], and UG472 allows CLKFBOUT_MULT_F from 2.000 to 64.000.  The old
+        // pair of tests rejected 0 and >63 but let every NEGATIVE value
+        // through, and (int) of an out-of-range double is undefined behaviour
+        // that differs by host -- x86-64 yields INT_MIN, arm64 saturates to
+        // INT_MAX -- so the same netlist crashed on one machine and passed the
+        // guards on another (nextpnr-xilinx#78).  So range-check the double
+        // itself, before any cast: NaN and +-inf fail the finiteness test, and
+        // [2, 64] truncates to 2..64.  Name the offending value as given.
+        bool clkfbout_mult_in_range =
+                std::isfinite(clkfbout_mult_f) && clkfbout_mult_f >= 2.0 && clkfbout_mult_f <= 64.0;
+        if (!clkfbout_mult_in_range)
+            log_error("MMCME2_ADV: CLKFBOUT_MULT_F must be in the range 2..64 (got %.10g)\n", clkfbout_mult_f);
+        int clkfbout_mult = (int)clkfbout_mult_f;
         write_int_vector("LKTABLE[39:0]", Xc7MMCM::lk_table[clkfbout_mult - 1], 40);
 
         std::string bandwidth = str_or_default(ci->params, id_BANDWIDTH, "OPTIMIZED");
@@ -2598,14 +3567,31 @@ struct FasmBackend
             filter_lookup = Xc7MMCM::filter_lookup_high;
         else
             filter_lookup = Xc7MMCM::filter_lookup_optimized;
-        write_int_vector("FILTREG1_RESERVED[11:0]", filter_lookup[clkfbout_mult - 1], 12);
-
-        // 0x9900 enables fractional counters
-        // only int counters would be 0x1 << 8
-        // 0xffff enables everything, I suppose, this is what is used in xap888
-        write_int_vector("POWER_REG_POWER_REG_POWER_REG[15:0]", 0xffff, 16);
+        // Same registers as write_pll: the loop filter value goes in TABLE and
+        // FILTREG1_RESERVED holds 0x8 (what Vivado programs for every MULT and
+        // BANDWIDTH).  POWER_REG is 0x9900 when a fractional counter is in use or an
+        // output is shifted by something other than half a VCO period (PHASE_MUX not
+        // a multiple of 4), 0x0100 otherwise, and has 0x0099 too when an output uses the
+        // dynamic fine phase shift (CLKFBOUT/CLKOUTn_USE_FINE_PS): 0x0199, or 0x9999 with
+        // a fractional counter (Vivado 2024.1 on an XC7A200T).
+        write_int_vector("FILTREG1_RESERVED[11:0]", 0x8, 12);
+        bool needs_fractional_power = false;
+        bool uses_fine_phase_shift = false;
+        for (const char *name : {"CLKFBOUT", "CLKOUT0", "CLKOUT1", "CLKOUT2", "CLKOUT3", "CLKOUT4", "CLKOUT5", "CLKOUT6"}) {
+            const bool is_used = std::string(name) == "CLKFBOUT" || ci->getPort(ctx->id(name)) != nullptr;
+            double divide;
+            const ClkoutCounter counter = calc_mmcm_clkout_counter(name, ci, divide);
+            const bool is_fractional_divide = divide != floor(divide);
+            const bool is_phase_off_half_cycle = counter.phasemux % 4 != 0;
+            if (is_used && (is_fractional_divide || is_phase_off_half_cycle))
+                needs_fractional_power = true;
+            if (str_or_default(ci->params, ctx->id(std::string(name) + "_USE_FINE_PS"), "FALSE") == "TRUE")
+                uses_fine_phase_shift = true;
+        }
+        const int power_reg = (needs_fractional_power ? 0x9900 : 0x0100) | (uses_fine_phase_shift ? 0x0099 : 0);
+        write_int_vector("POWER_REG_POWER_REG_POWER_REG[15:0]", power_reg, 16);
         write_bit("LOCKREG3_RESERVED[0]");
-        write_int_vector("TABLE[9:0]", 0x3d4, 10);
+        write_int_vector("TABLE[9:0]", filter_lookup[clkfbout_mult - 1], 10);
         pop(2);
     }
     void write_dsp_cell(CellInfo *ci)
@@ -2618,31 +3604,70 @@ struct FasmBackend
         auto dsp = stringf("DSP_%d", xy.y);
         push(dsp);
 
-        auto write_bus_zinv = [&](std::string name, int width) {
-            for (int i = 0; i < width; i++) {
-                std::string b = stringf("[%d]", i);
-                bool inv = (int_or_default(ci->params, ctx->id("IS_" + name + "_INVERTED"), 0) >> i) & 0x1;
-                inv |= bool_or_default(ci->params, ctx->id("IS_" + name + b + "_INVERTED"), false);
-                write_bit("ZIS_" + name + "_INVERTED" + b, !inv);
-            }
+        // Whether the site inverts bit i of a bussed pin.  yosys gives the bus
+        // one IS_<bus>_INVERTED vector; pack_constants() adds the per-bit
+        // IS_<bus>[i]_INVERTED when it turns a constant 0 into VCC through the
+        // inverter.  That is an inversion on top of the netlist's, so the two
+        // compose by XOR.
+        auto pin_inverted = [&](const std::string &bus, int i) {
+            const bool bus_inverts = (int_or_default(ci->params, ctx->id("IS_" + bus + "_INVERTED"), 0) >> i) & 0x1;
+            const bool packer_inverts =
+                    bool_or_default(ci->params, ctx->idf("IS_%s[%d]_INVERTED", bus.c_str(), i), false);
+            return bus_inverts != packer_inverts;
         };
 
-        // value 1 is equivalent to 2, according to UG479
-        // but in real life, Vivado sets AREG_0 is 0,
-        // no bit is 1, and AREG_2 is 2
+        // The pins pack_dsps() tied to a constant inside the tile, with the
+        // constant net each one was on.
+        std::vector<std::pair<std::string, std::string>> tile_tied_pins;
+        pool<std::string> tile_tied_pin_names;
+        for (std::string const_net_name : {"GND", "VCC"}) {
+            const auto attr_value = str_or_default(ci->attrs, ctx->id("DSP_" + const_net_name + "_PINS"), "");
+            std::vector<std::string> pins;
+            boost::split(pins, attr_value, boost::is_any_of(" "));
+            for (auto &pin : pins) {
+                if (pin.empty())
+                    continue;
+                tile_tied_pins.emplace_back(pin, const_net_name);
+                tile_tied_pin_names.insert(pin);
+            }
+        }
+
+        // A pin tied inside the tile gets its logical value from the tieoff
+        // (see below), so its inverter stays off.  That is what Vivado writes:
+        // it refuses a tieoff behind an active inverter (DRC PDCN-6).
+        // Written as one vector, every bit stated, as Vivado writes it:
+        //   ZIS_INMODE_INVERTED[4:0] = 5'b11111
+        // Writing only the bits that happen to be set leaves the rest to
+        // whatever the frame already holds, and these are inverted-sense
+        // bits -- an unwritten ZIS_*_INVERTED means the line IS inverted,
+        // which silently changes what the DSP computes.  Stating the whole
+        // vector also makes a FASM comparison against Vivado meaningful.
+        auto write_bus_zinv = [&](std::string name, int width) {
+            std::vector<bool> zinv(width);
+            for (int i = 0; i < width; i++) {
+                const bool tied_in_tile = tile_tied_pin_names.count(name + std::to_string(i));
+                zinv[i] = tied_in_tile || !pin_inverted(name, i);
+            }
+            write_vector(stringf("ZIS_%s_INVERTED[%d:0]", name.c_str(), width - 1), zinv);
+        };
+
+        // Vivado sets a bit for each value, 1 included.  The Virtex-7 database
+        // has no AREG_1 or BREG_1 row, and fasm2frames refuses a line it does
+        // not have.
+        const bool one_has_a_row = !device_is_virtex7();
         auto areg = int_or_default(ci->params, ctx->id("AREG"), 1);
-        if (areg == 0 || areg == 2)
+        const bool areg_has_a_row = areg == 0 || areg == 2 || (areg == 1 && one_has_a_row);
+        if (areg_has_a_row)
             write_bit("AREG_" + std::to_string(areg));
 
         auto ainput = str_or_default(ci->params, ctx->id("A_INPUT"), "DIRECT");
         if (ainput == "CASCADE")
             write_bit("A_INPUT[0]");
 
-        // value 1 is equivalent to 2, according to UG479
-        // but in real life, Vivado sets AREG_0 is 0,
-        // no bit is 1, and AREG_2 is 2
+        // As AREG
         auto breg = int_or_default(ci->params, ctx->id("BREG"), 1);
-        if (breg == 0 || breg == 2)
+        const bool breg_has_a_row = breg == 0 || breg == 2 || (breg == 1 && one_has_a_row);
+        if (breg_has_a_row)
             write_bit("BREG_" + std::to_string(breg));
 
         auto binput = str_or_default(ci->params, ctx->id("B_INPUT"), "DIRECT");
@@ -2655,7 +3680,9 @@ struct FasmBackend
             write_bit("USE_DPORT[0]");
 
         auto use_simd = str_or_default(ci->params, ctx->id("USE_SIMD"), "ONE48");
-        if (use_simd == "TWO24")
+        // FOUR12 needs both features: USE_SIMD_FOUR12 cuts at 12 and 36,
+        // USE_SIMD_FOUR12_TWO24 cuts at 24 (shared with TWO24)
+        if (use_simd == "TWO24" || use_simd == "FOUR12")
             write_bit("USE_SIMD_FOUR12_TWO24");
         if (use_simd == "FOUR12")
             write_bit("USE_SIMD_FOUR12");
@@ -2668,10 +3695,14 @@ struct FasmBackend
             write_vector("PATTERN[47:0]", pattern_vector);
         }
 
+        // As prjxray's 100-dsp-mskpat fuzzer tags them: AUTORESET_PATDET_RESET
+        // for RESET_MATCH and RESET_NOT_MATCH, _RESET_NOT_MATCH for the second only.
         auto autoreset_patdet = str_or_default(ci->params, ctx->id("AUTORESET_PATDET"), "NO_RESET");
-        if (autoreset_patdet == "RESET_MATCH")
+        const bool autoreset_on_pattern = autoreset_patdet == "RESET_MATCH" || autoreset_patdet == "RESET_NOT_MATCH";
+        if (autoreset_on_pattern)
             write_bit("AUTORESET_PATDET_RESET");
-        if (autoreset_patdet == "RESET_NOT_MATCH")
+        const bool autoreset_on_not_match = autoreset_patdet == "RESET_NOT_MATCH";
+        if (autoreset_on_not_match)
             write_bit("AUTORESET_PATDET_RESET_NOT_MATCH");
 
         // MASK
@@ -2679,11 +3710,13 @@ struct FasmBackend
         // The most significant two bits seem to be zero, so let us just truncate them
         const size_t mask_size = 48;
         std::vector<bool> mask_vector(mask_size, true);
-        bool mask_found = boolvec_populate(ci->params, ctx->id("MASK"), mask_vector);
-        if (mask_found) {
-            mask_vector.resize(46);
-            write_vector("MASK[45:0]", mask_vector);
-        }
+        // The primitive's default MASK is all ones, and Vivado writes it out
+        // even when the netlist does not mention it -- yosys never does.
+        // Leaving it unwritten is a zero mask, which is a different pattern
+        // detector.
+        boolvec_populate(ci->params, ctx->id("MASK"), mask_vector);
+        mask_vector.resize(46);
+        write_vector("MASK[45:0]", mask_vector);
 
         auto sel_mask = str_or_default(ci->params, ctx->id("SEL_MASK"), "MASK");
         if (sel_mask == "C")
@@ -2693,44 +3726,65 @@ struct FasmBackend
         if (sel_mask == "ROUNDING_MODE2")
             write_bit("SEL_MASK_ROUNDING_MODE2");
 
-        write_bit("ZADREG[0]", !bool_or_default(ci->params, ctx->id("ADREG"), true));
-        write_bit("ZALUMODEREG[0]", !bool_or_default(ci->params, ctx->id("ALUMODEREG")));
-        write_bit("ZAREG_2_ACASCREG_1", !bool_or_default(ci->params, ctx->id("ACASCREG")));
-        write_bit("ZBREG_2_BCASCREG_1", !bool_or_default(ci->params, ctx->id("BCASCREG")));
-        write_bit("ZCARRYINREG[0]", !bool_or_default(ci->params, ctx->id("CARRYINREG")));
-        write_bit("ZCARRYINSELREG[0]", !bool_or_default(ci->params, ctx->id("CARRYINSELREG")));
+        const std::string sel_pattern = str_or_default(ci->params, ctx->id("SEL_PATTERN"), "PATTERN");
+        const bool sel_pattern_is_c = sel_pattern == "C";
+        if (sel_pattern_is_c)
+            write_bit("SEL_PATTERN_C");
+
+        // ZADREG means ADREG is off. Vivado also sets it when USE_DPORT is
+        // false, whatever ADREG says: the pre-adder is unused, so that
+        // pipeline register stays off. The fuzzer only tags the bit while
+        // USE_DPORT is true (fuzzers/100-dsp-mskpat/generate.py).
+        const bool adreg_on = bool_or_default(ci->params, ctx->id("ADREG"), true);
+        const bool zadreg_off = !use_dport || !adreg_on;
+        write_bit("ZADREG[0]", zadreg_off);
+        // The pipeline registers a DSP48E1 does not name are on: UG479 gives every
+        // *REG attribute the default 1, and Vivado builds that.  yosys writes them
+        // out when it infers the DSP, so only an instantiated one leaves them unset.
+        write_bit("ZALUMODEREG[0]", !bool_or_default(ci->params, ctx->id("ALUMODEREG"), true));
+        // prjxray's AREG_2_ACASCREG_1 is the conjunction AREG == 2 && ACASCREG == 1
+        // (fuzzers/100-dsp-mskpat/generate.py), not ACASCREG: its Z bit is set
+        // unless both hold.  Vivado agrees -- it clears the bit only for AREG=2
+        // with ACASCREG=1.  UG479's default for ACASCREG/BCASCREG is 1.
+        auto acascreg = int_or_default(ci->params, ctx->id("ACASCREG"), 1);
+        auto bcascreg = int_or_default(ci->params, ctx->id("BCASCREG"), 1);
+        write_bit("ZAREG_2_ACASCREG_1", !(areg == 2 && acascreg == 1));
+        write_bit("ZBREG_2_BCASCREG_1", !(breg == 2 && bcascreg == 1));
+        write_bit("ZCARRYINREG[0]", !bool_or_default(ci->params, ctx->id("CARRYINREG"), true));
+        write_bit("ZCARRYINSELREG[0]", !bool_or_default(ci->params, ctx->id("CARRYINSELREG"), true));
         write_bit("ZCREG[0]", !bool_or_default(ci->params, ctx->id("CREG"), true));
-        write_bit("ZDREG[0]", !bool_or_default(ci->params, ctx->id("DREG"), true));
-        write_bit("ZINMODEREG[0]", !bool_or_default(ci->params, ctx->id("INMODEREG")));
+        // Same rule as ZADREG, for the D input register.
+        const bool dreg_on = bool_or_default(ci->params, ctx->id("DREG"), true);
+        const bool zdreg_off = !use_dport || !dreg_on;
+        write_bit("ZDREG[0]", zdreg_off);
+        write_bit("ZINMODEREG[0]", !bool_or_default(ci->params, ctx->id("INMODEREG"), true));
         write_bus_zinv("ALUMODE", 4);
         write_bus_zinv("INMODE", 5);
         write_bus_zinv("OPMODE", 7);
-        write_bit("ZMREG[0]", !bool_or_default(ci->params, ctx->id("MREG")));
-        write_bit("ZOPMODEREG[0]", !bool_or_default(ci->params, ctx->id("OPMODEREG")));
-        write_bit("ZPREG[0]", !bool_or_default(ci->params, ctx->id("PREG")));
+        write_bit("ZMREG[0]", !bool_or_default(ci->params, ctx->id("MREG"), true));
+        write_bit("ZOPMODEREG[0]", !bool_or_default(ci->params, ctx->id("OPMODEREG"), true));
+        write_bit("ZPREG[0]", !bool_or_default(ci->params, ctx->id("PREG"), true));
         write_bit("USE_DPORT[0]", boolstr_or_default(ci->params, ctx->id("USE_DPORT"), false));
         write_bit("ZIS_CLK_INVERTED", !bool_or_default(ci->params, ctx->id("IS_CLK_INVERTED")));
         write_bit("ZIS_CARRYIN_INVERTED", !bool_or_default(ci->params, ctx->id("IS_CARRYIN_INVERTED")));
         pop(2);
 
-        auto write_const_pins = [&](std::string const_net_name) {
-            std::vector<std::string> pins;
-            const auto attr_name = "DSP_" + const_net_name + "_PINS";
-            const auto attr_value = str_or_default(ci->attrs, ctx->id(attr_name), "");
-            boost::split(pins, attr_value, boost::is_any_of(" "));
-            for (auto pin : pins) {
-                if (boost::empty(pin))
-                    continue;
-                auto pin_basename = pin;
-                boost::erase_all(pin_basename, "0123456789");
-                auto inv = bool_or_default(ci->params, ctx->id("IS_" + pin_basename + "_INVERTED"), 0);
-                auto net_name = inv ? (const_net_name == "GND" ? "VCC" : "GND") : const_net_name;
-                write_bit(stringf("%s_%s.DSP_%s_%c", dsp.c_str(), pin.c_str(), net_name.c_str(), tile_side));
-            }
-        };
-
-        write_const_pins("GND");
-        write_const_pins("VCC");
+        // The tieoff enters the site ahead of the pin's inverter, which is
+        // kept off above, so it has to carry the pin's logical value: the
+        // constant the pin was on, flipped when the netlist inverts the pin.
+        // A bussed pin's inversion is per bit -- "INMODE1" is bit 1 of
+        // IS_INMODE_INVERTED -- so the bit index is split off its name.
+        for (auto &tied : tile_tied_pins) {
+            const std::string &pin = tied.first;
+            const size_t digits_at = pin.find_last_not_of("0123456789") + 1;
+            const bool pin_is_a_bus_bit = digits_at < pin.size();
+            const bool inverted = pin_is_a_bus_bit
+                                          ? pin_inverted(pin.substr(0, digits_at), std::stoi(pin.substr(digits_at)))
+                                          : bool_or_default(ci->params, ctx->id("IS_" + pin + "_INVERTED"), false);
+            const bool tied_to_vcc = tied.second == "VCC";
+            const char *net_name = (tied_to_vcc != inverted) ? "VCC" : "GND";
+            write_bit(stringf("%s_%s.DSP_%s_%c", dsp.c_str(), pin.c_str(), net_name, tile_side));
+        }
 
         pop();
     }
@@ -2780,6 +3834,40 @@ struct FasmBackend
     // same silent failure shape as the RCLK2IO leaf on the BUFR side.  Emitted
     // from the cell for the same reason as write_bufr: the configuration
     // belongs to the instance.  (Port of nextpnr-xilinx c52d41b6.)
+    void write_bufmrce(CellInfo *ci)
+    {
+        // HCLK_CMT[_L] has two BUFMRCE sites, X0Y0 and X0Y1; the feature is
+        // BUFMRCE.BUFMRCE_X0Y<y>.  A constant CE that leaves the buffer
+        // enabled -- a BUFMR, or CE=1, or CE=0 with IS_CE_INVERTED -- sets
+        // the same bits as a BUFMR (prjxray 045b); with CE from the fabric,
+        // ZINV_CE is set when CE is not inverted.
+        auto xy = uarch->rel_site_loc(uarch->get_bel_site(ci->bel));
+        NetInfo *ce = ci->getPort(id_CE);
+        const bool ce_inverted = bool_or_default(ci->params, ctx->id("IS_CE_INVERTED"), false);
+        const bool ce_to_vcc = ce == nullptr || ce->name == ctx->id("$PACKER_VCC_NET");
+        const bool ce_to_gnd = ce != nullptr && ce->name == ctx->id("$PACKER_GND_NET");
+        const bool ce_is_constant = ce_to_vcc || ce_to_gnd;
+        const bool ce_always_off = (ce_to_vcc && ce_inverted) || (ce_to_gnd && !ce_inverted);
+        if (ce_always_off)
+            log_error("BUFMRCE '%s' has its CE tied inactive\n", ci->name.c_str(ctx));
+        const std::string ce_type = str_or_default(ci->params, ctx->id("CE_TYPE"), "SYNC");
+        const bool ce_type_async = ce_type == "ASYNC";
+        const bool ce_type_is_unknown = !ce_type_async && ce_type != "SYNC";
+        if (ce_type_is_unknown)
+            log_error("BUFMRCE '%s': CE_TYPE must be \"SYNC\" or \"ASYNC\", not \"%s\"\n", ci->name.c_str(ctx),
+                      ce_type.c_str());
+        const bool init_out = int_or_default(ci->params, ctx->id("INIT_OUT"), 0) != 0;
+
+        push(uarch->tile_name(ci->bel.tile));
+        push("BUFMRCE.BUFMRCE_X0Y" + std::to_string(xy.y));
+        write_bit("IN_USE");
+        write_bit("ZINV_CE", ce_is_constant || !ce_inverted);
+        write_bit("CE_TYPE.ASYNC", ce_type_async);
+        write_bit("INIT_OUT", init_out);
+        pop();
+        pop();
+    }
+
     void write_bufio(CellInfo *ci)
     {
         // Site name is BUFIO_X0Y<y> and the feature is BUFIO_Y<y>, where the
@@ -2804,6 +3892,21 @@ struct FasmBackend
             if (!boost::starts_with(tile_name, "CFG_CENTER_"))
                 continue;
 
+            // DNA_PORT sits in CFG_CENTER_TOP, a tile with no configuration frames: its enable
+            // is in the frames of CFG_CENTER_MID, as the one of the ICAP. Without it DOUT
+            // reads 0 (measured with Vivado on an XC7A200T).
+            const bool is_dna_port = ci->type == id_DNA_PORT_DNA_PORT;
+            if (is_dna_port) {
+                std::string cfg_center_mid = cfg_center_mid_tile();
+                const bool no_cfg_center_mid = cfg_center_mid.empty();
+                if (no_cfg_center_mid)
+                    log_error("DNA_PORT '%s': no CFG_CENTER_MID tile for its enable.\n", ci->name.c_str(ctx));
+                push(cfg_center_mid);
+                write_bit("DNA_PORT.IN_USE");
+                pop();
+                continue;
+            }
+
             push(tile_name);
             if (ci->type == id_BSCAN) {
                 push("BSCAN");
@@ -2818,6 +3921,10 @@ struct FasmBackend
                 write_bit("DCIRESET.ENABLED");
             if (ci->type == id_ICAP_ICAP) {
                 push("ICAP");
+                // The site's "in use" bits (prjxray-db virtex7 segbits_cfg_center_mid.db,
+                // added from a Vivado bitstream diff): without them the configuration
+                // logic ignores the ICAPE2 entirely -- no readback, no IPROG, no frames.
+                write_bit("IN_USE");
                 std::string width = str_or_default(ci->params, id_ICAP_WIDTH, "X32");
                 bool invalid_width = width != "X32" && width != "X16" && width != "X8";
                 if (invalid_width)
@@ -2845,13 +3952,127 @@ struct FasmBackend
         }
     }
 
+    // The CFG_CENTER_MID tile of the device (one per device).
+    std::string cfg_center_mid_tile()
+    {
+        for (int tile = 0; tile < int(ctx->chip_info->tile_insts.ssize()); tile++) {
+            std::string name = uarch->tile_name(tile);
+            const bool is_cfg_center_mid = boost::starts_with(name, "CFG_CENTER_MID_");
+            if (is_cfg_center_mid)
+                return name;
+        }
+        return "";
+    }
+
+    // XADC: its configuration registers INIT_40..INIT_5F (16 bits each, one bitstream bit per
+    // register bit), its enable and its clock inversions, in the MONITOR_BOT tile (openXC7/prjxray-db, measured on an
+    // XC7A200T with Vivado). The DRP and the alarms are routed as any site pin.
+    void write_xadc()
+    {
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            const bool skip_cell = ci->type != id_XADC_XADC || ci->bel == BelId();
+            if (skip_cell)
+                continue;
+            push(uarch->tile_name(ci->bel.tile));
+            push("XADC");
+            write_bit("IN_USE");
+            // An X or Z bit has no value to write. Vivado reads it as 0 without a word; stop instead.
+            auto error_if_undefined = [&](IdString param) {
+                auto found = ci->params.find(param);
+                const bool has_x_or_z =
+                        found != ci->params.end() && !found->second.is_string && !found->second.is_fully_def();
+                if (has_x_or_z)
+                    log_error("XADC '%s': %s = %s has X or Z bits; give every bit a value.\n", ci->name.c_str(ctx),
+                              param.c_str(ctx), found->second.to_string().c_str());
+            };
+            // The clock inputs are inverted unless their ZINV bit is set. A clock input tied to 0
+            // is VCC inverted after packing, as Vivado sets it (CONVSTCLK of a LiteX XADC).
+            for (auto clk_port : {"CONVSTCLK", "DCLK"}) {
+                const IdString inverted_param = ctx->id(std::string("IS_") + clk_port + "_INVERTED");
+                error_if_undefined(inverted_param);
+                const bool is_inverted = int_or_default(ci->params, inverted_param, 0) != 0;
+                write_bit(std::string("ZINV_") + clk_port, !is_inverted);
+            }
+            for (int reg = 0x40; reg < 0x60; reg++) {
+                char name[8];
+                snprintf(name, sizeof(name), "INIT_%02X", reg);
+                int64_t value = 0;
+                bool out_of_range = false;
+                const IdString init_param = ctx->id(name);
+                auto found = ci->params.find(init_param);
+                const bool has_init_param = found != ci->params.end();
+                if (has_init_param) {
+                    const Property &prop = found->second;
+                    // yosys writes a Verilog string as it is, and Vivado binds a string to this 16-bit
+                    // parameter by its last two characters read as hex: "0123" is 16'h0023, "9000" and
+                    // "0x9000" are 16'h0000. No reading of the string as a number agrees with that.
+                    const bool is_string_param = prop.is_string;
+                    if (is_string_param)
+                        log_error("XADC '%s': %s = \"%s\" is a string, which Vivado reads by its last two "
+                                  "characters; give it as a number (16'h...).\n",
+                                  ci->name.c_str(ctx), name, prop.as_string().c_str());
+                    error_if_undefined(init_param);
+                    value = prop.as_int64();
+                    for (size_t i = 64; i < prop.str.size(); i++) {
+                        const bool high_bit_set = prop.str[i] == Property::S1;
+                        if (high_bit_set)
+                            out_of_range = true;
+                    }
+                }
+                const bool invalid_init_value = out_of_range || value < 0 || value > 0xffff;
+                if (invalid_init_value)
+                    log_error("XADC '%s': %s = %lld does not fit 16 bits.\n", ci->name.c_str(ctx), name,
+                              (long long)value);
+                for (int bit = 0; bit < 16; bit++)
+                    write_bit(std::string(name) + "[" + std::to_string(bit) + "]", (value >> bit) & 1);
+            }
+            pop(2);
+        }
+    }
+
     void write_ibufds_gte2(CellInfo * ci)
     {
         const std::string tile_name = uarch->tile_name(ci->bel.tile);
         push(tile_name);
         Loc siteLoc = uarch->rel_site_loc(uarch->get_bel_site(ci->bel));
         push("IBUFDS_GTE2_Y" + std::to_string(siteLoc.y));
-        write_bit("IN_USE");
+        // Vivado sets IN_USE only when the reference clock goes to a
+        // transceiver and nowhere else: O to GTREFCLK0/1 of the COMMON or of a
+        // channel of this quad, and neither O nor ODIV2 to a fabric clock
+        // buffer.  With a fabric load it stays clear, at any CEB (#97), and
+        // writing it there is what silenced the factory UART in #86.  pack_gt
+        // has already disconnected the hardwired GTREFCLK inputs and recorded
+        // them on the GT cells, so what is left on O and ODIV2 are the fabric
+        // loads.  Xilinx numbers the sites of a quad per column: COMMON
+        // X<n>Y<q>, IBUFDS_GTE2 X<n>Y<2q> and Y<2q+1>, channels X<n>Y<4q> to
+        // Y<4q+3>.
+        const SiteIndex buf_site = uarch->get_bel_site(ci->bel);
+        const auto &buf_site_data = uarch->tile_extra_data(buf_site.tile)->sites[buf_site.site];
+        const IdString refclk_used_attr = ctx->id(siteLoc.y == 0 ? "_GTREFCLK0_USED" : "_GTREFCLK1_USED");
+        bool drives_gt_refclk = false;
+        for (auto &cell : ctx->cells) {
+            const CellInfo *gt = cell.second.get();
+            const bool is_placed_gt =
+                    gt->type.in(id_GTPE2_COMMON, id_GTXE2_COMMON, id_GTPE2_CHANNEL, id_GTXE2_CHANNEL) &&
+                    gt->bel != BelId();
+            if (!is_placed_gt)
+                continue;
+            const SiteIndex gt_site = uarch->get_bel_site(gt->bel);
+            const auto &gt_site_data = uarch->tile_extra_data(gt_site.tile)->sites[gt_site.site];
+            const int gt_quad =
+                    gt->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL) ? gt_site_data.site_y / 4 : gt_site_data.site_y;
+            const bool takes_this_refclk = gt_site_data.site_x == buf_site_data.site_x &&
+                                           gt_quad == buf_site_data.site_y / 2 &&
+                                           bool_or_default(gt->params, refclk_used_attr, false);
+            if (takes_this_refclk)
+                drives_gt_refclk = true;
+        }
+        const NetInfo *o = ci->getPort(id_O);
+        const NetInfo *odiv2 = ci->getPort(ctx->id("ODIV2"));
+        const bool drives_fabric = (o != nullptr && !o->users.empty()) || (odiv2 != nullptr && !odiv2->users.empty());
+        write_bit("IN_USE", drives_gt_refclk && !drives_fabric);
+        // CLKCM_CFG and CLKRCV_TRST are the bits that follow the site.
         // Xilinx sources write these as the STRINGS "TRUE"/"FALSE", which is
         // what the LiteEth PCS instantiates them with; bool_or_default wants a
         // number and aborts the whole fasm write with "Expecting numeric value
@@ -2898,13 +4119,41 @@ struct FasmBackend
                          int_or_default(ci->params, ctx->id("CLKSWING_CFG"), 3), 2);
         pop(2);
     }
+    // ENABLE_DRP of a COMMON follows the DRP of the channels of its quad,
+    // not its own DRP: Vivado sets it when a channel of the quad drives DRPWE,
+    // and leaves it clear for a COMMON whose DRP is in use with idle channels,
+    // and for a channel that drives only DRPCLK, DRPEN or the address and
+    // data.  Xilinx numbers the sites of a quad per column: COMMON X<n>Y<q>,
+    // channels X<n>Y<4q> to Y<4q+3>.
+    bool quad_channel_drp_write_used(const CellInfo *common)
+    {
+        const SiteIndex common_site = uarch->get_bel_site(common->bel);
+        const auto &common_site_data = uarch->tile_extra_data(common_site.tile)->sites[common_site.site];
+        const IdString drpwe = ctx->id("DRPWE");
+        for (auto &cell : ctx->cells) {
+            CellInfo *ch = cell.second.get();
+            const bool is_placed_channel = ch->type.in(id_GTPE2_CHANNEL, id_GTXE2_CHANNEL) && ch->bel != BelId();
+            if (!is_placed_channel)
+                continue;
+            const SiteIndex ch_site = uarch->get_bel_site(ch->bel);
+            const auto &ch_site_data = uarch->tile_extra_data(ch_site.tile)->sites[ch_site.site];
+            const NetInfo *we = ch->getPort(drpwe);
+            const bool drives_drpwe_in_this_quad = ch_site_data.site_x == common_site_data.site_x &&
+                                                   ch_site_data.site_y / 4 == common_site_data.site_y &&
+                                                   we != nullptr && we->driver.cell != nullptr &&
+                                                   !we->driver.cell->type.in(id_PSEUDO_GND, id_PSEUDO_VCC);
+            if (drives_drpwe_in_this_quad)
+                return true;
+        }
+        return false;
+    }
     void write_gtp_pll(CellInfo *ci)
     {
         push(uarch->tile_name(ci->bel.tile));
 
         push("GTPE2_COMMON");
         write_bit("IN_USE");
-        write_bit("ENABLE_DRP", bool_or_default(ci->params, ctx->id("_DRPCLK_USED"), false));
+        write_bit("ENABLE_DRP", quad_channel_drp_write_used(ci));
         write_bit("BOTH_GTREFCLK_USED", bool_or_default(ci->params, ctx->id("_BOTH_GTREFCLK_USED"), false));
         write_bit("GTREFCLK0_USED", bool_or_default(ci->params, ctx->id("_GTREFCLK0_USED"), false));
         write_bit("GTREFCLK1_USED", bool_or_default(ci->params, ctx->id("_GTREFCLK1_USED"), false));
@@ -2922,47 +4171,48 @@ struct FasmBackend
         auto common_cfg = int_or_default(ci->params, ctx->id("COMMON_CFG"), 0);
         write_int_vector("COMMON_CFG[31:0]", common_cfg, 32);
 
-        // according to ug482, these attributes contain magic undocumented and reserved wizard values
-        write_int_vector("PLL0_CFG[20:0]", 0b111110000001111011100, 21);
-        write_int_vector("PLL1_CFG[20:0]", 0b111110000001111011100, 21);
-        write_int_vector("PLL0_INIT_CFG[4:0]", 0b11110, 5);
-        write_int_vector("PLL1_INIT_CFG[4:0]", 0b11110, 5);
-        write_int_vector("PLL0_LOCK_CFG[8:0]", 0b111101000, 9);
-        write_int_vector("PLL1_LOCK_CFG[8:0]", 0b111101000, 9);
+        // according to ug482, these attributes contain magic undocumented and reserved wizard values.
+        // Vivado writes the instance's value (PCIe asks PLL*_CFG = 0x1F024C); the defaults are unisim's.
+        write_int_vector("PLL0_CFG[26:0]", int_or_default(ci->params, ctx->id("PLL0_CFG"), 0x01F03DC), 27);
+        write_int_vector("PLL1_CFG[26:0]", int_or_default(ci->params, ctx->id("PLL1_CFG"), 0x01F03DC), 27);
+        write_int_vector("PLL0_INIT_CFG[23:0]", int_or_default(ci->params, ctx->id("PLL0_INIT_CFG"), 0x00001E), 24);
+        write_int_vector("PLL1_INIT_CFG[23:0]", int_or_default(ci->params, ctx->id("PLL1_INIT_CFG"), 0x00001E), 24);
+        write_int_vector("PLL0_LOCK_CFG[8:0]", int_or_default(ci->params, ctx->id("PLL0_LOCK_CFG"), 0x1E8), 9);
+        write_int_vector("PLL1_LOCK_CFG[8:0]", int_or_default(ci->params, ctx->id("PLL1_LOCK_CFG"), 0x1E8), 9);
 
         auto pll0_refclk_div = int_or_default(ci->params, ctx->id("PLL0_REFCLK_DIV"), 1);
         bool invalid_pll0_refclk_div = pll0_refclk_div < 1 || pll0_refclk_div > 2;
         if (invalid_pll0_refclk_div)
-            log_error("PLL0_REFCLK_DIV can only be 1 or 2, but is: %d", pll0_refclk_div);
+            log_error("PLL0_REFCLK_DIV can only be 1 or 2, but is: %d\n", pll0_refclk_div);
         write_bit("PLL0_REFCLK_DIV[4]", pll0_refclk_div == 1);
         auto pll1_refclk_div = int_or_default(ci->params, ctx->id("PLL1_REFCLK_DIV"), 1);
         bool invalid_pll1_refclk_div = pll1_refclk_div < 1 || pll1_refclk_div > 2;
         if (invalid_pll1_refclk_div)
-            log_error("PLL1_REFCLK_DIV can only be 1 or 2, but is: %d", pll1_refclk_div);
+            log_error("PLL1_REFCLK_DIV can only be 1 or 2, but is: %d\n", pll1_refclk_div);
         write_bit("PLL1_REFCLK_DIV[4]", pll1_refclk_div == 1);
 
         auto pll0_fbdiv = int_or_default(ci->params, ctx->id("PLL0_FBDIV"), 1);
         bool invalid_pll0_fbdiv = pll0_fbdiv < 1 || pll0_fbdiv > 5;
         if (invalid_pll0_fbdiv)
-            log_error("PLL0_FBDIV can only be 1, 2, 3, 4 or 5, but is: %d", pll0_fbdiv);
+            log_error("PLL0_FBDIV can only be 1, 2, 3, 4 or 5, but is: %d\n", pll0_fbdiv);
         if (pll0_fbdiv == 1) write_bit("PLL0_FBDIV[4]");
         else write_int_vector("PLL0_FBDIV[1:0]", pll0_fbdiv - 2, 2);
         auto pll1_fbdiv = int_or_default(ci->params, ctx->id("PLL1_FBDIV"), 1);
         bool invalid_pll1_fbdiv = pll1_fbdiv < 1 || pll1_fbdiv > 5;
         if (invalid_pll1_fbdiv)
-            log_error("PLL1_FBDIV can only be 1, 2, 3, 4 or 5, but is: %d", pll1_fbdiv);
+            log_error("PLL1_FBDIV can only be 1, 2, 3, 4 or 5, but is: %d\n", pll1_fbdiv);
         if (pll1_fbdiv == 1) write_bit("PLL1_FBDIV[4]");
         else write_int_vector("PLL1_FBDIV[1:0]", pll1_fbdiv - 2, 2);
 
         auto pll0_fbdiv_45 = int_or_default(ci->params, ctx->id("PLL0_FBDIV_45"), 4);
         bool invalid_pll0_fbdiv_45 = pll0_fbdiv_45 < 4 || pll0_fbdiv_45 > 5;
         if (invalid_pll0_fbdiv_45)
-            log_error("PLL0_FBDIV_45 can only be 4 or 5, but is: %d", pll0_fbdiv);
+            log_error("PLL0_FBDIV_45 can only be 4 or 5, but is: %d\n", pll0_fbdiv_45);
         write_bit("PLL0_FBDIV_45[0]", pll0_fbdiv_45 == 5);
         auto pll1_fbdiv_45 = int_or_default(ci->params, ctx->id("PLL1_FBDIV_45"), 4);
         bool invalid_pll1_fbdiv_45 = pll1_fbdiv_45 < 4 || pll1_fbdiv_45 > 5;
         if (invalid_pll1_fbdiv_45)
-            log_error("PLL1_FBDIV_45 can only be 4 or 5, but is: %d", pll1_fbdiv);
+            log_error("PLL1_FBDIV_45 can only be 4 or 5, but is: %d\n", pll1_fbdiv_45);
         write_bit("PLL1_FBDIV_45[0]", pll1_fbdiv_45 == 5);
 
         auto pll0_dmon_cfg = bool_or_default(ci->params, ctx->id("PLL0_DMON_CFG"), false);
@@ -3538,7 +4788,11 @@ struct FasmBackend
             log_error("TXPI_PPMCLK_SEL may only have values 'TXUSRCLK2' or 'TXUSRCLK' but is: '%s'\n", txpi_ppmclk_sel.c_str());
         write_bit("TXPI_PPMCLK_SEL.TXUSRCLK2", txpi_ppmclk_sel == "TXUSRCLK2");
         auto txpi_synfreq_ppm = int_or_default(ci->params, ctx->id("TXPI_SYNFREQ_PPM"), 0);
-        if (txpi_synfreq_ppm == 0) log_error("TXPI_SYNFREQ_PPM must not be zero!\n");
+        // A 3-bit attribute whose default is 0 (unisim); Vivado builds 0 with the
+        // three bits clear.
+        const bool invalid_txpi_synfreq_ppm = txpi_synfreq_ppm < 0 || txpi_synfreq_ppm > 7;
+        if (invalid_txpi_synfreq_ppm)
+            log_error("TXPI_SYNFREQ_PPM may only have values from 0 to 7 but is: %d\n", txpi_synfreq_ppm);
         write_int_vector("TXPI_SYNFREQ_PPM[2:0]", txpi_synfreq_ppm, 3);
         auto txpi_cfg0 = int_or_default(ci->params, ctx->id("TXPI_CFG0"), 0);
         write_int_vector("TXPI_CFG0[1:0]", txpi_cfg0, 2);
@@ -3577,7 +4831,7 @@ struct FasmBackend
 
         push("GTXE2_COMMON");
         write_bit("IN_USE");
-        write_bit("ENABLE_DRP", bool_or_default(ci->params, ctx->id("_DRPCLK_USED"), false));
+        write_bit("ENABLE_DRP", quad_channel_drp_write_used(ci));
         write_bit("BOTH_GTREFCLK_USED", bool_or_default(ci->params, ctx->id("_BOTH_GTREFCLK_USED"), false));
         write_bit("GTREFCLK0_USED", bool_or_default(ci->params, ctx->id("_GTREFCLK0_USED"), false));
         write_bit("GTREFCLK1_USED", bool_or_default(ci->params, ctx->id("_GTREFCLK1_USED"), false));
@@ -3601,43 +4855,49 @@ struct FasmBackend
         auto common_cfg = int_or_default(ci->params, ctx->id("COMMON_CFG"), 0);
         write_int_vector("COMMON_CFG[31:0]", common_cfg, 32);
 
-        // according to ug476, these attributes contain magic undocumented and reserved wizard values
-        // TODO: check values
-        write_int_vector("QPLL_CFG[26:0]", 0b11010000000000111000001, 27);
-        write_int_vector("QPLL_CLKOUT_CFG[3:0]", 0, 4);
-        write_int_vector("QPLL_COARSE_FREQ_OVRD[5:0]", 0b10000, 6);
+        // The defaults are the primitive's own (unisim GTXE2_COMMON), which is what
+        // Vivado writes for a parameter the instance does not name.
+        auto qpll_cfg = int_or_default(ci->params, ctx->id("QPLL_CFG"), 0x0680181);
+        write_int_vector("QPLL_CFG[26:0]", qpll_cfg, 27);
+        auto qpll_clkout_cfg = int_or_default(ci->params, ctx->id("QPLL_CLKOUT_CFG"), 0);
+        write_int_vector("QPLL_CLKOUT_CFG[3:0]", qpll_clkout_cfg, 4);
+        auto qpll_coarse_freq_ovrd = int_or_default(ci->params, ctx->id("QPLL_COARSE_FREQ_OVRD"), 0b10000);
+        write_int_vector("QPLL_COARSE_FREQ_OVRD[5:0]", qpll_coarse_freq_ovrd, 6);
         auto coarse_freq_ovrd_en = int_or_default(ci->params, ctx->id("QPLL_COARSE_FREQ_OVRD_EN"), 0);
         if (coarse_freq_ovrd_en > 0)
-            log_warning("According to UG476, the QPLL_COARSE_FREQ_OVRD_EN attribute must be 0, but it is not. Be sure you know what you are doing.");
+            log_warning("According to UG476, the QPLL_COARSE_FREQ_OVRD_EN attribute must be 0, but it is not. Be sure you know what you are doing.\n");
         write_bit("QPLL_COARSE_FREQ_OVRD_EN[0]", coarse_freq_ovrd_en >= 1);
-        write_int_vector("QPLL_INIT_CFG[23:0]", 0b110, 24);
-        write_int_vector("QPLL_LOCK_CFG[15:0]", 0b10000111101000, 16);
-        write_int_vector("QPLL_LPF[3:0]", 0b1111, 4);
-        write_int_vector("QPLL_CP[9:0]", 0b11111, 10);
+        auto qpll_init_cfg = int_or_default(ci->params, ctx->id("QPLL_INIT_CFG"), 0x000006);
+        write_int_vector("QPLL_INIT_CFG[23:0]", qpll_init_cfg, 24);
+        auto qpll_lock_cfg = int_or_default(ci->params, ctx->id("QPLL_LOCK_CFG"), 0x21E8);
+        write_int_vector("QPLL_LOCK_CFG[15:0]", qpll_lock_cfg, 16);
+        auto qpll_lpf = int_or_default(ci->params, ctx->id("QPLL_LPF"), 0b1111);
+        write_int_vector("QPLL_LPF[3:0]", qpll_lpf, 4);
+        auto qpll_cp = int_or_default(ci->params, ctx->id("QPLL_CP"), 0b11111);
+        write_int_vector("QPLL_CP[9:0]", qpll_cp, 10);
         auto cp_monitor_en = int_or_default(ci->params, ctx->id("QPLL_CP_MONITOR_EN"), 0);
         if (cp_monitor_en > 0)
-            log_warning("According to UG476, the QPLL_CP_MONITOR_EN attribute must be 0, but it is not. Be sure you know what you are doing.");
+            log_warning("According to UG476, the QPLL_CP_MONITOR_EN attribute must be 0, but it is not. Be sure you know what you are doing.\n");
         write_bit("QPLL_CP_MONITOR_EN[0]", cp_monitor_en >= 1);
-        write_bit("QPLL_DMONITOR_SEL[0]", 0); // TODO: find real vivado default value
 
-        auto qpll_refclk_div = int_or_default(ci->params, ctx->id("QPLL_REFCLK_DIV"), 1);
+        auto qpll_refclk_div = int_or_default(ci->params, ctx->id("QPLL_REFCLK_DIV"), 2);
         bool invalid_qpll_refclk_div = qpll_refclk_div < 1 || qpll_refclk_div > 4;
         if (invalid_qpll_refclk_div)
-            log_error("QPLL_REFCLK_DIV can only range from 1 to 4, but is: %d", qpll_refclk_div);
+            log_error("QPLL_REFCLK_DIV can only range from 1 to 4, but is: %d\n", qpll_refclk_div);
         auto real_qpll_refclk_div = qpll_refclk_div == 1 ? 16 : qpll_refclk_div - 2;
         write_int_vector("QPLL_REFCLK_DIV[4:0]", real_qpll_refclk_div, 5);
 
-        auto qpll_fbdiv = int_or_default(ci->params, ctx->id("QPLL_FBDIV"), 1);
+        auto qpll_fbdiv = int_or_default(ci->params, ctx->id("QPLL_FBDIV"), 0);
         write_int_vector("QPLL_FBDIV[9:0]", qpll_fbdiv, 10);
 
-        auto fbdiv_monitor_en = int_or_default(ci->params, ctx->id("FBDIV_MONITOR_EN"), 0);
+        auto fbdiv_monitor_en = int_or_default(ci->params, ctx->id("QPLL_FBDIV_MONITOR_EN"), 0);
         if (fbdiv_monitor_en > 0)
-            log_warning("According to UG476, the QPLL_FBDIV_MONITOR_EN attribute must be 0, but it is 1. Be sure you know what you are doing.");
+            log_warning("According to UG476, the QPLL_FBDIV_MONITOR_EN attribute must be 0, but it is 1. Be sure you know what you are doing.\n");
         write_bit("QPLL_FBDIV_MONITOR_EN[0]", fbdiv_monitor_en >= 1);
 
-        auto qpll_fbdiv_ratio = int_or_default(ci->params, ctx->id("QPLL_FBDIV_RATIO"), 1);
+        auto qpll_fbdiv_ratio = int_or_default(ci->params, ctx->id("QPLL_FBDIV_RATIO"), 0);
         if (qpll_fbdiv_ratio > 1)
-            log_error("QPLL_FBDIV_ratio can only be 0 or 1, but is: %d", qpll_fbdiv_ratio);
+            log_error("QPLL_FBDIV_ratio can only be 0 or 1, but is: %d\n", qpll_fbdiv_ratio);
         write_bit("QPLL_FBDIV_RATIO[0]", qpll_fbdiv_ratio == 1);
 
         auto pll_clkout_cfg = int_or_default(ci->params, ctx->id("PLL_CLKOUT_CFG"), 0);
@@ -3774,7 +5034,7 @@ struct FasmBackend
             case 16: cpll_fbdiv = 14; break;
             case 20: cpll_fbdiv = 15; break;
             default:
-                log_error("CPLL_FBDIV can only be 1, 2, 3, 4, 5, 6, 8, 10, 12, 16 or 20, but is: %d", cpll_fbdiv);
+                log_error("CPLL_FBDIV can only be 1, 2, 3, 4, 5, 6, 8, 10, 12, 16 or 20, but is: %d\n", cpll_fbdiv);
                 break;
         }
         write_int_vector("CPLL_FBDIV[4:0]", cpll_fbdiv, 5);
@@ -3782,7 +5042,7 @@ struct FasmBackend
         auto cpll_fbdiv_45 = int_or_default(ci->params, ctx->id("CPLL_FBDIV_45"), 4);
         bool invalid_cpll_fbdiv_45 = cpll_fbdiv_45 < 4 || cpll_fbdiv_45 > 5;
         if (invalid_cpll_fbdiv_45)
-            log_error("CPLL_FBDIV_45 can only be 4 or 5, but is: %d", cpll_fbdiv);
+            log_error("CPLL_FBDIV_45 can only be 4 or 5, but is: %d\n", cpll_fbdiv_45);
         write_bit("CPLL_FBDIV_45[0]", cpll_fbdiv_45 == 5);
 
         auto cpll_init_cfg = int_or_default(ci->params, ctx->id("CPLL_INIT_CFG"), 0b11110);
@@ -3804,7 +5064,7 @@ struct FasmBackend
             case 16: cpll_refclk_div = 14; break;
             case 20: cpll_refclk_div = 15; break;
             default:
-                log_error("CPLL_REFCLK_DIV can only be 1, 2, 3, 4, 5, 6, 8, 10, 12, 16 or 20, but is: %d", cpll_refclk_div);
+                log_error("CPLL_REFCLK_DIV can only be 1, 2, 3, 4, 5, 6, 8, 10, 12, 16 or 20, but is: %d\n", cpll_refclk_div);
                 break;
         }
         write_int_vector("CPLL_REFCLK_DIV[4:0]", cpll_refclk_div, 5);
@@ -4872,6 +6132,9 @@ struct FasmBackend
             } else if (ci->type == id_BUFR_BUFR && is_placed) {
                 write_bufr(ci);
                 blank();
+            } else if (ci->type == id_BUFMRCE && is_placed) {
+                write_bufmrce(ci);
+                blank();
             } else if (ci->type == id_BUFIO_BUFIO && is_placed) {
                 write_bufio(ci);
                 blank();
@@ -4911,6 +6174,7 @@ struct FasmBackend
         populate_bufgctrl_bound_slots(); // must run before any pip emission
         write_logic();
         write_cfg();
+        write_xadc();
         write_io();
         write_routing();
         // After write_routing: it is write_pip that fills pips_by_tile, and
@@ -4925,12 +6189,53 @@ struct FasmBackend
 
 } // namespace
 
-void XilinxImpl::write_fasm(const std::string &filename)
+void XilinxImpl::write_fasm(std::ostream &out)
 {
-    auto out = open_ofstream_and_log_error(filename, "FASM file");
-
     FasmBackend be(this->ctx, this, out);
     be.write_fasm();
+}
+
+void XilinxImpl::write_fasm(const std::string &filename)
+{
+    // A log_error during the walk throws, and anything already flushed would
+    // otherwise stay behind under the name the user asked for. A later
+    // assembler treats that partial text as a complete design and emits a
+    // normal-sized bitstream. Write a temporary file in the same directory
+    // and rename it into place only after the walk finishes, so a failure
+    // leaves the previous file untouched and no partial file under that name.
+    // std::filesystem::rename replaces an existing destination on Linux and
+    // on Windows, which is what a rebuild finds already in place.
+    const std::string tmp = filename + ".nextpnr-tmp";
+    struct PendingFasm
+    {
+        std::string path;
+        bool commit = false;
+        ~PendingFasm()
+        {
+            const bool discard = !commit;
+            if (discard) {
+                std::error_code remove_ec;
+                std::filesystem::remove(path, remove_ec);
+            }
+        }
+    } pending{tmp};
+
+    {
+        auto out = open_ofstream_and_log_error(tmp, "FASM file");
+        write_fasm(out);
+        out.flush();
+        const bool write_failed = !out.good();
+        if (write_failed)
+            log_error("Failed to write FASM file '%s'.\n", tmp.c_str());
+        out.close();
+    }
+
+    std::error_code rename_ec;
+    std::filesystem::rename(tmp, filename, rename_ec);
+    const bool rename_failed = static_cast<bool>(rename_ec);
+    if (rename_failed)
+        log_error("Failed to rename FASM file '%s' to '%s'.\n", tmp.c_str(), filename.c_str());
+    pending.commit = true;
 }
 
 // Placement dump: for every cell that ended up on a bel, the physical
@@ -5018,7 +6323,21 @@ void XilinxImpl::write_placement(const std::string &filename)
              << "\"tile\": \"" << escape(tile_name(ci->bel.tile)) << "\", "
              << "\"site\": \"" << escape(site_str) << "\", "
              << "\"bel\": \"" << escape(bel_name_in_site(ci->bel).str(ctx)) << "\", "
+             // nextpnr's own name for the bel: what a BEL attribute on the cell
+             // must say to put it back there (a frozen placement)
+             << "\"nextpnr_bel\": \"" << escape(ctx->nameOfBel(ci->bel)) << "\", "
              << "\"type\": \"" << escape(ci->type.str(ctx)) << "\"}";
+    };
+    // IDELAYCTRLs merged into another one (pack_idelayctrl) are placed with it.
+    auto emit_merged_idelayctrls = [&](CellInfo *ci) {
+        auto merged = ci->attrs.find(ctx->id("X_MERGED_IDELAYCTRLS"));
+        if (merged == ci->attrs.end())
+            return;
+        std::vector<std::string> names;
+        boost::split(names, merged->second.as_string(), boost::is_any_of(" "), boost::token_compress_on);
+        for (const auto &name : names)
+            if (!name.empty())
+                emit(name, ci);
     };
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
@@ -5029,10 +6348,15 @@ void XilinxImpl::write_placement(const std::string &filename)
         if (idelay_dup.count(ci->name))
             continue;
         emit(ci->name.str(ctx), ci);
+        // An IDELAYCTRL left unreplicated, in a design without I/ODELAYs
+        emit_merged_idelayctrls(ci);
     }
-    for (const auto &kv : idelay_orig)
+    for (const auto &kv : idelay_orig) {
         emit(kv.first, kv.second);
+        emit_merged_idelayctrls(kv.second);
+    }
     out << (first ? "" : "\n") << "}\n";
+    close_ofstream_and_log_error(out, filename, "placement file");
     log_info("Wrote placement of %d cells to %s\n", int(ctx->cells.size()), filename.c_str());
 }
 

@@ -22,9 +22,11 @@
  *  The pass runs AFTER routing (in postRoute, before FASM): route -> analyse
  *  hold -> insert+place buffers -> reroute (router2 keeps already-routed arcs
  *  and routes only the new ones) -> re-analyse, up to a bounded number of
- *  passes.  Opt-in via --xilinx-hold-fix (or settings xilinx/holdFix).
+ *  passes.  Opt-in via -o hold-fix (an optional value sets the maximum number
+ *  of passes, 8 by default).
  */
 
+#include <functional>
 #include <queue>
 
 #include "log.h"
@@ -44,12 +46,15 @@ NEXTPNR_NAMESPACE_BEGIN
 
 namespace {
 constexpr int DEFAULT_MAX_PASSES = 8;
-// How far out (in tiles) to look for a free LUT bel to host a buffer.
-constexpr int PLACE_SEARCH_RADIUS = 12;
+// How far out (in tiles) to look for a free LUT bel to host a buffer. A buffer needs a slice tile with every bel free,
+// and a dense design leaves few: in litex-ddr-arty-s7 on the xc7s50 the nearest were 19 and 24 tiles from the block
+// RAM inputs that needed one.
+constexpr int PLACE_SEARCH_RADIUS = 32;
 // Hold deficits up to this are fixed by a routing detour (no cell); larger ones
 // by a feedthrough LUT.  A detour adds pure interconnect delay, so it is the
 // cheaper fix when a few extra hops suffice; beyond that a buffer is more
-// compact than a long, congestion-prone scenic route.  Override with
+// compact than a long, congestion-prone scenic route.  A detour also adds at
+// most this much more than the deficit.  Override with
 // --xilinx-hold-detour-max <ns>.
 constexpr double DEFAULT_DETOUR_MAX_NS = 0.5;
 // Tiles of slack around the branch..sink box the detour search may roam.
@@ -64,14 +69,24 @@ static void wire_xy(Context *ctx, WireId w, int &x, int &y)
     y = (bb.y0 + bb.y1) / 2;
 }
 
-// Lengthen the routing to ONE sink of `net` by at least `extra_delay`, adding no
-// cell: rip that sink's private branch and re-bind it along a more circuitous
-// path.  Best-effort and side-effect-free on failure -- if it cannot reach the
-// sink with enough delay it restores the original routing exactly and returns
-// false, so the caller can fall back to a feedthrough buffer.
-static bool detour_arc(Context *ctx, NetInfo *net, WireId sink_wire, delay_t extra_delay)
+// The delay of one routing step, as timing analysis counts it: the pip and
+// the wire it drives.
+static delay_t step_delay(Context *ctx, PipId pip)
 {
-    bool sink_is_routed = sink_wire != WireId() && net->wires.count(sink_wire);
+    return ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(ctx->getPipDstWire(pip)).maxDelay();
+}
+
+// Lengthen the routing to ONE sink of `net` by at least `extra_delay` and by at most `extra_delay + max_overshoot`,
+// adding no cell: rip that sink's private branch and re-bind it along a more circuitous path.  The new branch leaves the
+// net's tree at one of its wires in the branch..sink box, goes to some wire w by the shortest route, and from w to the
+// sink by the shortest route.  Of those paths with no wire twice, the one that reaches the sink earliest while still
+// meeting the target is taken, so that the arc gets the delay it lacks and little more.  If no such path exists, or one
+// of its wires cannot be bound, the original routing is put back exactly as it was (pips and strengths) and false is
+// returned, so the caller can fall back to a feedthrough buffer.
+bool XilinxImpl::detour_hold_arc(NetInfo *net, const PortRef &sink, delay_t extra_delay, delay_t max_overshoot)
+{
+    const WireId sink_wire = ctx->getNetinfoSinkWire(net, sink, 0);
+    const bool sink_is_routed = sink_wire != WireId() && net->wires.count(sink_wire);
     if (!sink_is_routed)
         return false;
 
@@ -79,19 +94,21 @@ static bool detour_arc(Context *ctx, NetInfo *net, WireId sink_wire, delay_t ext
     dict<WireId, int> child_count;
     for (auto &wp : net->wires) {
         PipId pip = wp.second.pip;
-        if (pip != PipId())
+        const bool wire_has_a_driving_pip = pip != PipId();
+        if (wire_has_a_driving_pip)
             child_count[ctx->getPipSrcWire(pip)]++;
     }
 
-    // Walk sink -> src to the branch point (a wire with >1 child, or the src),
-    // saving this sink's private wires and their driving pips for rollback.
+    // Walk sink -> src to the branch point (a wire with >1 child, or the src), saving this sink's private wires,
+    // their driving pips and the strength each was bound with, to put them back on failure.
     std::vector<WireId> priv;
     std::vector<PipId> priv_pips;
+    std::vector<PlaceStrength> priv_strengths;
     WireId cur = sink_wire, branch = WireId();
     delay_t branch_delay = 0;
     for (int guard = 0; guard < 100000; guard++) {
         auto it = net->wires.find(cur);
-        bool reached_net_source = it == net->wires.end() || it->second.pip == PipId();
+        const bool reached_net_source = it == net->wires.end() || it->second.pip == PipId();
         if (reached_net_source) {
             branch = cur;
             break;
@@ -99,40 +116,87 @@ static bool detour_arc(Context *ctx, NetInfo *net, WireId sink_wire, delay_t ext
         PipId pip = it->second.pip;
         priv.push_back(cur);
         priv_pips.push_back(pip);
-        branch_delay += ctx->getPipDelay(pip).maxDelay();
+        priv_strengths.push_back(it->second.strength);
+        branch_delay += step_delay(ctx, pip);
         WireId parent = ctx->getPipSrcWire(pip);
-        bool parent_is_branch_point = child_count.at(parent) > 1;
+        const bool parent_is_branch_point = child_count.at(parent) > 1;
         if (parent_is_branch_point) {
             branch = parent;
             break;
         }
         cur = parent;
     }
-    bool found_private_branch = branch != WireId() && !priv.empty();
+    const bool found_private_branch = branch != WireId() && !priv.empty();
     if (!found_private_branch)
         return false;
-    delay_t target = branch_delay + extra_delay;
+    const pool<WireId> priv_set(priv.begin(), priv.end());
+
+    // The delay from the net's source to each wire of its tree.  The new branch may leave the tree at any of its wires,
+    // not only where the old one left: around a dense block of LUT RAMs every other exit of that wire can be taken.
+    // It walks up to a wire whose delay is known (or to the source) and fills in the wires below on the way back,
+    // without recursion: a path from the source can be as long as the route is.
+    dict<WireId, delay_t> arrival;
+    auto arrival_at = [&](WireId w) -> delay_t {
+        std::vector<WireId> to_fill;
+        delay_t d = 0;
+        WireId cursor = w;
+        while (true) {
+            auto known = arrival.find(cursor);
+            const bool arrival_is_known = known != arrival.end();
+            if (arrival_is_known) {
+                d = known->second;
+                break;
+            }
+            auto it = net->wires.find(cursor);
+            const bool is_the_source = it == net->wires.end() || it->second.pip == PipId();
+            if (is_the_source) {
+                arrival[cursor] = 0;
+                break;
+            }
+            to_fill.push_back(cursor);
+            cursor = ctx->getPipSrcWire(it->second.pip);
+        }
+        for (auto it = to_fill.rbegin(); it != to_fill.rend(); ++it) {
+            d += step_delay(ctx, net->wires.at(*it).pip);
+            arrival[*it] = d;
+        }
+        return d;
+    };
+    const delay_t target = arrival_at(branch) + branch_delay + extra_delay;
+    const delay_t limit = target + max_overshoot;
 
     // Search box: the branch..sink bounding box, expanded by a margin.
     int bx, by, sx, sy;
     wire_xy(ctx, branch, bx, by);
     wire_xy(ctx, sink_wire, sx, sy);
-    int x0 = std::min(bx, sx) - DETOUR_BBOX_MARGIN, x1 = std::max(bx, sx) + DETOUR_BBOX_MARGIN;
-    int y0 = std::min(by, sy) - DETOUR_BBOX_MARGIN, y1 = std::max(by, sy) + DETOUR_BBOX_MARGIN;
+    const int x0 = std::min(bx, sx) - DETOUR_BBOX_MARGIN, x1 = std::max(bx, sx) + DETOUR_BBOX_MARGIN;
+    const int y0 = std::min(by, sy) - DETOUR_BBOX_MARGIN, y1 = std::max(by, sy) + DETOUR_BBOX_MARGIN;
     auto in_box = [&](WireId w) {
         int x, y;
         wire_xy(ctx, w, x, y);
         return x >= x0 && x <= x1 && y >= y0 && y <= y1;
     };
+    // The wires of the tree the new branch can leave from: those in the box, but the private branch's.
+    auto is_an_exit = [&](WireId w) {
+        const bool on_the_tree = net->wires.count(w) != 0 && priv_set.count(w) == 0;
+        return on_the_tree && in_box(w);
+    };
+    // A wire the new branch may use: one of the private branch's (ripped before binding), or a free one in the box that
+    // the arch does not withhold (-o pr-reserve).  The rest of the net's tree is not: a wire has one driving pip.
+    delay_t earliest_exit = limit;
+    for (auto &wp : net->wires) {
+        const bool exit_is_earlier = is_an_exit(wp.first) && arrival_at(wp.first) < earliest_exit;
+        if (exit_is_earlier)
+            earliest_exit = arrival_at(wp.first);
+    }
     auto usable = [&](WireId w) {
-        NetInfo *b = ctx->getBoundWireNet(w);
-        return b == nullptr || b == net; // free, or already ours (the branch/tree)
+        const bool is_private = priv_set.count(w) != 0;
+        if (is_private)
+            return true;
+        const bool is_free = ctx->getBoundWireNet(w) == nullptr && ctx->checkWireAvail(w);
+        return is_free && in_box(w);
     };
 
-    // Dijkstra backwards from the sink over uphill pips: distT[w] = cheapest
-    // delay from w down to the sink; next_pip[w] = the downhill pip to take.
-    dict<WireId, delay_t> distT;
-    dict<WireId, PipId> next_pip;
     struct QE
     {
         delay_t d;
@@ -142,124 +206,169 @@ static bool detour_arc(Context *ctx, NetInfo *net, WireId sink_wire, delay_t ext
     {
         bool operator()(const QE &a, const QE &b) const { return a.d > b.d; }
     };
-    std::priority_queue<QE, std::vector<QE>, QCmp> pq;
-    distT[sink_wire] = 0;
-    pq.push({0, sink_wire});
-    while (!pq.empty()) {
-        QE e = pq.top();
-        pq.pop();
-        bool stale_queue_entry = e.d > distT.at(e.w);
-        if (stale_queue_entry)
-            continue;
-        for (PipId up : ctx->getPipsUphill(e.w)) {
-            WireId s = ctx->getPipSrcWire(up);
-            // The pip must be available too, not just the wire: a LUT
-            // route-through pip is only usable while its LUT bel is free,
-            // and a detour through an occupied LUT writes a second INIT
-            // over the cell's (the FASM then carries both).
-            bool candidate_wire = usable(s) && in_box(s) && ctx->checkPipAvailForNet(up, net);
-            if (!candidate_wire)
+
+    // Dijkstra backwards from the sink over uphill pips: distT[w] = cheapest delay from w down to the sink;
+    // next_pip[w] = the downhill pip to take.  It stops at the wires of the tree, and where even the earliest exit would
+    // reach the sink past the limit.
+    dict<WireId, delay_t> distT;
+    dict<WireId, PipId> next_pip;
+    {
+        std::priority_queue<QE, std::vector<QE>, QCmp> pq;
+        distT[sink_wire] = 0;
+        pq.push({0, sink_wire});
+        while (!pq.empty()) {
+            QE e = pq.top();
+            pq.pop();
+            const bool stale_queue_entry = e.d > distT.at(e.w);
+            const bool reached_the_tree = is_an_exit(e.w);
+            const bool nothing_to_expand = stale_queue_entry || reached_the_tree;
+            if (nothing_to_expand)
                 continue;
-            delay_t nd = e.d + ctx->getPipDelay(up).maxDelay();
-            auto it = distT.find(s);
-            bool shorter_path_to_sink = it == distT.end() || nd < it->second;
-            if (shorter_path_to_sink) {
-                distT[s] = nd;
-                next_pip[s] = up; // downhill pip s -> e.w
-                pq.push({nd, s});
+            for (PipId up : ctx->getPipsUphill(e.w)) {
+                WireId s = ctx->getPipSrcWire(up);
+                // The pip must be available too, not just the wire: a LUT route-through pip is only usable while its
+                // LUT bel is free, and a detour through an occupied LUT writes a second INIT over the cell's (the
+                // FASM then carries both).
+                const bool candidate_wire = (is_an_exit(s) || usable(s)) && ctx->checkPipAvailForNet(up, net);
+                if (!candidate_wire)
+                    continue;
+                const delay_t nd = e.d + step_delay(ctx, up);
+                const bool past_the_limit = earliest_exit + nd > limit;
+                if (past_the_limit)
+                    continue;
+                auto it = distT.find(s);
+                const bool shorter_path_to_sink = it == distT.end() || nd < it->second;
+                if (shorter_path_to_sink) {
+                    distT[s] = nd;
+                    next_pip[s] = up; // downhill pip s -> e.w
+                    pq.push({nd, s});
+                }
             }
         }
     }
-    if (!distT.count(branch))
-        return false; // sink unreachable from branch within the box
 
-    // Rip this sink's private branch (leaving the shared trunk intact).
-    for (WireId w : priv)
-        if (net->wires.count(w))
-            ctx->unbindWire(w);
-
-    auto rollback = [&]() {
-        // Re-bind the saved private branch exactly as it was.
-        for (int i = int(priv.size()) - 1; i >= 0; i--) {
-            WireId w = priv[i];
-            if (ctx->getBoundWireNet(w) == nullptr)
-                ctx->bindPip(priv_pips[i], net, STRENGTH_STRONG);
+    // Dijkstra forwards from every exit of the tree that reaches the sink, each starting at its delay from the net's
+    // source: distS[w] = the earliest arrival at w; prev_pip[w] = the pip that reaches it (none at an exit).  Only
+    // wires that still reach the sink count.
+    dict<WireId, delay_t> distS;
+    dict<WireId, PipId> prev_pip;
+    {
+        std::priority_queue<QE, std::vector<QE>, QCmp> pq;
+        for (auto &wp : net->wires) {
+            const bool exit_reaches_the_sink = is_an_exit(wp.first) && distT.count(wp.first) != 0;
+            if (!exit_reaches_the_sink)
+                continue;
+            const delay_t d = arrival_at(wp.first);
+            distS[wp.first] = d;
+            pq.push({d, wp.first});
         }
+        while (!pq.empty()) {
+            QE e = pq.top();
+            pq.pop();
+            const bool stale_queue_entry = e.d > distS.at(e.w);
+            const bool reached_the_sink = e.w == sink_wire;
+            const bool nothing_to_expand = stale_queue_entry || reached_the_sink;
+            if (nothing_to_expand)
+                continue;
+            for (PipId dh : ctx->getPipsDownhill(e.w)) {
+                WireId n = ctx->getPipDstWire(dh);
+                const bool candidate_wire = usable(n) && distT.count(n) && ctx->checkPipAvailForNet(dh, net);
+                if (!candidate_wire)
+                    continue;
+                const delay_t nd = e.d + step_delay(ctx, dh);
+                const bool past_the_limit = nd + distT.at(n) > limit;
+                if (past_the_limit)
+                    continue;
+                auto it = distS.find(n);
+                const bool earlier_arrival = it == distS.end() || nd < it->second;
+                if (earlier_arrival) {
+                    distS[n] = nd;
+                    prev_pip[n] = dh;
+                    pq.push({nd, n});
+                }
+            }
+        }
+    }
+
+    // The wires the path can go through, by the arrival at the sink through each, the earliest first.
+    struct Via
+    {
+        delay_t total;
+        WireId w;
     };
+    std::vector<Via> vias;
+    for (auto &ds : distS) {
+        const delay_t total = ds.second + distT.at(ds.first);
+        const bool meets_the_target = total >= target && total <= limit;
+        if (meets_the_target)
+            vias.push_back({total, ds.first});
+    }
+    std::sort(vias.begin(), vias.end(), [](const Via &a, const Via &b) {
+        const bool same_total = a.total == b.total;
+        if (same_total)
+            return a.w < b.w;
+        return a.total < b.total;
+    });
 
-    // Greedily wander downhill from the branch to accumulate delay, always
-    // keeping the sink reachable (distT finite), then follow the shortest tail.
+    // The first via whose two halves share no wire: from the exit it leaves the tree at, to the via, to the sink.
     std::vector<PipId> path;
-    pool<WireId> used;
-    used.insert(branch);
-    cur = branch;
-    delay_t acc = 0;
-    for (int guard = 0; guard < 100000 && cur != sink_wire; guard++) {
-        bool enough_delay_banked = acc + distT.at(cur) >= target;
-        if (enough_delay_banked)
-            break; // take the shortest tail below
-        PipId best;
-        WireId best_w;
-        delay_t best_score = std::numeric_limits<delay_t>::min();
-        for (PipId dh : ctx->getPipsDownhill(cur)) {
-            WireId n = ctx->getPipDstWire(dh);
-            bool can_extend_path = !used.count(n) && distT.count(n) && usable(n) && ctx->checkPipAvailForNet(dh, net);
-            if (!can_extend_path)
-                continue;
-            delay_t total = acc + ctx->getPipDelay(dh).maxDelay() + distT.at(n);
-            // Prefer the largest total not exceeding target; penalise overshoot.
-            delay_t score = (total <= target) ? total : (2 * target - total);
-            if (score > best_score) {
-                best_score = score;
-                best = dh;
-                best_w = n;
+    for (const Via &v : vias) {
+        std::vector<PipId> head, tail;
+        pool<WireId> seen;
+        bool repeats_a_wire = false;
+        for (WireId w = v.w; prev_pip.count(w) != 0; w = ctx->getPipSrcWire(prev_pip.at(w))) {
+            const bool wire_seen = !seen.insert(w).second;
+            if (wire_seen) {
+                repeats_a_wire = true;
+                break;
             }
+            head.push_back(prev_pip.at(w));
         }
-        if (best == PipId())
-            break; // dead end -- fall through to the shortest tail
-        path.push_back(best);
-        acc += ctx->getPipDelay(best).maxDelay();
-        used.insert(best_w);
-        cur = best_w;
+        for (WireId w = v.w; !repeats_a_wire && w != sink_wire;) {
+            PipId p = next_pip.at(w);
+            w = ctx->getPipDstWire(p);
+            const bool wire_seen = !seen.insert(w).second || is_an_exit(w);
+            if (wire_seen)
+                repeats_a_wire = true;
+            tail.push_back(p);
+        }
+        const bool via_makes_a_loop = repeats_a_wire;
+        if (via_makes_a_loop)
+            continue;
+        path.assign(head.rbegin(), head.rend());
+        path.insert(path.end(), tail.begin(), tail.end());
+        break;
     }
-    // Shortest tail from cur to the sink.
-    for (int guard = 0; guard < 100000 && cur != sink_wire; guard++) {
-        auto it = next_pip.find(cur);
-        if (it == next_pip.end())
-            break;
-        path.push_back(it->second);
-        acc += ctx->getPipDelay(it->second).maxDelay();
-        cur = ctx->getPipDstWire(it->second);
-    }
-    bool detour_reached_sink = cur == sink_wire;
-    if (!detour_reached_sink) {
-        rollback();
-        return false;
-    }
+    const bool found_a_path = !path.empty();
+    if (!found_a_path)
+        return false; // nothing was ripped yet
 
-    // Bind the detour.  Any collision (a wire taken since Dijkstra) aborts and
-    // restores the original branch.
+    // Rip this sink's private branch (leaving the rest of the tree intact), and bind the detour.  Any collision (a pip
+    // a wire of the path cannot take) unbinds what was bound and puts the original branch back.
+    for (WireId w : priv)
+        ctx->unbindWire(w);
     std::vector<PipId> bound;
     for (PipId p : path) {
-        WireId d = ctx->getPipDstWire(p);
-        bool wire_taken_since_search = ctx->getBoundWireNet(d) != nullptr || !ctx->checkPipAvailForNet(p, net);
-        if (wire_taken_since_search) {
+        const WireId d = ctx->getPipDstWire(p);
+        const bool wire_taken = ctx->getBoundWireNet(d) != nullptr || !ctx->checkPipAvailForNet(p, net);
+        if (wire_taken) {
             for (int i = int(bound.size()) - 1; i >= 0; i--)
                 ctx->unbindPip(bound[i]);
-            rollback();
+            for (int i = int(priv.size()) - 1; i >= 0; i--)
+                ctx->bindPip(priv_pips[i], net, priv_strengths[i]);
             return false;
         }
         ctx->bindPip(p, net, STRENGTH_LOCKED);
         bound.push_back(p);
     }
-    return acc >= target;
+    return true;
 }
 
 // Try to place `buf` at a free SLICE_LUTX 6-LUT bel, searching outward from
 // `origin`.  Binds and validates each candidate; a lone combinational LUT is
 // legal in any otherwise-free 6-LUT bel, so this normally succeeds on the
 // first ring.  Returns the chosen bel, or BelId() if none validated.
-static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Loc origin)
+BelId XilinxImpl::place_hold_buffer(CellInfo *buf, Loc origin)
 {
     auto try_tile = [&](int x, int y) -> BelId {
         bool tile_on_grid = x >= 0 && y >= 0 && x < ctx->getGridDimX() && y < ctx->getGridDimY();
@@ -295,7 +404,8 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
             if (!tile_free)
                 continue;
             ctx->bindBel(bel, buf, STRENGTH_STRONG);
-            if (impl->isBelLocationValid(bel))
+            const bool buffer_bel_is_legal = isBelLocationValid(bel);
+            if (buffer_bel_is_legal)
                 return bel;
             ctx->unbindBel(bel);
         }
@@ -322,6 +432,47 @@ static BelId place_hold_buffer(XilinxImpl *impl, Context *ctx, CellInfo *buf, Lo
         }
     }
     return BelId();
+}
+
+// The hold violations left once hold-fix has changed the design.  The timing
+// report after routing made each hold violation it printed an error; hold-fix
+// clears that error to judge the result again, and that analysis prints no
+// paths, so nothing else fails the run for the violations still there.  They
+// fail it here, in one line (their paths were printed after routing), or only
+// warn with --timing-allow-fail, as the report after routing does.  postRoute
+// calls it after its last timing analysis, so that the result judged is the
+// one of the finished design.
+void XilinxImpl::report_hold_left()
+{
+    const auto &left = ctx->timing_result.min_delay_violations;
+    const bool no_violation_is_left = left.empty();
+    if (no_violation_is_left)
+        return;
+    // A min-delay path's segment delays sum to its hold slack; its last
+    // segment ends at the flop input it reaches.
+    delay_t worst_slack = std::numeric_limits<delay_t>::max();
+    IdString worst_cell, worst_port;
+    for (const auto &path : left) {
+        delay_t slack = 0;
+        for (const auto &seg : path.segments)
+            slack += seg.delay;
+        const bool path_is_the_worst_so_far = !path.segments.empty() && slack < worst_slack;
+        if (path_is_the_worst_so_far) {
+            worst_slack = slack;
+            worst_cell = path.segments.back().to.first;
+            worst_port = path.segments.back().to.second;
+        }
+    }
+    std::string worst;
+    const bool a_path_has_an_end = worst_cell != IdString();
+    if (a_path_has_an_end)
+        worst = stringf("; the worst, %.3f ns, at %s.%s", ctx->getDelayNS(worst_slack), worst_cell.c_str(ctx),
+                        worst_port.c_str(ctx));
+    const bool timing_may_fail = bool_or_default(ctx->settings, ctx->id("timing/allowFail"), false);
+    if (timing_may_fail)
+        log_warning("Hold-fix: %zu hold violation(s) remain%s.\n", left.size(), worst.c_str());
+    else
+        log_nonfatal_error("Hold-fix: %zu hold violation(s) remain%s.\n", left.size(), worst.c_str());
 }
 
 void XilinxImpl::fixup_hold()
@@ -366,12 +517,91 @@ void XilinxImpl::fixup_hold()
     // anything, to separate a router2 re-entrancy problem from an insertion bug.
     if (getenv("HOLDFIX_REROUTE_ONLY")) {
         log_info("Hold-fix: HOLDFIX_REROUTE_ONLY set -- rerouting with no insertion.\n");
-        router2(ctx, rcfg);
+        {
+            ContextUnlocked unlocked(ctx);
+            router2(ctx, rcfg);
+        }
         timing_analysis(ctx, true, true, false, true, true);
         return;
     }
 
-    int total_buffers = 0, total_detours = 0;
+    // createNet also records the name in net_aliases; erasing only the net would leave the alias behind, and the next buffer
+    // given the same name (the count only moves on for the buffers that stay) would trip createNet's assertion.
+    auto erase_net = [this](NetInfo *net) {
+        const IdString name = net->name;
+        ctx->nets.erase(name);
+        ctx->net_aliases.erase(name);
+    };
+
+    // What router2's is_wire_undriveable knows of the graph: a wire is driveable when the net's own driver bel has
+    // an output pin on it, or an available pip leads into it from a driveable wire, assumed past seven steps.  What
+    // else that test reads, the other nets' reservations, is router2's own state.  The net's own routing is still
+    // bound here and is ripped up before the reroute, so a pip it holds counts as available.
+    auto wire_is_undriveable = [this](const NetInfo *net, WireId wire) {
+        std::function<bool(WireId, int)> walk = [&](WireId w, int depth) -> bool {
+            const bool deep_in_general_routing = depth > 7;
+            if (deep_in_general_routing)
+                return false;
+            for (auto bp : ctx->getWireBelPins(w)) {
+                const bool pin_is_the_drivers = net->driver.cell == nullptr || bp.bel == net->driver.cell->bel;
+                const bool pin_is_an_output = ctx->getBelPinType(bp.bel, bp.pin) != PORT_IN;
+                const bool driver_output_is_on_the_wire = pin_is_the_drivers && pin_is_an_output;
+                if (driver_output_is_on_the_wire)
+                    return false;
+            }
+            for (PipId p : ctx->getPipsUphill(w)) {
+                const bool pip_is_available = ctx->checkPipAvailForNet(p, net);
+                const bool pip_is_not_available = !pip_is_available;
+                if (pip_is_not_available)
+                    continue;
+                const bool source_is_driveable = !walk(ctx->getPipSrcWire(p), depth + 1);
+                if (source_is_driveable)
+                    return false;
+            }
+            return true;
+        };
+        return walk(wire, 0);
+    };
+
+    // The wires an arc to `usr` has to use: its sink wire and, above it, each wire with a single driveable source,
+    // up to the net's source wire, which is what router2 reserves for the arc (reserve_sink_wires_for_arc).  Ports
+    // whose chains share a wire must stay on one net.
+    auto sink_chain = [this, &wire_is_undriveable](const NetInfo *net, const PortRef &usr) {
+        std::vector<WireId> chain;
+        const WireId source = ctx->getNetinfoSourceWire(net);
+        pool<WireId> visited;
+        WireId cursor = ctx->getNetinfoSinkWire(net, usr, 0);
+        while (cursor != WireId() && !visited.count(cursor)) {
+            visited.insert(cursor);
+            chain.push_back(cursor);
+            const bool reached_the_source = cursor == source;
+            if (reached_the_source)
+                break;
+            WireId above;
+            int drivers = 0;
+            for (PipId p : ctx->getPipsUphill(cursor)) {
+                const WireId w = ctx->getPipSrcWire(p);
+                const bool nothing_drives_it = wire_is_undriveable(net, w);
+                if (nothing_drives_it)
+                    continue;
+                above = w;
+                drivers++;
+                const bool more_than_one_driver = drivers > 1;
+                if (more_than_one_driver)
+                    break;
+            }
+            const bool single_driver = drivers == 1;
+            const bool there_is_not_a_single_driver = !single_driver;
+            if (there_is_not_a_single_driver)
+                break;
+            cursor = above;
+        }
+        return chain;
+    };
+
+    // total_buffers numbers the buffers' names and counts the splices, undone ones too; total_placed counts the
+    // buffers that stayed
+    int total_buffers = 0, total_detours = 0, total_placed = 0;
     for (int pass = 0; pass < max_passes; pass++) {
         const auto &violations = ctx->timing_result.min_delay_violations;
         if (violations.empty()) {
@@ -389,7 +619,7 @@ void XilinxImpl::fixup_hold()
             delay_t extra;
         };
         std::vector<Target> targets;
-        pool<std::string> seen;
+        dict<std::string, size_t> target_of_key; // the target that fixes each wire
         for (const auto &cp : violations) {
             const CriticalPath::Segment *last_routing = nullptr;
             delay_t sum = 0;
@@ -400,11 +630,38 @@ void XilinxImpl::fixup_hold()
             }
             if (!last_routing)
                 continue;
+            // Several ports can hang off one wire that router2 reserves for the arc (a 5LUT and a 6LUT in one
+            // position; in a SLICEM the write-address pins of all four LUTs; WA7 and WA8 behind the CX and BX
+            // bypass pins), so one short arc is reported once per port: key the target by the top of that chain
+            // where there is one, and the wire is fixed once, for the largest deficit reported on it.
             std::string key = last_routing->to.first.str(ctx) + "/" + last_routing->to.second.str(ctx);
-            if (seen.count(key))
-                continue;
-            seen.insert(key);
+            {
+                auto cit = ctx->cells.find(last_routing->to.first);
+                auto nit = ctx->nets.find(last_routing->net);
+                const bool cell_and_net_exist = cit != ctx->cells.end() && nit != ctx->nets.end();
+                const bool cell_is_placed = cell_and_net_exist && cit->second->bel != BelId();
+                const bool port_is_on_the_net =
+                        cell_is_placed && cit->second->getPort(last_routing->to.second) == nit->second.get();
+                if (port_is_on_the_net) {
+                    PortRef pr;
+                    pr.cell = cit->second.get();
+                    pr.port = last_routing->to.second;
+                    const std::vector<WireId> chain = sink_chain(nit->second.get(), pr);
+                    const bool has_a_sink_wire = !chain.empty();
+                    if (has_a_sink_wire)
+                        key = ctx->nameOfWire(chain.back());
+                }
+            }
             delay_t extra = (sum < 0 ? -sum : delay_t(0)) + detour_margin;
+            auto existing = target_of_key.find(key);
+            const bool the_wire_already_has_a_target = existing != target_of_key.end();
+            if (the_wire_already_has_a_target) {
+                // another port of the same wire: what fixes the wire must clear the largest deficit among them
+                Target &first = targets.at(existing->second);
+                first.extra = std::max(first.extra, extra);
+                continue;
+            }
+            target_of_key[key] = targets.size();
             targets.push_back({last_routing->net, last_routing->to.first, last_routing->to.second, extra});
         }
         if (targets.empty())
@@ -432,8 +689,8 @@ void XilinxImpl::fixup_hold()
                 PortRef pr;
                 pr.cell = sink;
                 pr.port = t.sink_port;
-                WireId sink_wire = ctx->getNetinfoSinkWire(net, pr, 0);
-                if (detour_arc(ctx, net, sink_wire, t.extra)) {
+                const bool detour_was_bound = detour_hold_arc(net, pr, t.extra, detour_max);
+                if (detour_was_bound) {
                     detoured++;
                     continue;
                 }
@@ -449,9 +706,12 @@ void XilinxImpl::fixup_hold()
             CellInfo *buf;
             IdString sink_cell;
             Loc origin;
+            std::vector<PortRef> moved; // the sink's port and the ports moved with it, for the undo paths
         };
         std::vector<Pending> pending;
         pool<IdString> touched_nets;
+        int no_exit = 0;
+        int companions = 0; // ports moved onto a buffer because their arcs share a wire with the sink's
         for (const auto &t : ft) {
             if (!ctx->nets.count(t.net))
                 continue;
@@ -469,6 +729,9 @@ void XilinxImpl::fixup_hold()
 
             NetInfo *buf_out = ctx->createNet(ctx->idf("%s$holdbuf%d$net", net->name.c_str(ctx), total_buffers));
             CellInfo *buf = ctx->createCell(ctx->idf("%s$holdbuf%d", net->name.c_str(ctx), total_buffers), id_SLICE_LUTX);
+            // -o pr-window: the buffer is on the sink's side of the boundary, whatever the net is called
+            if (prw_active && pr_window_cell(sink))
+                prw_cells.insert(buf->name);
             buf->addInput(id_A1);
             buf->addOutput(id_O6);
             // Present the cell as a packed LUT1 identity buffer, exactly as the
@@ -483,52 +746,215 @@ void XilinxImpl::fixup_hold()
             buf->connectPort(id_A1, net);       // buffer input  = original net
             buf->connectPort(id_O6, buf_out);   // buffer output = new net
 
-            // Move just this sink from the original net onto the buffer output.
-            sink->disconnectPort(t.sink_port);
-            sink->connectPort(t.sink_port, buf_out);
+            // Move this sink from the original net onto the buffer output, and with it every other port of the net
+            // whose arc must use a wire of this one's: a 5LUT and a 6LUT in one position read A1-A5 from one wire
+            // each; in a SLICEM the write address of all four LUTs comes from the D LUT's pins, so one wire carries
+            // the WA4 of four LUT RAMs and the D LUT's A4; WA7 and WA8 sit behind the CX and BX bypass pins that
+            // the F7 and F8 muxes select with.  Left on the original net, those ports would need the wire for it,
+            // and router2 stops at route setup ("attempting to reserve sink input path wire ... for nets
+            // ...$holdbuf1$net and ...$holdbuf0$net").
+            std::vector<PortRef> group;
+            {
+                PortRef own;
+                own.cell = sink;
+                own.port = t.sink_port;
+                group.push_back(own);
+            }
+            pool<WireId> own_chain;
+            for (WireId w : sink_chain(net, group.front()))
+                own_chain.insert(w);
+            const bool sink_has_a_wire = !own_chain.empty();
+            if (sink_has_a_wire) {
+                for (const auto &u : net->users) {
+                    const bool is_the_sink_port = u.cell == sink && u.port == t.sink_port;
+                    if (is_the_sink_port)
+                        continue;
+                    const bool user_is_placed = u.cell != nullptr && u.cell->bel != BelId();
+                    const bool user_is_not_placed = !user_is_placed;
+                    if (user_is_not_placed)
+                        continue;
+                    int shared_wires = 0;
+                    for (WireId w : sink_chain(net, u))
+                        shared_wires += own_chain.count(w);
+                    const bool shares_a_wire = shared_wires > 0;
+                    if (shares_a_wire)
+                        group.push_back(u);
+                }
+            }
+            for (const PortRef &pr : group) {
+                pr.cell->disconnectPort(pr.port);
+                pr.cell->connectPort(pr.port, buf_out);
+            }
+            companions += int(group.size()) - 1;
 
-            pending.push_back({buf, t.sink_cell, ctx->getBelLocation(sink->bel)});
+            // The buffer is a fabric consumer of the source, which an O5, a
+            // carry sum or a 5FF Q can only reach through its position's one
+            // output mux.  If the source's slice has no exit left (a 5FF whose
+            // Q already uses it), the buffer would make an unroutable site:
+            // leave this arc alone rather than hand it to the router.
+            const bool source_is_placed = net->driver.cell->bel != BelId();
+            const bool source_slice_has_no_exit_for_a_buffer =
+                    source_is_placed && !isBelLocationValid(net->driver.cell->bel);
+            if (source_slice_has_no_exit_for_a_buffer) {
+                const bool holdfix_verbose = getenv("HOLDFIX_VERBOSE") != nullptr;
+                if (holdfix_verbose)
+                    log_info("Hold-fix: %s -> %s.%s left: the source's slice has no output mux free for a buffer\n",
+                             ctx->nameOf(net), ctx->nameOf(sink), t.sink_port.c_str(ctx));
+                for (const PortRef &pr : group) {
+                    pr.cell->disconnectPort(pr.port);
+                    pr.cell->connectPort(pr.port, net);
+                }
+                companions -= int(group.size()) - 1;
+                buf->disconnectPort(id_A1);
+                buf->disconnectPort(id_O6);
+                ctx->cells.erase(buf->name);
+                erase_net(buf_out);
+                no_exit++;
+                continue;
+            }
+
+            pending.push_back({buf, t.sink_cell, ctx->getBelLocation(sink->bel), group});
             touched_nets.insert(net->name);
             total_buffers++;
         }
         // 3. Place and reroute the feedthrough buffers (if any remained after
         //    detours).  Detours have already re-bound their routing directly.
         int placed = 0, failed = 0;
+        pool<IdString> unbuffered_nets;   // nets whose buffer did not land
         if (!pending.empty()) {
             // Reindex and re-tag so get_tags() (used by bindBel ->
             // notifyBelChange and isBelLocationValid) sees the new cells.
             ctx->assignArchInfo();
             assign_cell_tags();
 
+            // Undo one splice: reconnect the sink, and the ports moved with it,
+            // to the original input net, and drop the buffer.
+            auto undo_splice = [&](Pending &q) {
+                NetInfo *orig = q.buf->getPort(id_A1);
+                NetInfo *buf_out = q.buf->getPort(id_O6);
+                q.buf->disconnectPort(id_A1);
+                q.buf->disconnectPort(id_O6);
+                for (const PortRef &pr : q.moved) {
+                    const bool port_is_on_the_buffer = pr.cell->getPort(pr.port) == buf_out;
+                    const bool port_is_not_on_the_buffer = !port_is_on_the_buffer;
+                    if (port_is_not_on_the_buffer)
+                        continue;
+                    pr.cell->disconnectPort(pr.port);
+                    const bool the_original_net_exists = orig != nullptr;
+                    if (the_original_net_exists)
+                        pr.cell->connectPort(pr.port, orig);
+                }
+                companions -= int(q.moved.size()) - 1;
+                ctx->cells.erase(q.buf->name);
+                if (buf_out)
+                    erase_net(buf_out);
+                // The net is as it was, so it is not one of the touched: a
+                // net whose buffer never landed must not be ripped up.
+                const bool the_sink_was_reconnected_to_a_net = (orig != nullptr);
+                if (the_sink_was_reconnected_to_a_net)
+                    unbuffered_nets.insert(orig->name);
+            };
+
+            // The sink's own slice must still be legal with its port on the
+            // buffer's net.  A flop that took D straight from a LUT in its own
+            // position now needs the position's X bypass, which the
+            // position's 5FF, an F7/F8 select, a carry input or a LUT RAM
+            // address may already hold: router2 then cannot reach the flop
+            // ("Failed to route arc ... to ...DFFMUX_OUT").  The tags were
+            // refreshed above, so ask the tile checker, and leave such an arc
+            // unbuffered.
+            // Check every sink first, then undo: an undo erases the buffer's
+            // net, which the tags of other cells in the tile still point to
+            // until the tags are rebuilt.
+            // The ports moved with the sink are checked too: a companion can
+            // sit in another position, whose state changes with its port.
+            int sink_blocked = 0;
+            std::vector<bool> sink_slice_is_illegal(pending.size(), false);
+            for (size_t k = 0; k < pending.size(); k++) {
+                for (const PortRef &pr : pending[k].moved) {
+                    CellInfo *ci = pr.cell;
+                    const bool port_is_in_a_logic_tile = ci != nullptr && ci->bel != BelId() && is_logic_tile(ci->bel);
+                    if (!port_is_in_a_logic_tile)
+                        continue;
+                    update_logic_bel(ci->bel, ci);
+                }
+                for (const PortRef &pr : pending[k].moved) {
+                    CellInfo *ci = pr.cell;
+                    const bool port_is_in_a_logic_tile = ci != nullptr && ci->bel != BelId() && is_logic_tile(ci->bel);
+                    const bool port_slice_is_illegal = port_is_in_a_logic_tile && !isBelLocationValid(ci->bel);
+                    if (port_slice_is_illegal)
+                        sink_slice_is_illegal[k] = true;
+                }
+            }
+            std::vector<Pending> kept;
+            for (size_t k = 0; k < pending.size(); k++) {
+                const bool sink_slice_is_legal = !sink_slice_is_illegal[k];
+                if (sink_slice_is_legal) {
+                    kept.push_back(pending[k]);
+                    continue;
+                }
+                const bool holdfix_verbose = getenv("HOLDFIX_VERBOSE") != nullptr;
+                if (holdfix_verbose)
+                    log_info("Hold-fix: %s left: its slice has no bypass free for a buffer's net\n",
+                             pending[k].sink_cell.c_str(ctx));
+                undo_splice(pending[k]);
+                sink_blocked++;
+            }
+            pending.swap(kept);
+            const bool some_sinks_were_left = sink_blocked != 0;
+            if (some_sinks_were_left) {
+                ctx->assignArchInfo();
+                assign_cell_tags();
+                for (auto &c : ctx->cells) {
+                    CellInfo *ci = c.second.get();
+                    const bool cell_is_in_a_logic_tile = ci->bel != BelId() && is_logic_tile(ci->bel);
+                    if (cell_is_in_a_logic_tile)
+                        update_logic_bel(ci->bel, ci);
+                }
+                log_warning("Hold-fix pass %d: %d arc(s) left unbuffered, their sink's slice has no bypass free.\n",
+                            pass, sink_blocked);
+            }
+
             // Place each buffer near its sink; on the rare failure, undo the
             // splice so the netlist stays consistent.
             for (auto &p : pending) {
-                BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin);
-                if (bel != BelId()) {
+                BelId bel = place_hold_buffer(p.buf, p.origin);
+                const bool buffer_found_a_bel = bel != BelId();
+                if (buffer_found_a_bel) {
                     placed++;
                     continue;
                 }
                 failed++;
-                // reconnect the sink to the original input net, drop the buffer
-                NetInfo *orig = p.buf->getPort(id_A1);
-                NetInfo *buf_out = p.buf->getPort(id_O6);
-                CellInfo *sink = ctx->cells.at(p.sink_cell).get();
-                IdString sink_port;
-                for (auto &pr : sink->ports)
-                    if (pr.second.net == buf_out)
-                        sink_port = pr.first;
-                p.buf->disconnectPort(id_A1);
-                p.buf->disconnectPort(id_O6);
-                if (sink_port != IdString()) {
-                    sink->disconnectPort(sink_port);
-                    sink->connectPort(sink_port, orig);
-                }
-                ctx->cells.erase(p.buf->name);
-                if (buf_out)
-                    ctx->nets.erase(buf_out->name);
+                undo_splice(p);
             }
-            if (failed)
+            for (IdString nn : unbuffered_nets) {
+                bool still_buffered = false;
+                for (auto &q : pending) {
+                    const bool buffer_survived =
+                            ctx->cells.count(q.buf->name) != 0 && q.buf->getPort(id_A1) != nullptr;
+                    const bool buffer_still_feeds_this_net = buffer_survived && q.buf->getPort(id_A1)->name == nn;
+                    if (buffer_still_feeds_this_net)
+                        still_buffered = true;
+                }
+                const bool no_buffer_is_left_on_this_net = !still_buffered;
+                if (no_buffer_is_left_on_this_net)
+                    touched_nets.erase(nn);
+            }
+            const bool some_buffers_had_no_bel = failed != 0;
+            if (some_buffers_had_no_bel)
                 log_warning("Hold-fix pass %d: %d buffer(s) had no free LUT bel nearby, skipped.\n", pass, failed);
+        }
+        const bool some_arcs_were_left_unbuffered = no_exit != 0;
+        if (some_arcs_were_left_unbuffered)
+            log_warning("Hold-fix pass %d: %d arc(s) left unbuffered, their source's slice has no output mux free.\n",
+                        pass, no_exit);
+        // Only if a buffer actually landed: with none placed the netlist is
+        // exactly as it was, and rerouting would move routing that is
+        // already good -- in a replay, routing that was meant to be frozen.
+        const bool a_buffer_was_placed = placed > 0;
+        const bool some_net_was_touched = !touched_nets.empty();
+        const bool a_reroute_is_warranted = a_buffer_was_placed && some_net_was_touched;
+        if (a_reroute_is_warranted) {
 
             // Rip up only the touched source nets (minimal perturbation).  Each
             // buffer's input is a new sink on its source net, so rerouting just
@@ -541,7 +967,38 @@ void XilinxImpl::fixup_hold()
             // curr_cong test), so congestion resolves without a global rip-up;
             // empty-tile placement keeps the new arcs clear of unresolvable
             // reserved-wire collisions, which is what deadlocked an earlier try.
+            // ...plus the nets driven from the same tile as a touched net's
+            // source: a touched net's only exit (a LUT5's O5 has one, the
+            // slice's output mux) may be held by a neighbour's first-pass
+            // route, which the incremental reroute cannot take back.  Locked
+            // routes (a replay's reference) stay.
+            pool<int> src_tiles;
             for (IdString nn : touched_nets) {
+                const bool net_still_exists = ctx->nets.count(nn) != 0;
+                const bool source_is_placed = net_still_exists && ctx->nets.at(nn)->driver.cell != nullptr &&
+                                              ctx->nets.at(nn)->driver.cell->bel != BelId();
+                if (source_is_placed)
+                    src_tiles.insert(ctx->nets.at(nn)->driver.cell->bel.tile);
+            }
+            pool<IdString> ripup(touched_nets.begin(), touched_nets.end());
+            for (auto &n : ctx->nets) {
+                NetInfo *ni = n.second.get();
+                const bool net_is_not_driven_from_a_touched_source_tile =
+                        ni->driver.cell == nullptr || ni->driver.cell->bel == BelId() ||
+                        src_tiles.count(ni->driver.cell->bel.tile) == 0;
+                if (net_is_not_driven_from_a_touched_source_tile)
+                    continue;
+                bool net_carries_a_locked_route = false;
+                for (auto &w : ni->wires) {
+                    const bool wire_is_locked = w.second.strength >= STRENGTH_LOCKED;
+                    if (wire_is_locked)
+                        net_carries_a_locked_route = true;
+                }
+                const bool net_is_free_to_rip_up = !net_carries_a_locked_route;
+                if (net_is_free_to_rip_up)
+                    ripup.insert(n.first);
+            }
+            for (IdString nn : ripup) {
                 if (!ctx->nets.count(nn))
                     continue;
                 NetInfo *net = ctx->nets.at(nn).get();
@@ -557,7 +1014,31 @@ void XilinxImpl::fixup_hold()
             // retag after any undo erasures so get_tags() stays valid.
             ctx->assignArchInfo();
             assign_cell_tags();
-            router2(ctx, rcfg);
+            // With --tmg-ripup, router2 also rips up every arc whose setup
+            // slack is under 2 * getDelayEpsilon(), until iteration 1500. This
+            // repair route only has to route the nets just unbound, so turn the
+            // ripup off for this call, and only when it is on. Read the setting
+            // as router2 does: router1's legality check stores it as the string
+            // "0".
+            auto tmg_found = ctx->idstring_str_to_idx->find("router/tmg_ripup");
+            const bool tmg_ripup_key_exists = tmg_found != ctx->idstring_str_to_idx->end();
+            const IdString tmg_ripup_key(tmg_ripup_key_exists ? tmg_found->second : 0);
+            const bool tmg_ripup_is_set = tmg_ripup_key_exists && ctx->settings.count(tmg_ripup_key) != 0;
+            const Property saved_tmg_ripup = tmg_ripup_is_set ? ctx->settings.at(tmg_ripup_key) : Property();
+            const bool tmg_ripup_is_on =
+                    tmg_ripup_is_set && ctx->setting<bool>("timing_driven") && ctx->setting<bool>("router/tmg_ripup");
+            if (tmg_ripup_is_on) {
+                ctx->settings[tmg_ripup_key] = Property(0);
+                log_info("Hold-fix: timing ripup off for this repair route.\n");
+            }
+            pr_window_index_nets(); // the buffers moved sinks to new nets
+            {
+                ContextUnlocked unlocked(ctx);
+                router2(ctx, rcfg);
+            }
+            const bool restore_tmg_ripup = tmg_ripup_is_on;
+            if (restore_tmg_ripup)
+                ctx->settings[tmg_ripup_key] = saved_tmg_ripup;
         }
 
         // 4. Re-analyse.  Detours changed routing directly; feedthroughs via the
@@ -565,28 +1046,40 @@ void XilinxImpl::fixup_hold()
         timing_analysis(ctx, true /*slack_histogram*/, true /*print_fmax*/, false /*print_path*/,
                         true /*warn_on_failure*/, true /*update_results*/);
         total_detours += detoured;
+        const bool ports_moved_with_a_buffer = companions > 0;
+        if (ports_moved_with_a_buffer)
+            log_info("Hold-fix pass %d: %d port(s) moved onto a buffer with the arc whose wires they share.\n", pass,
+                     companions);
         log_info("Hold-fix pass %d: %d detour(s), %d feedthrough buffer(s); %zu hold violation(s) remain.\n", pass,
                  detoured, placed, ctx->timing_result.min_delay_violations.size());
+        total_placed += placed;
         bool pass_changed_nothing = detoured == 0 && placed == 0;
         if (pass_changed_nothing)
             break;
     }
 
-    bool anything_was_fixed = total_detours > 0 || total_buffers > 0;
+    bool anything_was_fixed = total_detours > 0 || total_placed > 0;
     if (anything_was_fixed) {
         log_info("Hold-fix: %d detour(s) + %d feedthrough buffer(s) total; %zu hold violation(s) remain.\n",
-                 total_detours, total_buffers, ctx->timing_result.min_delay_violations.size());
+                 total_detours, total_placed, ctx->timing_result.min_delay_violations.size());
 
         // The timing analysis in Arch::route ran BEFORE this pass and flagged the
         // hold violations we have now fixed as a nonfatal error -- a sticky flag
         // that fails the run regardless of the fix.  Re-judge the finished design
         // so the exit status reflects the POST-fix state: a clean fix passes,
-        // while any residual hold violation, or a genuine setup failure, still
-        // fails.  This is what lets hold-fix run without --timing-allow-fail and
-        // still surface real timing failures.
+        // while a genuine setup failure (this analysis) or any residual hold
+        // violation (report_hold_left: this analysis prints no paths, and only
+        // the printed ones are errors) still fails.  This is what lets hold-fix
+        // run without --timing-allow-fail and still surface real timing
+        // failures.  The fmax is computed too: update_results replaces
+        // ctx->timing_result, which --report reads, and without it the report
+        // of a fixed design has an empty fmax.  postRoute calls
+        // report_hold_left after its last timing analysis: re-binding the
+        // permuted LUT inputs analyses the design again after this one.
         had_nonfatal_error = false;
-        timing_analysis(ctx, false /*histogram*/, false /*fmax*/, false /*path*/, true /*warn_on_failure*/,
+        timing_analysis(ctx, false /*histogram*/, true /*fmax*/, false /*path*/, true /*warn_on_failure*/,
                         true /*update_results*/);
+        hold_left_to_judge = true;
     }
 }
 

@@ -96,6 +96,11 @@ struct TimingAnalyser
 
     dict<std::pair<IdString, IdString>, delay_t> get_clock_delays() const { return clock_delays; }
 
+    // For passes that rework the logic of a placed design: the latest arrival at a port and its setup slack against
+    // the clock period (half of it between opposite edges), in the clock domain pair in which the port has least
+    // slack (paths from one clock to another are not counted).  False for a port no constrained path goes through.
+    bool get_arrival_slack(CellPortKey port, delay_t &arrival, delay_t &slack) const;
+
     TimingResult &get_timing_result() { return result; }
 
     // Enable analysis of clock skew between FFs.
@@ -112,6 +117,8 @@ struct TimingAnalyser
     void topo_sort();
     void setup_port_domains();
     void identify_related_domains();
+    void find_false_clock_pairs();
+    bool is_false_pair(domain_id_t launch, domain_id_t capture) const;
 
     void reset_times();
 
@@ -240,6 +247,9 @@ struct TimingAnalyser
     std::vector<PerDomain> domains;
     std::vector<PerDomainPair> domain_pairs;
     dict<std::pair<IdString, IdString>, delay_t> clock_delays;
+    // (launch clock net, capture clock net): set_clock_groups and set_false_path between clocks, as the xilinx XDC
+    // reader leaves them on the capture clock nets (find_false_clock_pairs)
+    pool<std::pair<IdString, IdString>> false_clock_pairs;
 
     std::vector<CellPortKey> topological_order;
 
@@ -252,7 +262,7 @@ struct TimingAnalyser
 
 // Perform timing analysis and optionaly print out slack histogram, fmax and critical paths
 void timing_analysis(Context *ctx, bool slack_histogram = true, bool print_fmax = true, bool print_path = false,
-                     bool warn_on_failure = false, bool update_results = false);
+                     bool warn_on_failure = false, bool update_results = false, const std::string &prefix = "");
 
 NEXTPNR_NAMESPACE_END
 

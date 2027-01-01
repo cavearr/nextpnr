@@ -101,16 +101,148 @@ void XilinxPacker::split_carry4s()
                 co = create_internal_net(ci->name, stringf("$split$co%d", i), false);
             muxcy->connectPort(id_O, co);
             cin = co;
+            const bool carry4_has_a_bel = i == 0 && ci->attrs.count(id_BEL);
+            if (carry4_has_a_bel)
+                placed_carry4_of_muxcy[muxcy->name] = std::make_pair(ci->name, ci->attrs.at(id_BEL).as_string());
         }
         packed_cells.insert(ci->name);
     }
     flush_cells();
 }
 
+// An open carry input does not read a constant: DI reads the slice's X input and S the LUT of its position, whichever
+// cell uses them. yosys ties the open inputs of a CARRY4 low but leaves those of a MUXCY open, so tie them low here,
+// before pack_carries() adds MUXCYs of its own, which have no DI.
+void XC7Packer::tie_open_carry_inputs()
+{
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    int tied = 0;
+    auto tie_if_open = [&](CellInfo *ci, IdString port) {
+        const bool port_has_a_net = ci->getPort(port) != nullptr;
+        if (port_has_a_net)
+            return;
+        const bool port_is_missing = !ci->ports.count(port);
+        if (port_is_missing)
+            ci->addInput(port);
+        ci->connectPort(port, gnd);
+        ++tied;
+    };
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_muxcy = ci->type == id_MUXCY;
+        const bool is_xorcy = ci->type == id_XORCY;
+        if (is_muxcy) {
+            tie_if_open(ci, id_DI);
+            tie_if_open(ci, id_S);
+        } else if (is_xorcy) {
+            tie_if_open(ci, id_LI);
+        }
+    }
+    const bool any_tied = tied > 0;
+    if (any_tied)
+        log_info("   Tied %d open MUXCY and XORCY inputs to ground.\n", tied);
+}
+
+// A BEL on a CARRY4 of a chain places the whole chain: the placer binds a
+// cluster around its root, so the root gets the BEL that puts each placed
+// CARRY4 where its own BEL says, and the placed CARRY4s must agree on it.
+// With carry chains in both slices the placer puts the chain in its root's
+// slice and CARRY4 k on the k-th CARRY4 up the column from the root
+// (XilinxImpl::getClusterPlacement()): the root is found the same way, down
+// from the BEL; otherwise it is the first slice, at the fixed offsets.
+void XC7Packer::place_chain_by_carry4_bels(const std::vector<CellInfo *> &carry4s,
+                                           const std::vector<std::pair<int, std::string>> &placed_carry4s)
+{
+    const bool no_carry4_has_a_bel = placed_carry4s.empty();
+    if (no_carry4_has_a_bel)
+        return;
+    const bool chain_follows_the_carry4s = uarch->carry_chains_in_both_slices();
+    // The CARRY4 `blocks` CARRY4s up (or down) the column from `bel`, BelId() past the column's end
+    auto carry4_along = [&](BelId bel, int blocks, bool up) {
+        for (int i = 0; i < blocks && bel != BelId(); i++)
+            bel = uarch->carry4_next(bel, up);
+        return bel;
+    };
+    // The root's CARRY4 for CARRY4 `k` of the chain at `bel`
+    auto root_bel_below = [&](BelId bel, const CellInfo *c4, int k) {
+        Loc loc = ctx->getBelLocation(bel);
+        const bool along_the_carry4s = uarch->carry_chains_in_both_slices();
+        if (along_the_carry4s) {
+            loc.z = BEL_CARRY4 + ((loc.z >> 4) >= 4 ? (4 << 4) : 0);
+            return carry4_along(ctx->getBelByLocation(loc), k, false);
+        }
+        loc.y -= c4->constr_y;
+        loc.z = BEL_CARRY4;
+        return ctx->getBelByLocation(loc);
+    };
+    CellInfo *root = carry4s.front();
+    // The BEL as the design wrote it, for messages
+    auto design_bel = [&](const CellInfo *c4, const std::string &bel) {
+        auto user_bel = uarch->user_bels.find(c4->name);
+        return user_bel == uarch->user_bels.end() ? bel : user_bel->second.first;
+    };
+    BelId root_bel;
+    const CellInfo *root_set_by = nullptr;
+    std::string root_set_by_bel;
+    for (const auto &placed : placed_carry4s) {
+        const CellInfo *c4 = carry4s.at(placed.first);
+        BelId bel = ctx->getBelByNameStr(placed.second);
+        const bool bel_exists = bel != BelId();
+        if (!bel_exists)
+            log_error("No Bel named '%s' located for this chip (processing BEL attribute on '%s')\n",
+                      placed.second.c_str(), c4->name.c_str(ctx));
+        BelId wanted_root_bel = root_bel_below(bel, c4, placed.first);
+        const bool no_carry4s_below = chain_follows_the_carry4s && wanted_root_bel == BelId();
+        if (no_carry4s_below)
+            log_error("CARRY4 '%s' has BEL '%s', but the column has no %d CARRY4(s) below it, in its slice, for the "
+                      "start of its chain\n",
+                      c4->name.c_str(ctx), design_bel(c4, placed.second).c_str(), placed.first);
+        const bool chain_fits_below_the_bel = wanted_root_bel != BelId();
+        if (!chain_fits_below_the_bel)
+            log_error("CARRY4 '%s' has BEL '%s', but there is no CARRY4 for the start of its chain %d row(s) "
+                      "below it\n",
+                      c4->name.c_str(ctx), design_bel(c4, placed.second).c_str(), -c4->constr_y);
+        const bool bels_disagree = root_set_by != nullptr && wanted_root_bel != root_bel;
+        if (bels_disagree)
+            log_error("CARRY4s '%s' and '%s' are in one carry chain, but their BELs '%s' and '%s' do not place "
+                      "them one after the other\n",
+                      root_set_by->name.c_str(ctx), c4->name.c_str(ctx),
+                      design_bel(root_set_by, root_set_by_bel).c_str(), design_bel(c4, placed.second).c_str());
+        root_bel = wanted_root_bel;
+        root_set_by = c4;
+        root_set_by_bel = placed.second;
+    }
+    // Every CARRY4 of the chain needs a CARRY4 site where the placer will put
+    // it (at its fixed offset from the root, or the next CARRY4 up the column);
+    // the placer cannot place the chain otherwise.
+    Loc root_loc = ctx->getBelLocation(root_bel);
+    const bool chain_runs_off_its_column =
+            chain_follows_the_carry4s && carry4_along(root_bel, int(carry4s.size()) - 1, true) == BelId();
+    if (chain_runs_off_its_column)
+        log_error("CARRY4 '%s' has BEL '%s', but its chain of %d CARRY4s would then run past the end of its column "
+                  "of CARRY4s\n",
+                  root_set_by->name.c_str(ctx), design_bel(root_set_by, root_set_by_bel).c_str(), int(carry4s.size()));
+    const bool offsets_are_fixed = !chain_follows_the_carry4s;
+    for (size_t i = 0; offsets_are_fixed && i < carry4s.size(); i++) {
+        Loc loc = root_loc;
+        loc.y += carry4s.at(i)->constr_y;
+        loc.z = BEL_CARRY4;
+        const bool carry4_site_at_offset = ctx->getBelByLocation(loc) != BelId();
+        if (!carry4_site_at_offset)
+            log_error("CARRY4 '%s' has BEL '%s', but its chain of %d CARRY4s would then need a CARRY4 on a row "
+                      "with none, %d row(s) above the chain's start (for CARRY4 %d of the chain)\n",
+                      root_set_by->name.c_str(ctx), design_bel(root_set_by, root_set_by_bel).c_str(),
+                      int(carry4s.size()), -carry4s.at(i)->constr_y, int(i));
+    }
+    // The placer binds the root, and the cluster around it, by the root's BEL.
+    root->attrs[id_BEL] = ctx->getBelName(root_bel).str(ctx);
+}
+
 void XC7Packer::pack_carries()
 {
     log_info("Packing carries..\n");
     split_carry4s();
+    tie_open_carry_inputs();
     std::vector<CellInfo *> root_muxcys;
     // Find MUXCYs
     for (auto &cell : ctx->cells) {
@@ -213,14 +345,36 @@ void XC7Packer::pack_carries()
     pool<IdString> lut_types{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5};
 
     pool<IdString> folded_nets;
+    int moved = 0, duplicated = 0;
 
     for (auto &grp : groups) {
         std::vector<CellInfo *> carry4s;
+        // (index in carry4s, BEL) of each CARRY4 the netlist placed
+        std::vector<std::pair<int, std::string>> placed_carry4s;
         for (int i = 0; i < int(grp.muxcys.size()); i++) {
             int z = i % 4;
             CellInfo *muxcy = grp.muxcys.at(i), *xorcy = grp.xorcys.at(i);
-            if (z == 0)
+            auto placed = placed_carry4_of_muxcy.find(muxcy->name);
+            const bool muxcy_starts_a_placed_carry4 = placed != placed_carry4_of_muxcy.end();
+            const bool placed_carry4_starts_partway = muxcy_starts_a_placed_carry4 && z != 0;
+            if (placed_carry4_starts_partway)
+                log_error("CARRY4 '%s' has BEL '%s', but its carry chain starts %d position(s) into a CARRY4, "
+                          "so it cannot be packed back on its own\n",
+                          placed->second.first.c_str(ctx),
+                          uarch->user_bels.count(placed->second.first)
+                                  ? uarch->user_bels.at(placed->second.first).first.c_str()
+                                  : placed->second.second.c_str(),
+                          z);
+            const bool starts_a_packed_carry4 = z == 0;
+            const bool rebuilds_a_placed_carry4 = starts_a_packed_carry4 && muxcy_starts_a_placed_carry4;
+            if (rebuilds_a_placed_carry4) {
+                // The netlist's own CARRY4, rebuilt: it keeps the name and the BEL,
+                // and check_user_bels() checks it under that name.
+                carry4s.push_back(create_cell(id_CARRY4, placed->second.first));
+                placed_carry4s.emplace_back(i / 4, placed->second.second);
+            } else if (starts_a_packed_carry4) {
                 carry4s.push_back(create_cell(id_CARRY4, ctx->idf("%s$PACKED_CARRY4$", muxcy->name.c_str(ctx))));
+            }
             CellInfo *c4 = carry4s.back();
             CellInfo *root = carry4s.front();
             if (i == 0) {
@@ -277,12 +431,15 @@ void XC7Packer::pack_carries()
             pool<IdString> unique_lut_inputs;
             int s_inputs = 0;
             // Check that S and DI are validy and unqiuely driven by LUTs
-            // FIXME: in multiple fanout cases, cell duplication will probably be cheaper
-            // than feed-throughs
             CellInfo *s_lut = nullptr, *di_lut = nullptr;
+            // A LUT that drives S and other loads is moved into the carry site when it
+            // is free, or duplicated there when it is already clustered (see below)
+            CellInfo *s_dup_source = nullptr;
+            pool<IdString> s_dup_inputs;
             if (c4_s) {
-                if (c4_s->users.entries() == 1 && c4_s->driver.cell != nullptr &&
-                    lut_types.count(c4_s->driver.cell->type)) {
+                const bool s_driven_by_lut = c4_s->driver.cell != nullptr && lut_types.count(c4_s->driver.cell->type);
+                const bool s_is_only_load = c4_s->users.entries() == 1;
+                if (s_driven_by_lut && s_is_only_load) {
                     s_lut = c4_s->driver.cell;
                     for (int j = 0; j < 5; j++) {
                         NetInfo *ix = s_lut->getPort(ctx->idf("I%d", j));
@@ -290,6 +447,13 @@ void XC7Packer::pack_carries()
                             unique_lut_inputs.insert(ix->name);
                             s_inputs++;
                         }
+                    }
+                } else if (s_driven_by_lut) {
+                    s_dup_source = c4_s->driver.cell;
+                    for (int j = 0; j < 5; j++) {
+                        NetInfo *ix = s_dup_source->getPort(ctx->idf("I%d", j));
+                        if (ix)
+                            s_dup_inputs.insert(ix->name);
                     }
                 }
             }
@@ -303,6 +467,52 @@ void XC7Packer::pack_carries()
                             unique_lut_inputs.insert(ix->name);
                         }
                     }
+                }
+            }
+            if (s_dup_source) {
+                // On a 7-series slice the O6 of the LUT in position z drives the CARRY4 S
+                // input, the flip-flop D mux (AFFMUX) and the slice output pin at once.
+                // The single-load check above is a packer simplification, not a silicon
+                // limit: the LUT can sit in the carry site and its other loads leave
+                // through O6. abc9, always on in synth_xilinx since yosys 0.69, makes
+                // that sharing common: a counter's bit-0 inverter drives S[0] and the
+                // bit-0 flip-flop. Move the LUT in when it is not clustered yet. If an
+                // earlier S already absorbed it, duplicate instead: the copy drives only
+                // this S and the original keeps its other loads. Either replaces the
+                // route-through, and only when the inputs fit beside the DI LUT or its
+                // feed-through, inside the same 5-input budget.
+                pool<IdString> shared_inputs = unique_lut_inputs;
+                for (IdString ix : s_dup_inputs)
+                    shared_inputs.insert(ix);
+                const int shared_input_count = int(shared_inputs.size()) + (di_lut ? 0 : 1);
+                const bool duplicate_fits = shared_input_count <= 5;
+                const bool source_is_free = s_dup_source->cluster == ClusterId();
+                if (duplicate_fits && source_is_free) {
+                    s_lut = s_dup_source;
+                    s_inputs = int(s_dup_inputs.size());
+                    unique_lut_inputs = shared_inputs;
+                    ++moved;
+                } else if (duplicate_fits) {
+                    CellInfo *dup = ctx->createCell(ctx->idf("%s$S_DUP%d", s_dup_source->name.c_str(ctx), ++autoidx),
+                                                    s_dup_source->type);
+                    NetInfo *dup_out = ctx->createNet(ctx->idf("%s$S_DUP%d", c4_s->name.c_str(ctx), ++autoidx));
+                    for (int j = 0; j < 5; j++) {
+                        IdString ip = ctx->idf("I%d", j);
+                        const bool source_has_input = s_dup_source->ports.count(ip);
+                        if (!source_has_input)
+                            continue;
+                        dup->addInput(ip);
+                        dup->connectPort(ip, s_dup_source->getPort(ip));
+                    }
+                    dup->addOutput(id_O);
+                    dup->connectPort(id_O, dup_out);
+                    dup->params = s_dup_source->params;
+                    c4->disconnectPort(ctx->idf("S[%d]", z));
+                    c4->connectPort(ctx->idf("S[%d]", z), dup_out);
+                    s_lut = dup;
+                    s_inputs = int(s_dup_inputs.size());
+                    unique_lut_inputs = shared_inputs;
+                    ++duplicated;
                 }
             }
             int lut_inp_count = int(unique_lut_inputs.size());
@@ -349,8 +559,13 @@ void XC7Packer::pack_carries()
                 di_lut->constr_z = (z << 4 | BEL_5LUT);
             }
         }
+        place_chain_by_carry4_bels(carry4s, placed_carry4s);
     }
     flush_cells();
+    if (moved > 0)
+        log_info("   Moved %d shared LUTs driving carry S inputs into the carry site.\n", moved);
+    if (duplicated > 0)
+        log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
 
     for (auto net : folded_nets)
         ctx->nets.erase(net);

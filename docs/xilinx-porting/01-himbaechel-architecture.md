@@ -103,23 +103,23 @@ Line counts are `wc -l` on the checkout.
 | `xilinx.cc` | 820 | Uarch registration (`XilinxArch`, `match_device` on `xc7*`); device regex + die alias (`xc7a35t`→`xc7a50t`); `init_database`/`init`; `getUArchOptions` (`--fasm`, `--xdc`); bel/pip legality (`is_pip_unavail`, `update_logic_bel`, `update_bram_bel`); `assign_cell_tags`/`index_control_sets`; routing delay heuristics (`estimateDelay`/`predictDelay`/`getRouteBoundingBox`, `find_source_sink_locs`); placer config; `prePlace`/`postPlace`/`preRoute`/`postRoute`; `route_clocks`. |
 | `cells.cc` | 197 | `XilinxPacker::create_cell` — physical cell templates (ports) for `SLICE_LUTX`, `SLICE_FFX`, `RAMD64E`, `RAMD32`, `MUXF7/8/9`, `CARRY8`, `MUXCY`, `XORCY`, `PAD`, IO buffers (`IBUF*`/`OBUF*`/`IOBUF*`/`DIFFINBUF`/`INBUF`/`IBUFCTRL`/`HPIO_VREF`), `INV`, `IDELAYCTRL`, `CARRY4`; `create_lut` helper. |
 | `pack.h` | 221 | `XilinxPacker`/`XC7Packer` interfaces: `XFormRule` (generic cell→physical transform), `DRAMControlSet`/`DRAMType`, `CarryGroup`, all `pack_*`/`xform_*`/`insert_*` declarations. |
-| `pack.cc` | 849 | `XilinxImpl::pack()` pipeline + generic transforms. `pack_luts` (LUT1-6/LUT6_2→`SLICE_LUTX`), `pack_ffs` (FD*→`SLICE_FFX`), `pack_lutffs`, `pack_inverters` (INV→LUT1), `pack_srls` (SRL16E/SRLC32E→LUT), `pack_muxfs`/`finalise_muxfs` (MUXF7/8→`SELMUX2_1`, MUXF9 rejected on xc7), `pack_constants`, `pack_bram`, `feed_through_lut/muxf`, `xform_cell`/`generic_xform`. Pack order at `pack.cc:821-848`. |
+| `pack.cc` | 1765 | `XilinxImpl::pack()` pipeline + generic transforms. `pack_luts` (LUT1-6/LUT6_2→`SLICE_LUTX`), `pack_ffs` (FD*→`SLICE_FFX`), `pack_lutffs`, `pack_inverters` (INV→LUT1; an INV on a clock folds into the cell's inversion parameter: `WCLK`, `CLKARDCLK`/`CLKBWRCLK`, a slice FF's `C`, an SRL's `CLK`), `pack_srls` (SRL16E/SRLC16E/SRLC32E→LUT, then `constrain_srl_cascades`), `pack_muxfs`/`finalise_muxfs` (MUXF7/8→`SELMUX2_1`, MUXF9 rejected on xc7), `pack_constants`, `pack_bram`, `feed_through_lut/muxf`, `xform_cell`/`generic_xform`. Pack order at `pack.cc:1722-1749`. |
 | `pack_carry.cc` | 403 | Carry-chain packing: `split_carry4s` (CARRY4→MUXCY/XORCY), `pack_carries` (re-group MUXCY/XORCY chains into `CARRY4`, constrain LUTs above/below, fold CI/CO, blast non-chain MUXCY→LUT3 / XORCY→LUT2). |
 | `pack_dram.cc` | 527 | Distributed RAM packing: `dram_types` map (RAM32X1S/D … RAM512X1S/D); RAM64X1S/D, RAM32X1D, RAM128/256X1S/D (with MUXF7/8 decode trees), whole-slice RAM32M/RAM64M; DRAM→`SLICE_LUTX` (`X_LUT_AS_DRAM`). |
 | `pack_dsp_xc7.cc` | 197 | `DSP48E1`→`DSP48E1_DSP48E1`; DSP cascade (`walk_dsp`), GND/VCC pin harvesting into `DSP_GND_PINS`/`DSP_VCC_PINS` attrs. |
 | `pack_clocking.cc` | 536 | `prepare_clocking` (BUFG/BUFGCE→BUFGCTRL, MMCME2_BASE/PLLE2_BASE→_ADV); `pack_plls` (MMCM/PLL param defaults); `pack_gbs`; `preplace_clocking` (`find_bel_with_short_route`, `preplace_unique`); `route_clocks` (dedicated clock routing pass); `generate_constraints` (derived clock constraints through BUFG/PLL/MMCM). |
-| `pack_io.cc` | 996 | Top-level IO: PAD insertion (`insert_pad_and_buf`), IO buffer decomposition (`decompose_iob`), HR/HP (IOB33/IOB18) transform rules, IOLOGIC packing (`pack_iologic`: IDDR/ODDR/ISERDESE2/OSERDESE2/IDELAYE2/ODELAYE2), `pack_idelayctrl` (duplicate IDELAYCTRL per bank), `check_valid_pad` (IOSTANDARD/DRIVE legality). |
+| `pack_io.cc` | 996 | Top-level IO: PAD insertion (`insert_pad_and_buf`), IO buffer decomposition (`decompose_iob`), HR/HP (IOB33/IOB18) transform rules, IOLOGIC packing (`pack_iologic`: IDDR/ODDR/ISERDESE2/OSERDESE2/IDELAYE2/ODELAYE2), `pack_idelayctrl` (merge IDELAYCTRLs on a shared REFCLK — resets ORed, RDY the AND of all copies — then duplicate it per bank), `check_valid_pad` (IOSTANDARD/DRIVE legality). |
 | `pins.cc` | 480 | Static pin metadata: `get_invertible_pins` (IS_*_INVERTED optimisations), `get_tied_pins` (unused-pin tie values for BRAM/BUFG/PLL/DSP/IOLOGIC), `get_bram36_ul_pins` (36-bit BRAM L/U pin pairs), `get_top_level_pins`. |
 | `pins.h` | 33 | Declarations for the above. |
 | `xdc.cc` | 270 | Minimal XDC parser (see §4). |
-| `xilinx_place.cc` | 640 | `xc7_logic_tile_valid` (full SLICEL/SLICEM legality: LUT/FF/MUX/CARRY/X-input conflicts), `isBelLocationValid`, `fixup_placement` (post-placement LUT5/6 input remap, PS7 tie-offs), `fixup_routing` (LUT permutation pip → `X_ORIG_PORT` remap, OSERDESE3 bypass). |
+| `xilinx_place.cc` | 640 | `xc7_logic_tile_valid` (full SLICEL/SLICEM legality: LUT/FF/MUX/CARRY/X-input conflicts), `isBelLocationValid`, `fixup_placement` (post-placement LUT5/6 input remap, PS7 tie-offs), `fixup_routing` (LUT permutation pip → `X_ORIG_PORT` remap, then each permuted input's route re-bound to the identity pip of its physical pin, the end its port now has; OSERDESE3 bypass). |
 | `fasm.cc` | 1864 | FASM backend (`FasmBackend`): pseudo-pip config tables, LUT/FF/carry/logic, IO/IOLOGIC, BRAM, clocking (BUFGCTRL/PLL/MMCM/HCLK), DSP bit emission; MMCM/PLL divide/phase computation. |
 | `mmcm_tables.cc` | 144 | `Xc7MMCM` lookup tables (FILTREG1 filter values per CLKFBOUT_MULT, LKTABLE). |
 | `extra_data.h` | 107 | `XlnxBelExtraDataPOD`, `BelSiteKey`, `XlnxPipExtraDataPOD`, `PipClass` enum (TILE_ROUTING/SITE_ENTRY/SITE_EXIT/SITE_INTERNAL/LUT_PERMUTATION/LUT_ROUTETHRU/CONST_DRIVER), `SiteInstPOD`, `XlnxTileInstExtraDataPOD`, `LogicBelTypeZ`/`BRAMBelTypeZ`/`DSP48E1BelTypeZ` Z encodings. |
 | `constids.inc` | 758 | IdString constant list (cell types, pins, params, wire intents). Note: it is a **superset** shared with the UltraScale vocabulary (URAM288, DSP48E2, IDELAYE3/ODELAYE3, ISERDESE3/OSERDESE3, BITSLICE, MMCME3/4, PLLE3/4, IBUFDS_GTE3/4, GTHE*, SYSMONE4) — many of these are **not** actually packed by this uarch. |
 | `gen/xilinx_gen.py` | 489 | Chipdb generator entrypoint: imports prjxray + meta, builds tile types/wires/pips/site bels/site pips/nodes/timing/package pins, emits `.bba`. |
 | `gen/xilinx_device.py` | 544 | prjxray→Python object model: `Device`/`Tile`/`Site`/`Wire`/`Node`/`PIP`/`Package`; loads tilegrid, tile_type JSONs, site_type JSONs, tileconn, package_pins.csv, timings. |
-| `gen/filters.py` | 110 | prjxray→nextpnr mapping: bel Z overrides (SLICE/BRAM), bel-type overrides (`SLICE_LUTX`/`SLICE_FFX`/IOL_*/BUFGCTRL…), pip inclusion/exclusion rules. |
+| `gen/filters.py` | 110 | prjxray→nextpnr mapping: bel Z overrides (SLICE/BRAM), bel-type overrides (`SLICE_LUTX`/`SLICE_FFX`/IOL_*/BUFGCTRL…), pip inclusion/exclusion rules; the block RAM address cascade pips (`CASCINBOT_ADDR*`/`CASCINTOP_ADDR*`) are left out, so a high-fanout address net cannot chain through a column of block RAMs. |
 | `gen/parse_sdf.py` | 145 | Minimal SDF parser used to import prjxray cell timing. |
 | `gen/tileconn.py` | 38 | Applies `tileconn.json` wire-pair merges to build cross-tile *nodes*. |
 | `examples/` | — | `arty-a35/` (blinky.v + arty.xdc + blinky.sh) and `bitgen_xray.sh` (FASM→frames→bit). |
@@ -140,7 +140,7 @@ Line counts are `wc -l` on the checkout.
 | MUXF9 / F9MUX | ❌ **rejected on xc7** (`log_error`) | `pack.cc:442` |
 | CARRY4 | ✅ (MUXCY/XORCY chain reassembly; leftovers soft-blasted to LUT2/LUT3) | `pack_carry.cc` |
 | CARRY8 | declared in `cells.cc:80` but **not packed** (UltraScale path) | `cells.cc:80-89` |
-| SRL16E / SRLC32E | ✅ to `SLICE_LUTX` (`X_LUT_AS_SRL`); **Q31 unsupported** | `pack.cc:481-525` (FIXME `:497`) |
+| SRL16E / SRLC16E / SRLC32E | ✅ to `SLICE_LUTX` (`X_LUT_AS_SRL`); Q31 cascades of up to four SRLC32E in D,C,B,A of one slice; an off-slice Q31 moves onto Q when Q is unused or already reads bit 31, otherwise it leaves the A LUT through `DOUTMUX`; a used SRLC16E Q15 is locked to the A LUT | `pack.cc:667-769` (`pack_srls`), `:835-868` (D,C,B,A), `:911-926` and `:969-985` (onto Q), `:927-967` (`DOUTMUX`); `fasm.cc:715-721` |
 
 ### Distributed RAM
 
@@ -171,7 +171,11 @@ Line counts are `wc -l` on the checkout.
 - **IDDR** ✅ → `ILOGICE3_IFF`; **ODDR** ✅ → `OLOGICE3_OUTFF/TFF` or `OLOGICE2_OUTFF/TFF`.
 - **ISERDESE2** ✅, **OSERDESE2** ✅ (master/slave cascade).
 - **IDELAYE2** ✅, **ODELAYE2** ✅, **IDELAYCTRL** ✅ (duplicated per bank).
-- Unconstrained IO is **not** supported (`pack_io.cc:361` — `log_error("FIXME: unconstrained IO not supported")`).
+- Unconstrained IO is **not** supported (`pack_io.cc` — `log_error("FIXME: unconstrained IO not supported")`),
+  except one port of a differential buffer whose other port is on a package pin: it goes on the
+  other pin of the pair (master P, slave N of one IOB tile), as in Vivado. The two ports of a
+  differential buffer share one `IOSTANDARD`: a port without one takes its partner's, and two
+  different ones are an error.
 
 ### Clocking
 
@@ -198,12 +202,25 @@ is a line-based, regex/`boost::split` parser supporting a narrow subset:
   single property pairs; `[current_design]` and `INTERNAL_VREF` are warned-and-ignored.
   This is how `PACKAGE_PIN`/`LOC`, `IOSTANDARD`, `DRIVE`, `SLEW`, `PULLTYPE`, `IN_TERM`
   etc. reach the flow. `LOC` is aliased from `PACKAGE_PIN` (`pack_io.cc:341-343`).
+- **`BEL`** (a `(* BEL = "…" *)` attribute, `set_property BEL`, or a line of `-o preplaced`)
+  takes the himbaechel name, `<tile>/<site>.<bel>`, or the name `NEXTPNR_BEL` has in the
+  routed JSON, `<site>/<bel>` (`SLICE_X0Y0/AFF`, `IOB_X1Y177/IOB33S.PAD`), which
+  `resolve_user_bels()` rewrites before packing. It is a requirement: a flip-flop with a
+  `BEL` stays out of its LUT's cluster, and after placement a cell elsewhere, or one the
+  packer replaced without keeping its `BEL`, is an error (`check_user_bels()`).
 - **`create_clock`** with `-period` (ns) on `[get_ports]`/`[get_nets]`
   (`xdc.cc:208-254`): sets `NetInfo::clkconstr` (period + 50% duty). `-name`, `-waveform`,
   `-add` are warned-and-ignored.
-- **`set_multicycle_path`** supports setup multicycle tagging with `-to [get_cells ...]`
-  NAME-glob selectors; `-hold` is parsed but does not set setup tags, and `-from` is
-  rejected as unsupported (`xdc.cc`).
+- **`set_multicycle_path -setup N [-end] -to <sel>`** (`xdc.cc`): `-end` is taken (the
+  default). `<sel>` is a list of cell names, or `get_cells` with names, `*`/`?` globs or
+  `-filter {NAME =~ <glob>}` (or `NAME == <name>`, an exact name: `*` there is no
+  wildcard, as in Vivado). A line with `get_pins`/`get_nets` (the tag relaxes every input
+  of a cell; Vivado does not apply a net), `-start`, `-from`, `-through`, another filter
+  or an N that does not fit an `int` is skipped with a warning; a selector that matches
+  nothing warns. The capture edge moves N−1 periods later; hold stays at the original edge (as
+  Vivado `-setup N -hold N-1`), and `-hold` has no effect. The Fmax of a tagged path is
+  N / datapath delay (N − ½ between opposite edges). Only cells that keep their name
+  through packing (e.g. `FDRE`) carry the tag; LUT-RAM macros such as `RAM32M` lose it.
 - **Not supported**: `set_false_path`, `set_max_delay`/`set_min_delay`,
   `create_generated_clock`, `set_input_delay`/`set_output_delay`, path groups,
   `get_pins`/`get_iobanks`/`get_clocks` targets, and any constraint other than the
@@ -220,20 +237,56 @@ is a line-based, regex/`boost::split` parser supporting a narrow subset:
     (`gen/xilinx_gen.py:409-447`).
   - Cell timing: `CellTimingPOD`/`CellPinTimingPOD` with comb arcs and reg arcs
     (setup/hold/clk_q) — LUT/FF stubbed in `xilinx_gen.py:450-462`; SELMUX2_1, CARRY4 and
-    BRAM imported from prjxray SDF (`xilinx_gen.py:464-474`).
-- **Only one speed grade exists**: `set_speed_grades(["DEFAULT"])`
-  (`xilinx_gen.py:387`, TODO) and `init_database` calls `set_speed_grade("DEFAULT")`
-  (`xilinx.cc:91`). Real -1/-2/-3 grades are not modelled.
+    BRAM imported from prjxray SDF (`xilinx_gen.py:464-474`). The RAMB36 arcs name the packed
+    cell's `CLKARDCLKL`/`CLKBWRCLKL` clock pins (it has no unsuffixed clock port, and the
+    analyser drops an arc on a port the cell lacks without a word). Block RAM input hold is
+    Vivado's figure per family (`import_bram_timings`: virtex7 measured on the VC707; kintex7,
+    artix7 and zynq7 the `Hold_ramb36e1_*` library values) in place of the SDF's device-level
+    envelope (up to 0.67 ns on the data inputs).
+- **Speed grades**: with X-Ray's delays alone there is one, `DEFAULT`, for every part.
+  With a timing directory (`HIMBAECHEL_XILINX_TIMING`, `xilinx_gen.py --timing`,
+  `gen/xilinx_timing.py`) the chipdb has every grade the directory has (`1`, `2`, `2L`,
+  `3`), and `init_database` picks the part's from its suffix (`xc7a100tcsg324-1`).
+  What the directory lacks is timed as without it (a tile pip with X-Ray's delay, a site
+  arc with the 20 ps stub, a wire with none), and the generator reports how much that is.
 - **Runtime lookups**: `Arch::get_cell_timing_idx`, `lookup_cell_delay`,
   `lookup_cell_seq_timings`, `lookup_port_tmg_type` (`arch.cc:470-520`) feed the shared
   timing engine through `getCellDelay`/`getPortTimingClass`/`getPortClockingInfo`
-  (`arch.h:882-895`, defaulted in `himbaechel_api.cc:90-103`). BRAM variants select
+  (`arch.h:882-895`, defaulted in `himbaechel_api.cc:90-103`). `XilinxImpl::getCellDelay`
+  drops a LUT input arc on a pin carrying a net the LUT does not read (no `X_ORIG_PORT_<pin>`
+  while the LUT has them: a 5LUT/6LUT pair is connected to every net on its shared pins), and
+  `postRoute` runs timing analysis again once `fixup_routing` has moved permuted inputs, so
+  the logged Fmax, `--report` and the SDF agree. BRAM variants select
   WTDP/WSDP × RTDP/RSDP timing by rewriting `timing_index` (`xilinx.cc:602-612`).
+  `XilinxImpl::getPortClockingInfo` (`xilinx.cc:1637`) starts from the chipdb arcs, all stored
+  as rising, and reports the falling edge for a clock the cell inverts (`IS_C_INVERTED`,
+  `IS_WCLK_INVERTED`, `IS_CLKARDCLK_INVERTED`, `IS_CLKBWRCLK_INVERTED`).
 - **Timing-driven placement**: the *static* placer is configured with timing weights
   (`timing_c/mx/my`, `xilinx.cc:361-363`); the *heap* placer is **not** given explicit timing
-  weights (only HPWL scales and control-set grouping). There is **no `timing_opt.cc`
-  post-placement timing optimisation** invoked by himbaechel, and no arch-level `--report`
-  timing gate in the uarch itself (generic `CommandHandler`/`timing.h` reporting applies).
+  weights (only HPWL scales and control-set grouping). The upstream `timing_opt.cc`
+  post-placement optimisation runs when `-o timing-opt=R[,N]` is given (radius and rounds,
+  `xilinx.cc`), and there is no arch-level `--report` timing gate in the uarch itself
+  (generic `CommandHandler`/`timing.h` reporting applies).
+- **Clock tree model** (`clock_tree.cc`): the global clock tree's insertion delay per clock
+  region row and column, calibrated per die (the xc7vx485t today; `-o clock-tree=on|off|force`),
+  fed to timing analysis through `getArcDelayOverride` on every BUFGCTRL-driven sink and
+  switched on as `timing/clockSkew`. Dies without measured rates keep their routed delay.
+  A block RAM's clock pin is taken 60 ps after a flip-flop's in the same region (Vivado's
+  effective skew, common-path pessimism removed), not the 430 ps of the raw destination-delay
+  difference, at which every FF→BRAM data input failed hold.
+- **Block RAM placement** (`bram_place.cc`): after the heap placer, block RAMs sharing read-mux
+  logic are grouped and re-placed around their consumers with the delay matrix and the clock
+  tree as the cost, then the lifted logic is placed again; `-o bram-place=on|off|force`, on by
+  default only on dies with a calibrated clock tree.
+- **Hold repair** (`hold_fix.cc`, `-o hold-fix`): after routing, each min-delay violation is
+  cleared by a routing detour (deficits up to `-o hold-detour-max`, 0.5 ns by default) or by a
+  feedthrough LUT1 placed in an empty tile near the sink, and the touched nets are rerouted by
+  router2. A buffer takes every port of its net whose arc must use a wire of the violating
+  sink's (the sink wire and the single-driver wires above it, which router2 reserves per arc):
+  a 5LUT/6LUT pair's inputs, the write address of all four LUT RAMs of a SLICEM, WA7/WA8
+  behind the CX/BX bypass pins; the reports on one such wire are one target, fixed for the
+  largest deficit among them. `-o holdbufs=<file>` re-creates a reference build's buffers
+  before placement, one line per port a buffer feeds.
 - **Derived constraints**: `generate_constraints` (`pack_clocking.cc:384-535`) propagates
   `create_clock` periods through BUFGCTRL/IBUF/PLL/MMCM, computing VCO and output-clock
   frequencies for downstream timing analysis.
@@ -320,11 +373,14 @@ the kintex7 code path is present but not wired into a default device.
 
 The most meaningful `TODO`/`FIXME`/`NPNR_ASSERT_FALSE` markers in `uarch/xilinx`:
 
-- **Unconstrained IO not supported** — `pack_io.cc:361` `log_error("FIXME: unconstrained IO not supported")`.
+- **Unconstrained IO not supported** — `pack_io.cc` `log_error("FIXME: unconstrained IO not supported")`
+  (one port of a differential pair is taken from its partner's pin).
 - **No true differential output** — `pack_io.cc:259` (`FIXME: true diff outputs`); diff outputs
   are emulated with an inverter into the N pin.
 - **MUXF9/F9MUX rejected** on xc7 — `pack.cc:442` (`log_error("MUXF9 is not supported on xc7!")`).
-- **SRL Q31 not implemented** — `pack.cc:497` (`FIXME: Q31 support`).
+- **SRL Q31 out of a slice needs the A LUT when Q reads another address** — only the A LUT's
+  `MC31` reaches `DOUTMUX`; a cell already locked above the A LUT, or in another cluster, is a
+  packer error (`pack.cc:927-961`).
 - **Routing delay model is deliberately coarse** — `xilinx.cc:767` and `:778`
   (`TODO: improve sophistication here based on old nextpnr-xilinx code`); pip/placer delay
   estimates are heuristics.
@@ -339,12 +395,14 @@ The most meaningful `TODO`/`FIXME`/`NPNR_ASSERT_FALSE` markers in `uarch/xilinx`
 - **Missing pseudo-pips** — `fasm.cc:306` (`FIXME: PPIPs missing for DSPs`), `fasm.cc:312`
   (`FIXME: PPIPs missing for SING IOI3s`), `fasm.cc:224` (`FIXME: shouldn't these be in the
   X-RAY ppips database?`).
-- **Timing database gaps** — single `DEFAULT` speed grade (`xilinx_gen.py:387`), stubbed LUT/FF
+- **Timing database gaps** — without a timing directory, single `DEFAULT` speed grade, stubbed LUT/FF
   timing (`xilinx_gen.py:450-462`), `xilinx_gen.py:466` (`kintex7 … TODO: missing` → reuses
   artix7 timing), `xilinx_gen.py:276` (`TODO: anything other than comb` in SDF import),
   `xilinx_gen.py:485` (`TODO: bank` for pads).
 - **RapidWright-alignment hacks** — `fixup_routing` re-encodes LUT input permutations into
-  `X_ORIG_PORT` attributes to keep Vivado/RapidWright happy (`xilinx_place.cc:512-625`);
+  `X_ORIG_PORT` attributes to keep Vivado/RapidWright happy, and re-binds each permuted
+  input's route to the identity pip of its physical pin, where the remapped port is
+  (`xilinx_place.cc`);
   `fixup_placement` remaps LUT5/LUT6 physical inputs post-place (`xilinx_place.cc:389-481`).
 - **Other** — `xilinx_device.py:425` (`FIXME: tied_value`), `:435` (`FIXME: pip/wire delays`);
   DSP constant-pin handling comments (`pack_dsp_xc7.cc:146`).
@@ -357,5 +415,6 @@ The most meaningful `TODO`/`FIXME`/`NPNR_ASSERT_FALSE` markers in `uarch/xilinx`
   kintex7 in the default list; no UltraScale(+) in this uarch (separate ng-ultra effort).
 - Constraints: only `set_property`/`create_clock` on ports/nets; no I/O timing, multicycle,
   false-path, generated clocks, or cell/pin targets.
-- Timing: single speed grade, stub LUT/FF delays, no timing-driven post-placement optimisation.
+- Timing: without a timing directory, single speed grade and stub LUT/FF delays; no
+  timing-driven post-placement optimisation.
 - Tests/CI: no xilinx unit tests, no chipdb/P&R regression in upstream CI.

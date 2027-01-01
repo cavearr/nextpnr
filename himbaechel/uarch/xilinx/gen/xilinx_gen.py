@@ -1,12 +1,18 @@
+from functools import lru_cache
 from os import path
 import sys
 import argparse
 import xilinx_device
 import filters
 import struct
+import itertools
 import parse_sdf
 sys.path.append(path.join(path.dirname(__file__), "../../.."))
 from himbaechel_dbgen.chip import *
+from xilinx_timing import TimingDir
+
+# The timing directory's delays, where one is given (`--timing`).
+timing_file = None
 
 def lookup_port_type(t):
     if t == "INPUT": return PinType.INPUT
@@ -103,6 +109,124 @@ def timing_pip_classs(pip: xilinx_device.PIP):
 seen_pip_timings = set()
 seen_node_timings = set()
 
+# Without --timing or --timing-cal, the pip into or out of a site carries the delay X-Ray gives its site pin (the
+# tile type's site_pins), in place of the SITE_NULL stub: a LUT input costs from a few ps (A6) to hundreds (A1), and
+# Vivado counts that in the net's delay, not in the LUT's. A LUT route-through enters on an input pin, crosses the
+# 6-LUT (its stub arc) and leaves by the output pin.
+seen_site_pin_timings = set()
+def site_pin_timing(ch, pins, lut_arc=None):
+    lo = sum(int(pin.min_delay() * 1000) for pin in pins) # ps
+    hi = sum(int(pin.max_delay() * 1000) for pin in pins)
+    if lut_arc is not None:
+        lo, hi = lo + lut_arc.slow_min, hi + lut_arc.slow_max
+    name = f"SITE_PIN_d{lo}_{hi}"
+    if name not in seen_site_pin_timings:
+        ch.timing.set_pip_class("DEFAULT", name, delay=TimingValue(lo, hi))
+        seen_site_pin_timings.add(name)
+    return name
+
+def lut_stub_arc(ch):
+    """The arc of a LUT input to O6 (add_lut_timing)"""
+    if "xc7v" in ch.name: return TimingValue(45, 124)
+    return KINTEX7_LUT_ARC if "xc7k" in ch.name else TimingValue(100, 125)
+
+# X-Ray has no timings/ for kintex7, and the 100/125 ps stub of the other families is the artix7 -1 figure (124 ps in
+# its slicel.sdf). Vivado's write_sdf gives every input of a LUT6 on an xc7k70t-2, the grade of X-Ray's kintex7
+# interconnect delays, 36 to 43 ps in the slow corner (53 ps on a -1), and up to 55 ps for a LUT5.
+KINTEX7_LUT_ARC = TimingValue(36, 43)
+KINTEX7_LUT5_ARC = TimingValue(36, 55)
+
+# The way out of a slice by a position's output mux ([A-D]OUTMUX, to AMUX..DMUX), in place of the SITE_NULL stub: X-Ray has
+# it per bel (slicel.sdf and slicem.sdf, INSTANCE <site>/AMUX), and Vivado gives the same figures, whatever the load: it
+# adds them to the load's own arc. A 6-LUT and a main flip-flop have a pin of their own, which costs nothing. X-Ray has no
+# timings/ for kintex7: Vivado's figures on an xc7k160t-2, the grade of its interconnect delays, are X-Ray's virtex7 ones.
+seen_output_mux_timings = set()
+def output_mux_source(letter, pin):
+    """X-Ray's name for what comes in by this pin of the output mux of position `letter`"""
+    i, l = "ABCD".index(letter), letter.lower()
+    return {"O6": f"{l}6lut", "O5": f"{l}5lut", f"{letter}5Q": f"{l}5ff", "F7": "f7amux" if letter == "A" else "f7bmux", "F8": "f8mux",
+            "XOR": f"carry4_o{i}", "CARRY4_XOR": f"carry4_o{i}", "CY": f"carry4_co{i}", "CARRY4_MUX": f"carry4_co{i}", "MC31": "a6lut"}.get(pin)
+
+@lru_cache(maxsize=None)
+def xray_output_muxes(timings_dir, site_type):
+    """(position, source) -> TimingValue of the output muxes of a SLICEL or SLICEM"""
+    sdf = parse_sdf.parse_sdf_file(path.join(timings_dir, f"{site_type.lower()}.sdf"))
+    delays = {}
+    for letter in "ABCD":
+        cell = sdf.cells.get(("ROUTING_BEL", f"{site_type}/{letter}MUX"))
+        for (src, _), e in (cell.interconnect.items() if cell else ()):
+            delays[(letter, src)] = TimingValue(*(int(round(ns * 1000)) for ns in (e.rising.minv, e.rising.maxv, e.falling.minv, e.falling.maxv)))
+    return delays
+
+def output_mux_timing(ch, site_type, bel_name, pin):
+    """The pip class of this input of an output mux, or None for another site pip or an input X-Ray does not have"""
+    is_output_mux = site_type in ("SLICEL", "SLICEM") and _re.fullmatch(r"[A-D]OUTMUX", bel_name)
+    if not is_output_mux:
+        return None
+    timings_dir = path.join(xraydb_root_for_bits.replace("kintex7", "virtex7"), "timings")
+    delay = xray_output_muxes(timings_dir, site_type).get((bel_name[0], output_mux_source(bel_name[0], pin)))
+    if delay is None:
+        return None
+    name = f"OUTPUT_MUX_d{delay.fast_min}_{delay.slow_max}"
+    if name not in seen_output_mux_timings:
+        ch.timing.set_pip_class("DEFAULT", name, delay=delay)
+        seen_output_mux_timings.add(name)
+    return name
+
+# --- measured timing calibration (--timing-cal) ------------------------------
+# A JSON written by a fit of nextpnr's own pip delays to silicon (synthgui runs/2026-11-09-npcal/calfit.py):
+#   classes: {class: {rise: f, fall: f}}  scale factor on nextpnr's delay for pips into that wire class
+#   per_use: {class: {rise: ps, fall: ps}} a fixed delay for pips into that class (FAN/BYP, which prjxray gives about 0 ps)
+#   lut_pin: {A1..A6: {rise: ps, fall: ps}} cost of a LUT stage entered on that physical pin, beyond its IMUX pip
+# Scaling a class's pip intrinsic delay, pip output resistance and node resistance by f scales Arch::getPipDelay's
+# (int_delay + RC) for that class by f, with no change to nextpnr itself. nextpnr times one value per pip (slow_max):
+# max takes the fall figure, min the rise figure. Without --timing-cal nothing below changes the chipdb.
+import re as _re
+TIMING_CAL = None
+LUT_CAL_BASE = 10  # ps left on the LUT cell arc; the rest of a stage's cost goes on the physical pin's permutation pip
+def cal_wire_class(dst):
+    """Same classes as runs/2026-11-09-npcal/npmodel.py wire_class: a pip's class is its destination wire's."""
+    for pat, c in [(r'(EE|WW|NN|SS|NE|NW|SE|SW|EL|ER|WL|WR|NL|NR|SL|SR)1BEG(_[NS])?\d', 'sgl'),
+                   (r'(EE|WW|NN|SS|NE|NW|SE|SW)2BEG\d', 'dbl'),
+                   (r'(EE|WW)4BEG\d', 'quad'),
+                   (r'(NN|SS|NE|NW|SE|SW)6BEG\d', 'hex'),
+                   (r'LVB(_L)?\d+', 'lvb'), (r'LV(_L)?\d+', 'lv'), (r'LH\d+', 'lh'),
+                   (r'(FAN_ALT|FAN_BOUNCE|GFAN)\d+', 'fan'), (r'(BYP_ALT|BYP_BOUNCE)\d+', 'byp')]:
+        if _re.fullmatch(pat, dst): return c
+    return None
+def cal_scale(c):
+    """(rise, fall) scale factors for class c, or None"""
+    if TIMING_CAL is None or c is None or c not in TIMING_CAL.get("classes", {}): return None
+    v = TIMING_CAL["classes"][c]; return (float(v["rise"]), float(v["fall"]))
+def cal_per_use(c):
+    if TIMING_CAL is None or c is None or c not in TIMING_CAL.get("per_use", {}): return None
+    v = TIMING_CAL["per_use"][c]; return (float(v["rise"]), float(v["fall"]))
+SITE_ZERO_SEEN = set()
+def site_pip_zero(bel_name, src_wire):
+    """--timing-cal "site_zero": true: slice-internal pips that Vivado times as a zero net delay cost 0 instead of the 20 ps
+    stub: COUTUSED (CARRY4 CO3 to the COUT pin, the carry chain's link to the next slice) and the flip-flop input muxes
+    ([A-D]FFMUX, [A-D]5FFMUX) when fed from inside the slice (LUT O5/O6, CARRY4 sum/carry, F7/F8), not from the AX-DX
+    bypass pin (that stub stays: the fit's BYP cost was measured with it)"""
+    if TIMING_CAL is None or not TIMING_CAL.get("site_zero"): return False
+    z = bel_name == "COUTUSED" or (_re.fullmatch(r'[A-D]5?FFMUX', bel_name) is not None
+                                   and _re.fullmatch(r'[A-D]X', src_wire) is None)
+    if z: SITE_ZERO_SEEN.add((bel_name, src_wire))
+    return z
+def cal_pair(section, pin, dflt):
+    """--timing-cal "setup" / "hold" {pin: [min, max]} (ps): a measured figure in place of a stub"""
+    v = TIMING_CAL.get(section, {}).get(pin) if TIMING_CAL is not None else None
+    return TimingValue(int(v[0]), int(v[1])) if v else dflt
+def cal_tv(lo, hi):
+    lo, hi = int(round(max(lo, 0))), int(round(max(hi, 0)))
+    return TimingValue(min(lo, hi), max(lo, hi))
+def cal_node_class(wires):
+    """class of a node for scaling its resistance: the class of the first of its wires that has one"""
+    if TIMING_CAL is None: return None
+    for w in wires:
+        c = cal_wire_class(w.name())
+        if cal_scale(c): return c
+    return None
+
 # --- prjxray bitstream-representation lookup -------------------------------
 # A tile-routing pip is only usable if the bitstream can express it, i.e. its
 # fasm feature "<TILETYPE>.<dst_wire>.<src_wire>" appears in either
@@ -145,6 +269,17 @@ def dealias_wire_name(wire):
     / ``RIOI_SING`` tiles), so the feature key the bitstream will actually
     carry is the stripped one and the classifier has to look that one up."""
     return wire.replace("_SING_", "_", 1)
+
+def cross_fabric_clock(wire):
+    """The name the base tile's bit database gives to the fabric clock of a
+    SING tile.
+
+    In a two-pad I/O tile the clock from the fabric crosses over: the OLOGIC
+    of pad 0 takes it from ``IOI_IMUX31_1`` or ``IOI_IMUX8_1``, and that of
+    pad 1 from ``..._0``.  A SING tile only has ``..._0`` and pad 0."""
+    if wire in ("IOI_IMUX31_0", "IOI_IMUX8_0"):
+        return wire[:-1] + "1"
+    return wire
 
 def tile_type_features(tile_type):
     """Set of fasm feature keys prjxray can express for this tile type.
@@ -201,6 +336,7 @@ def pip_has_bits(tile_type, dst_wire, src_wire):
         # top/bottom-of-column OLOGIC -- the "Failed to route ... OLOGIC ...
         # CLKDIVINV_OUT" abort on the LiteX Arty S7 demos.
         keys.append(f"{tile_type}.{dealias_wire_name(dst_wire)}.{dealias_wire_name(src_wire)}")
+        keys.append(f"{tile_type}.{dst_wire}.{cross_fabric_clock(src_wire)}")
     pip_has_a_feature = any(k in feats for k in keys)
     if pip_has_a_feature:
         bits_stats["known"] += 1
@@ -208,6 +344,27 @@ def pip_has_bits(tile_type, dst_wire, src_wire):
     bits_stats["nobits"] += 1
     nobits_by_tiletype[tile_type] = nobits_by_tiletype.get(tile_type, 0) + 1
     return False
+
+def add_pseudo_constants(ch: Chip, tt):
+    # pseudo ground bels
+    tt.create_wire(f"GND", "GND", const_value="GND")
+    tt.create_wire(f"VCC", "VCC", const_value="VCC")
+
+    gnd = tt.create_bel(f"PSEUDO_GND", f"PSEUDO_GND", z=0)
+    gnd.site = -1
+    gnd.extra_data = BelExtraData(name_in_site=ch.strs.id("PSEUDO_GND"))
+    gnd.flags |= BEL_FLAG_GLOBAL | BEL_FLAG_HIDDEN
+    tt.add_bel_pin(gnd, "Y", "GND", PinType.OUTPUT)
+
+    vcc = tt.create_bel(f"PSEUDO_VCC", f"PSEUDO_VCC", z=1)
+    vcc.site = -1
+    vcc.extra_data = BelExtraData(name_in_site=ch.strs.id("PSEUDO_VCC"))
+    vcc.flags |= BEL_FLAG_GLOBAL | BEL_FLAG_HIDDEN
+    tt.add_bel_pin(vcc, "Y", "VCC", PinType.OUTPUT)
+
+def make_pseudo_corner(ch: Chip):
+    # --window: the corner tile of the ring, with no device tile behind it
+    add_pseudo_constants(ch, ch.create_tile_type("NULL_CORNER"))
 
 def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
     tile_type = tile.tile_type()
@@ -219,26 +376,15 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
     for wire in tile.wires():
         nw = tt.create_wire(wire.name(), wire.intent())
         nw.flags = -1 # not a site wire
+        if timing_file:
+            # A wire that is a node alone is timed as one
+            nw.timing_idx = ch.timing.node_class_idx(timing_file.node_class([(tile.tile_type(), wire.name())]))
         if wire.is_gnd():
             nw.const_value = ch.strs.id("GND")
         if wire.is_vcc():
             nw.const_value = ch.strs.id("VCC")
     if tile_type == "NULL_CORNER":
-        # pseudo ground bels
-        tt.create_wire(f"GND", "GND", const_value="GND")
-        tt.create_wire(f"VCC", "VCC", const_value="VCC")
-
-        gnd = tt.create_bel(f"PSEUDO_GND", f"PSEUDO_GND", z=0)
-        gnd.site = -1
-        gnd.extra_data = BelExtraData(name_in_site=ch.strs.id("PSEUDO_GND"))
-        gnd.flags |= BEL_FLAG_GLOBAL
-        tt.add_bel_pin(gnd, "Y", "GND", PinType.OUTPUT)
-
-        vcc = tt.create_bel(f"PSEUDO_VCC", f"PSEUDO_VCC", z=1)
-        vcc.site = -1
-        vcc.extra_data = BelExtraData(name_in_site=ch.strs.id("PSEUDO_VCC"))
-        vcc.flags |= BEL_FLAG_GLOBAL
-        tt.add_bel_pin(vcc, "Y", "VCC", PinType.OUTPUT)
+        add_pseudo_constants(ch, tt)
     def add_pip(src_wire, dst_wire, pip_class=PipClass.TILE_ROUTING, timing="",
         site_key=-1, bel_name="", pip_config=0):
         np = tt.create_pip(src_wire, dst_wire, timing)
@@ -254,12 +400,14 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             nw.flags = sw.site.primary.index
         return canon_name
 
-    def add_site_io_pip(pin):
+    def add_site_io_pip(pin, site_timing):
         pn = pin.name()
         s = pin.site
         site_key = (s.index << 8)
         if pin.tile_wire() is None:
             return None
+        # X-Ray's site pin delays, unless --timing or --timing-cal times the site
+        site_pins_timed = site_timing is None and TIMING_CAL is None
         # TODO: timing class
         if pin.dir() in ("OUTPUT", "BIDIR"):
             if s.primary.site_type() == "IPAD" and pn == "O":
@@ -270,7 +418,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             #     #    pip_type=NextpnrPipType.CONST_DRIVER)
             #     pass
             add_pip(lookup_site_wire(pin.site_wire()), pin.tile_wire().name(),
-                pip_class=PipClass.SITE_EXIT, timing="SITE_NULL")
+                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else
+                    (site_pin_timing(ch, [pin]) if site_pins_timed else "SITE_NULL"))
         else:
             if s.site_type() in ("SLICEL", "SLICEM"):
                 # Add permuation pseudo-pips for LUT inputs
@@ -283,11 +432,14 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                         pip_config = ("ABCDEFGH".index(swn[0]) << 8) | ((j - 1) << 4) | (i - 1)
                         if s.rel_xy()[0] == 1:
                             pip_config |= (4 << 8)
+                        # physical pin j: with --timing-cal its measured stage cost (LUTPIN<j>), else the stub
                         add_pip(s.pin(f"{swn[0]}{j}").tile_wire().name(), lookup_site_wire(pin.site_wire()),
                             pip_class=PipClass.LUT_PERMUTATION,
                             pip_config=pip_config,
                             site_key=(s.index << 8),
-                            timing="SITE_NULL"
+                            timing=site_timing.entrance(f"{swn[0]}{j}") if site_timing else
+                                (site_pin_timing(ch, [s.pin(f"{swn[0]}{j}")]) if site_pins_timed else
+                                (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
                     # Add LUT route-through pseudo-pip
                     rt_config = ("ABCDEFGH".index(swn[0]) << 8)
@@ -298,13 +450,17 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                             pip_class=PipClass.LUT_ROUTETHRU,
                             pip_config=rt_config,
                             site_key=(s.index << 8),
-                            timing="SITE_NULL"
+                            # with --timing-cal a route-through on physical pin i costs a stage on that pin (LUTRT<i>)
+                            timing=site_timing.route_through(swn[0], i) if site_timing else
+                                (site_pin_timing(ch, [pin, s.pin(f"{swn[0]}")], lut_stub_arc(ch)) if site_pins_timed else
+                                (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
 
                     return
 
             add_pip(pin.tile_wire().name(), lookup_site_wire(pin.site_wire()),
-                pip_class=PipClass.SITE_ENTRANCE, timing="SITE_NULL")
+                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else
+                    (site_pin_timing(ch, [pin]) if site_pins_timed else "SITE_NULL"))
 
     # TODO: ground/vcc
     tile_wire_count = len(tt.wires)
@@ -324,6 +480,7 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             if variant in ("FIFO36E1", ): #unsupported atm
                 continue
             sv = site.variant(variant)
+            site_timing = timing_file.site(sv) if timing_file else None
             variant_key = (site.index << 8) | (variant_idx & 0xFF)
             # Import site bels
             for bel in sv.bels():
@@ -359,6 +516,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                 if bel.bel_class() == "RBEL": nb.flags |= 2
                 if filters.is_global_bel(bel):
                     nb.flags |= BEL_FLAG_GLOBAL
+                if bel.bel_type() == "PAD":
+                    nb.flags |= BEL_FLAG_PKGPIN
                 # TODO: extra data (site etc)
                 for pin in bel.pins():
                     tt.add_bel_pin(nb, pin.name, lookup_site_wire(pin.site_wire()), lookup_port_type(pin.dir()))
@@ -366,7 +525,7 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             for pin in sv.pins():
                 pin_key = (pin.name(), pin.site_wire().name())
                 if pin_key not in seen_pins:
-                    add_site_io_pip(pin)
+                    add_site_io_pip(pin, site_timing)
                     seen_pins.add(pin_key)
             # Import site pips
             for site_pip in sv.pips():
@@ -390,37 +549,66 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                 if pip_key in seen_pips:
                     continue
                 seen_pips.add(pip_key)
+                # X-Ray's delay of the output muxes, unless --timing or --timing-cal times the site
+                output_mux = output_mux_timing(ch, sv.site_type(), bel_name, bel_pin) if site_timing is None and TIMING_CAL is None else None
                 add_pip(lookup_site_wire(site_pip.src_wire()),
                     lookup_site_wire(site_pip.dst_wire()),
                     pip_class=PipClass.SITE_INTERNAL,
                     site_key=variant_key,
                     bel_name=bel_name,
                     pip_config=ch.strs.id(bel_pin).index,
-                    timing="SITE_NULL"
+                    timing=site_timing.internal(site_pip.src_wire().name(), site_pip.dst_wire().name()) if site_timing
+                        else output_mux or ("SITE_ZERO" if site_pip_zero(bel_name, site_pip.src_wire().name()) else "SITE_NULL")
                 )
     # Import tile pips
     for pip in tile.pips():
         if not filters.include_pip(tile.tile_type(), pip):
             continue
-        tcls = timing_pip_classs(pip)
-        if tcls not in seen_pip_timings:
-            ch.timing.set_pip_class(f"DEFAULT", tcls,
-                delay=TimingValue(int(pip.min_delay()*1000), int(pip.max_delay()*1000)), # ps
-                in_cap=TimingValue(int(pip.capacitance()*1000)), # fF
-                out_res=TimingValue(int(pip.resistance())), # mohm
-                is_buffered=pip.is_buffered())
-            seen_pip_timings.add(tcls)
+        src, dst = pip.src_wire().name(), pip.dst_wire().name()
+        if timing_file:
+            # A pip the directory has no delay for keeps X-Ray's own
+            xray = [int(pip.min_delay()*1000), int(pip.max_delay()*1000)] * 2
+            forward = timing_file.tile_pip(tile.tile_type(), src, dst, xray)
+            backward = timing_file.tile_pip(tile.tile_type(), dst, src, xray) if pip.is_bidi() else forward
+        else:
+            def pip_timing_class(to_wire):
+                # with --timing-cal, a pip's class is that of the wire it drives: a bidirectional pip's two
+                # directions are priced each by its own destination
+                tcls = timing_pip_classs(pip)
+                ccls = cal_wire_class(to_wire) if TIMING_CAL is not None else None
+                sc, pu = cal_scale(ccls), cal_per_use(ccls)
+                if sc or pu: tcls = f"{tcls}_cal{ccls}"
+                if tcls not in seen_pip_timings:
+                    delay = TimingValue(int(pip.min_delay()*1000), int(pip.max_delay()*1000)) # ps
+                    out_res = TimingValue(int(pip.resistance())) # ohms
+                    if sc:
+                        delay = cal_tv(pip.min_delay()*1000*sc[0], pip.max_delay()*1000*sc[1])
+                        out_res = TimingValue(int(pip.resistance()*sc[1]))
+                    elif pu:
+                        delay = cal_tv(pu[0], pu[1])
+                    ch.timing.set_pip_class(f"DEFAULT", tcls,
+                        delay=delay,
+                        in_cap=TimingValue(int(pip.capacitance()*1000)), # aF
+                        out_res=out_res,
+                        is_buffered=pip.is_buffered())
+                    seen_pip_timings.add(tcls)
+                return tcls
+            forward = pip_timing_class(dst)
+            backward = pip_timing_class(src) if pip.is_bidi() else forward
         rt = PIP_CFG_ROUTETHRU if pip.is_route_thru() else 0
-        # Route-thru pips are not tile config bits at all (they borrow a site
-        # bel), so the segbits/ppips test does not apply to them.
-        fwd_nb = 0 if rt else (
-            0 if pip_has_bits(tile_type, pip.dst_wire().name(), pip.src_wire().name()) else PIP_CFG_NO_BITS)
-        add_pip(pip.src_wire().name(), pip.dst_wire().name(), pip_class=PipClass.TILE_ROUTING, timing=tcls,
+        # A route-thru pip borrows a site bel, and the FASM writer configures
+        # it from its own table (fasm.cc, xlnx_build_pseudo_pip_config).  One
+        # that is in neither that table nor the database comes out as a plain
+        # pip feature that fasm2frames refuses (the IDELAY's IDATAIN to
+        # DATAOUT, the OLOGIC's D1 and OQ to OFB), so a route-thru takes the
+        # segbits/ppips test like any other pip: is_pip_unavail keeps the
+        # flagged ones the table knows and rejects the rest.
+        fwd_nb = 0 if pip_has_bits(tile_type, dst, src) else PIP_CFG_NO_BITS
+        add_pip(src, dst, pip_class=PipClass.TILE_ROUTING, timing=forward,
             pip_config=rt | fwd_nb)
         if pip.is_bidi():
-            rev_nb = 0 if rt else (
-                0 if pip_has_bits(tile_type, pip.src_wire().name(), pip.dst_wire().name()) else PIP_CFG_NO_BITS)
-            add_pip(pip.dst_wire().name(), pip.src_wire().name(), pip_class=PipClass.TILE_ROUTING, timing=tcls,
+            rev_nb = 0 if pip_has_bits(tile_type, src, dst) else PIP_CFG_NO_BITS
+            add_pip(dst, src, pip_class=PipClass.TILE_ROUTING, timing=backward,
                 pip_config=rt | rev_nb)
 
 def import_sdf_timings(variant, sdfcell):
@@ -431,81 +619,200 @@ def import_sdf_timings(variant, sdfcell):
                 TimingValue(int(min(entry.rising.minv, entry.falling.minv)*1000),
                     int(max(entry.rising.maxv, entry.falling.maxv)*1000)))
 
-def import_bram_timings(timing, sdf):
-    def import_bus_sethold(cell, port, width, clock, entry):
+def import_bram_timings(timing, sdf, device):
+    # Block RAM input hold figures read off Vivado's own paths, in place of the
+    # SDF's generic (and much wider) device-level hold envelope, whose maximum
+    # (about 0.67 ns for the data inputs) the hold check would otherwise use.
+    #  - virtex7: Vivado's probed paths on the VC707 (xc7vx485t-2).
+    #  - kintex7 and artix7: Vivado 2020.1's Hold_ramb36e1_* library value,
+    #    the worst over its corners and over every pin of the group, for
+    #    flip-flops into each input of a true-dual-port RAMB36E1 routed on an
+    #    xc7k160t-1 and an xc7a50t-1; the two parts gave the same maxima.
+    #  - zynq7: the same table. A Zynq's fabric is artix7 (z010 to z020) or
+    #    kintex7 (z030 and up), and those two agree.
+    # Spartan-7 keeps the envelope until it is measured.
+    hold_tables = {
+        "virtex7": {
+            "DIADI": 255, "DIPADIP": 255, "DIBDI": 296, "DIPBDIP": 296,
+            "ADDRARDADDR": 183, "ADDRBWRADDR": 183,
+            "ENARDEN": 96, "ENBWREN": 96,
+            "WEA": 46, "WEBWE": 46,
+        },
+        "kintex7/artix7": {
+            "DIADI": 296, "DIPADIP": 296, "DIBDI": 296, "DIPBDIP": 296,
+            "ADDRARDADDR": 183, "ADDRBWRADDR": 183,
+            "ENARDEN": 96, "ENBWREN": 96,
+            "WEA": 89, "WEBWE": 89,
+        },
+    }
+    if device.startswith("xc7v"):
+        table = hold_tables["virtex7"]
+    elif device.startswith(("xc7k", "xc7a", "xc7z")):
+        table = hold_tables["kintex7/artix7"]
+    else:
+        table = {}
+    def vivado_hold_ps(port):
+        # bram36's control-bus ports carry a trailing L/U (18K-half) suffix
+        if port not in table and port[-1:] in ("L", "U") and port[:-1] in table:
+            port = port[:-1]
+        return table.get(port)
+
+    # --timing-cal "bram": {"setup"|"hold": {key: [min, max]}, "clk_q": {"DO": [min, max]}} (ps) replaces the figures above
+    # pin by pin: keys ADDR, WE, EN, RST, DI_WF / DI_RF / DI_NC (data in, by WRITE_MODE), DO (clock to out, no output register)
+    bcal = TIMING_CAL.get("bram", {}) if TIMING_CAL is not None else {}
+    def bram_key(port):
+        p = port[:-1] if port[-1:] in ("L", "U") else port
+        for pre, k in (("ADDR", "ADDR"), ("WE", "WE"), ("EN", "EN"), ("RSTRAM", "RST")):
+            if p.startswith(pre): return k
+        return None
+    def bram_tv(kind, key, dflt):
+        v = bcal.get(kind, {}).get(key) if key else None
+        return TimingValue(int(v[0]), int(v[1])) if v else dflt
+
+    def import_bus_sethold(cell, port, width, clock, entry, key=None):
+        key = key or bram_key(port)
+        override = vivado_hold_ps(port)
+        hold = TimingValue(override) if override is not None else TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000))
+        hold = bram_tv("hold", key, hold)
+        setup = bram_tv("setup", key, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)))
         for i in range(width):
-            cell.add_setup_hold(clock, f"{port}{i}", ClockEdge.RISING, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)),
-                TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000)))
+            cell.add_setup_hold(clock, f"{port}{i}", ClockEdge.RISING, setup, hold)
 
     def import_bus_clkq(cell, port, width, clock, entry):
-        for i in range(width):
-            cell.add_clock_out(clock, f"{port}{i}", ClockEdge.RISING, TimingValue(int(min(entry.rising.minv, entry.falling.minv)*1000),
+        tv = bram_tv("clk_q", "DO", TimingValue(int(min(entry.rising.minv, entry.falling.minv)*1000),
                 int(max(entry.rising.maxv, entry.falling.maxv)*1000)))
+        for i in range(width):
+            cell.add_clock_out(clock, f"{port}{i}", ClockEdge.RISING, tv)
 
 
     def import_pin_sethold(cell, port, clock, entry):
-        cell.add_setup_hold(clock, f"{port}", ClockEdge.RISING, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000)),
-                TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000)))
+        override = vivado_hold_ps(port)
+        hold = TimingValue(override) if override is not None else TimingValue(int(entry.hold.minv*1000), int(entry.hold.maxv*1000))
+        key = bram_key(port)
+        cell.add_setup_hold(clock, f"{port}", ClockEdge.RISING,
+                bram_tv("setup", key, TimingValue(int(entry.setup.minv*1000), int(entry.setup.maxv*1000))), bram_tv("hold", key, hold))
 
-    for wsdp, rsdp in ((False, False), (False, True), (True, False), (True, True)):
-        bram18 = timing.add_cell_variant("DEFAULT", f"RAMB18E1_RAMB18E1_{'WSDP' if wsdp else 'WTDP'}_{'RSDP' if rsdp else 'RTDP'}")
+    # The data-in setup and hold depend on the port's WRITE_MODE: the SDF has
+    # one cell per RAM_MODE and WRITE_MODE (NC = NO_CHANGE, RF = READ_FIRST,
+    # WF = WRITE_FIRST), and READ_FIRST's setup and hold are shorter. DIADI and
+    # DIPADIP take WRITE_MODE_A's entry, DIBDI and DIPBDIP WRITE_MODE_B's, so
+    # each variant name ends in both modes; the uarch picks it per cell.
+    def import_data_in_sethold(cell, di_width, dip_width, wsdp, mode_a, mode_b, clk_sfx=""):
+        # In SDP both halves of the data in are written by the port B clock. clk_sfx: see the RAMB36 note below.
+        clock_a = ("CLKBWRCLK" if wsdp else "CLKARDCLK") + clk_sfx
+        ram_mode = "RAMB18SDP" if wsdp else "RAMB18TDP"
+        for port, mode in (("A", mode_a), ("B", mode_b)):
+            sdfcell = sdf.cells[(f"RAMBFIFO36E1RAM_MODE_{ram_mode}_U_WRITE_MODE_U_{mode}_EN_ECC_READ_FALSE_EN_ECC_WRITE_FALSE", "RAMBFIFO36E1")]
+            for entry in sdfcell.entries:
+                if isinstance(entry, parse_sdf.SetupHoldCheck):
+                    if port == "A" and entry.pin == "DIADIU": import_bus_sethold(cell, "DIADI", di_width, clock_a, entry, key="DI_" + mode)
+                    if port == "A" and entry.pin == "DIPADIPU": import_bus_sethold(cell, "DIPADIP", dip_width, clock_a, entry, key="DI_" + mode)
+                    if port == "B" and entry.pin == "DIBDIU": import_bus_sethold(cell, "DIBDI", di_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
+                    if port == "B" and entry.pin == "DIPBDIPU": import_bus_sethold(cell, "DIPBDIP", dip_width, "CLKBWRCLK" + clk_sfx, entry, key="DI_" + mode)
 
-        for entry in sdf.cells[("RAMBFIFO36E1", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.SetupHoldCheck):
-                if entry.pin == "ADDRAU": import_bus_sethold(bram18, "ADDRARDADDR", 14, "CLKARDCLK", entry)
-                if entry.pin == "ADDRBU": import_bus_sethold(bram18, "ADDRBWRADDR", 14, "CLKBWRCLK", entry)
-                if entry.pin == "WEAU": import_bus_sethold(bram18, "WEA", 4, "CLKARDCLK", entry)
-                if entry.pin == "WEBU": import_bus_sethold(bram18, "WEBWE", 8, "CLKBWRCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1_ISFIFO_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.SetupHoldCheck):
-                if entry.pin == "ENARDENU": import_pin_sethold(bram18, "ENARDEN", "CLKARDCLK", entry)
-                if entry.pin == "ENBWRENU": import_pin_sethold(bram18, "ENBWREN", "CLKBWRCLK", entry)
-                if entry.pin == "RSTRAMAU": import_pin_sethold(bram18, "RSTRAMARSTRAM", "CLKARDCLK", entry)
-                if entry.pin == "RSTRAMBU": import_pin_sethold(bram18, "RSTRAMB", "CLKBWRCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_RAMB18TDP_U_WRITE_MODE_U_NC_EN_ECC_READ_FALSE_EN_ECC_WRITE_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.SetupHoldCheck):
-                if entry.pin == "DIADIU": import_bus_sethold(bram18, "DIADI", 16, "CLKBWRCLK" if wsdp else "CLKARDCLK", entry)
-                if entry.pin == "DIBDIU": import_bus_sethold(bram18, "DIBDI", 16, "CLKBWRCLK", entry)
-                if entry.pin == "DIPADIPU": import_bus_sethold(bram18, "DIPADIP", 2, "CLKBWRCLK" if wsdp else "CLKARDCLK", entry)
-                if entry.pin == "DIPBDIPU": import_bus_sethold(bram18, "DIPBDIP", 2, "CLKBWRCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_U_RAMB18SDP_U_DOA_REG_U_0_EN_ECC_READ_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.IOPath):
-                if entry.to_pin == "DOADOU": import_bus_clkq(bram18, "DOADO", 16, "CLKARDCLK", entry)
-                if entry.to_pin == "DOPADOPU": import_bus_clkq(bram18, "DOPADOP", 2, "CLKARDCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_U_RAMB18TDP_U_DOB_REG_U_0_EN_ECC_READ_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.IOPath):
-                if entry.to_pin == "DOBDOU": import_bus_clkq(bram18, "DOBDO", 16, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
-                if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram18, "DOPBDOP", 2, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
+    # The clock to output of a data output depends on that port's own output register (DOA_REG, DOB_REG) and on nothing
+    # else: Vivado gives the same two figures for RAMB18E1 and RAMB36E1, in TDP and in SDP, with every width and
+    # WRITE_MODE. The unregistered variant keeps its name, so a chipdb without the others still works. --timing-cal
+    # only has figures without the output register.
+    def do_cell(port, reg):
+        ram_mode = "RAMB18SDP" if port == "A" else "RAMB18TDP"
+        return sdf.cells[(f"RAMBFIFO36E1RAM_MODE_U_{ram_mode}_U_DO{port}_REG_U_{reg}_EN_ECC_READ_FALSE", "RAMBFIFO36E1")]
 
-        bram36 = timing.add_cell_variant("DEFAULT", f"RAMB36E1_RAMB36E1_{'WSDP' if wsdp else 'WTDP'}_{'RSDP' if rsdp else 'RTDP'}")
+    output_registers = ((0, 0), (1, 0), (0, 1), (1, 1)) if TIMING_CAL is None else ((0, 0),)
+    write_modes = ("NC", "RF", "WF")
+    for wsdp, rsdp, mode_a, mode_b in itertools.product((False, True), (False, True), write_modes, write_modes):
+        variant = f"{'WSDP' if wsdp else 'WTDP'}_{'RSDP' if rsdp else 'RTDP'}_{mode_a}_{mode_b}"
+        for doa, dob in output_registers:
+            registers = ("_DOA1" if doa else "") + ("_DOB1" if dob else "")
+            bram18 = timing.add_cell_variant("DEFAULT", f"RAMB18E1_RAMB18E1_{variant}{registers}")
 
-        for u in ('L', 'U'):
             for entry in sdf.cells[("RAMBFIFO36E1", "RAMBFIFO36E1")].entries:
                 if isinstance(entry, parse_sdf.SetupHoldCheck):
-                    if entry.pin == "ADDRAU": import_bus_sethold(bram36, f"ADDRARDADDR{u}", 15 if u == 'L' else 14, "CLKARDCLK", entry)
-                    if entry.pin == "ADDRBU": import_bus_sethold(bram36, f"ADDRBWRADDR{u}", 15 if u == 'L' else 14, "CLKBWRCLK", entry)
-                    if entry.pin == "WEAU": import_bus_sethold(bram36, f"WEA{u}", 4, f"CLKARDCLK{u}", entry)
-                    if entry.pin == "WEBU": import_bus_sethold(bram36, f"WEBWE{u}", 8, f"CLKBWRCLK{u}", entry)
+                    if entry.pin == "ADDRAU": import_bus_sethold(bram18, "ADDRARDADDR", 14, "CLKARDCLK", entry)
+                    if entry.pin == "ADDRBU": import_bus_sethold(bram18, "ADDRBWRADDR", 14, "CLKBWRCLK", entry)
+                    if entry.pin == "WEAU": import_bus_sethold(bram18, "WEA", 4, "CLKARDCLK", entry)
+                    if entry.pin == "WEBU": import_bus_sethold(bram18, "WEBWE", 8, "CLKBWRCLK", entry)
             for entry in sdf.cells[("RAMBFIFO36E1_ISFIFO_FALSE", "RAMBFIFO36E1")].entries:
                 if isinstance(entry, parse_sdf.SetupHoldCheck):
-                    if entry.pin == "ENARDENU": import_pin_sethold(bram36, f"ENARDEN{u}", f"CLKARDCLK{u}", entry)
-                    if entry.pin == "ENBWRENU": import_pin_sethold(bram36, f"ENBWREN{u}", f"CLKBWRCLK{u}", entry)
-                    if entry.pin == "RSTRAMAU": import_pin_sethold(bram36, f"RSTRAMARSTRAM{u}", f"CLKARDCLK{u}", entry)
-                    if entry.pin == "RSTRAMBU": import_pin_sethold(bram36, f"RSTRAMB{u}", f"CLKBWRCLK{u}", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_RAMB18TDP_U_WRITE_MODE_U_NC_EN_ECC_READ_FALSE_EN_ECC_WRITE_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.SetupHoldCheck):
-                if entry.pin == "DIADIU": import_bus_sethold(bram36, "DIADI", 32, "CLKBWRCLK" if wsdp else "CLKARDCLK", entry)
-                if entry.pin == "DIBDIU": import_bus_sethold(bram36, "DIBDI", 32, "CLKBWRCLK", entry)
-                if entry.pin == "DIPADIPU": import_bus_sethold(bram36, "DIPADIP", 4, "CLKBWRCLK" if wsdp else "CLKARDCLK", entry)
-                if entry.pin == "DIPBDIPU": import_bus_sethold(bram36, "DIPBDIP", 4, "CLKBWRCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_U_RAMB18SDP_U_DOA_REG_U_0_EN_ECC_READ_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.IOPath):
-                if entry.to_pin == "DOADOU": import_bus_clkq(bram36, "DOADO", 32, "CLKARDCLK", entry)
-                if entry.to_pin == "DOPADOPU": import_bus_clkq(bram36, "DOPADOP", 4, "CLKARDCLK", entry)
-        for entry in sdf.cells[("RAMBFIFO36E1RAM_MODE_U_RAMB18TDP_U_DOB_REG_U_0_EN_ECC_READ_FALSE", "RAMBFIFO36E1")].entries:
-            if isinstance(entry, parse_sdf.IOPath):
-                if entry.to_pin == "DOBDOU": import_bus_clkq(bram36, "DOBDO", 32, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
-                if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram36, "DOPBDOP", 4, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
+                    if entry.pin == "ENARDENU": import_pin_sethold(bram18, "ENARDEN", "CLKARDCLK", entry)
+                    if entry.pin == "ENBWRENU": import_pin_sethold(bram18, "ENBWREN", "CLKBWRCLK", entry)
+                    if entry.pin == "RSTRAMAU": import_pin_sethold(bram18, "RSTRAMARSTRAM", "CLKARDCLK", entry)
+                    if entry.pin == "RSTRAMBU": import_pin_sethold(bram18, "RSTRAMB", "CLKBWRCLK", entry)
+            import_data_in_sethold(bram18, 16, 2, wsdp, mode_a, mode_b)
+            for entry in do_cell("A", doa).entries:
+                if isinstance(entry, parse_sdf.IOPath):
+                    if entry.to_pin == "DOADOU": import_bus_clkq(bram18, "DOADO", 16, "CLKARDCLK", entry)
+                    if entry.to_pin == "DOPADOPU": import_bus_clkq(bram18, "DOPADOP", 2, "CLKARDCLK", entry)
+            for entry in do_cell("B", dob).entries:
+                if isinstance(entry, parse_sdf.IOPath):
+                    if entry.to_pin == "DOBDOU": import_bus_clkq(bram18, "DOBDO", 16, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
+                    if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram18, "DOPBDOP", 2, "CLKARDCLK" if rsdp else "CLKBWRCLK", entry)
+
+            bram36 = timing.add_cell_variant("DEFAULT", f"RAMB36E1_RAMB36E1_{variant}{registers}")
+            # The packed RAMB36 has no CLKARDCLK or CLKBWRCLK port, only the L and U halves (CLKARDCLKL/U, CLKBWRCLKL/U),
+            # which the packer connects to the same clock net. An arc that names the unsuffixed clock is dropped by the
+            # timing analyser without a word, which left every RAMB36 read (clock-to-out of DO*) and its address and
+            # data-in setup untimed. The full-width buses take the L clock; WE, EN and RSTRAM take their own half's.
+            # Both halves have ADDR bits 0..14. Only the cascade bit 15 is L-only.
+
+            for u in ('L', 'U'):
+                for entry in sdf.cells[("RAMBFIFO36E1", "RAMBFIFO36E1")].entries:
+                    if isinstance(entry, parse_sdf.SetupHoldCheck):
+                        if entry.pin == "ADDRAU": import_bus_sethold(bram36, f"ADDRARDADDR{u}", 15, f"CLKARDCLK{u}", entry)
+                        if entry.pin == "ADDRBU": import_bus_sethold(bram36, f"ADDRBWRADDR{u}", 15, f"CLKBWRCLK{u}", entry)
+                        if entry.pin == "WEAU": import_bus_sethold(bram36, f"WEA{u}", 4, f"CLKARDCLK{u}", entry)
+                        if entry.pin == "WEBU": import_bus_sethold(bram36, f"WEBWE{u}", 8, f"CLKBWRCLK{u}", entry)
+                for entry in sdf.cells[("RAMBFIFO36E1_ISFIFO_FALSE", "RAMBFIFO36E1")].entries:
+                    if isinstance(entry, parse_sdf.SetupHoldCheck):
+                        if entry.pin == "ENARDENU": import_pin_sethold(bram36, f"ENARDEN{u}", f"CLKARDCLK{u}", entry)
+                        if entry.pin == "ENBWRENU": import_pin_sethold(bram36, f"ENBWREN{u}", f"CLKBWRCLK{u}", entry)
+                        if entry.pin == "RSTRAMAU": import_pin_sethold(bram36, f"RSTRAMARSTRAM{u}", f"CLKARDCLK{u}", entry)
+                        if entry.pin == "RSTRAMBU": import_pin_sethold(bram36, f"RSTRAMB{u}", f"CLKBWRCLK{u}", entry)
+            import_data_in_sethold(bram36, 32, 4, wsdp, mode_a, mode_b, clk_sfx="L")
+            for entry in do_cell("A", doa).entries:
+                if isinstance(entry, parse_sdf.IOPath):
+                    if entry.to_pin == "DOADOU": import_bus_clkq(bram36, "DOADO", 32, "CLKARDCLKL", entry)
+                    if entry.to_pin == "DOPADOPU": import_bus_clkq(bram36, "DOPADOP", 4, "CLKARDCLKL", entry)
+            for entry in do_cell("B", dob).entries:
+                if isinstance(entry, parse_sdf.IOPath):
+                    if entry.to_pin == "DOBDOU": import_bus_clkq(bram36, "DOBDO", 32, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
+                    if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram36, "DOPBDOP", 4, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
+
+def add_speed_grades(ch, family, die):
+    """X-Ray's delays are those of one speed grade per family, the grade of the part its fuzzers ran on. On another
+    grade Vivado times the same route by a nearly constant factor (speed-grades.json: per family, X-Ray's grade and
+    the factor of every other grade measured). Each grade in that file gets its own tables in the chipdb, DEFAULT's
+    with every delay and resistance scaled; the part's suffix picks them (XilinxImpl::init), and a grade without a
+    row keeps DEFAULT, as before. A die of another fabric than the one the family's delays were measured on has
+    its own factors ("dies": the xc7z030 and up are kintex7 fabric, and zynq7's delays are an xc7z010's)."""
+    import json
+    with open(path.join(path.dirname(__file__), "speed-grades.json")) as f:
+        of_family = json.load(f).get(family, {})
+    grades = of_family.get("dies", {}).get(die, of_family).get("grades", {})
+    default = ch.timing.get_speed_grade("DEFAULT")
+    def scaled(v, k):
+        tv = TimingValue()
+        tv.fast_min, tv.fast_max = int(round(v.fast_min * k)), int(round(v.fast_max * k))
+        tv.slow_min, tv.slow_max = int(round(v.slow_min * k)), int(round(v.slow_max * k))
+        return tv
+    for grade, k in sorted(grades.items()):
+        sg = SpeedGrade(name=ch.strs.id(grade))
+        # delay = own delay + R*C: scaling the resistances scales every RC term with the grade
+        sg.pip_classes = [PipTiming(int_delay=scaled(p.int_delay, k), in_cap=p.in_cap, out_res=scaled(p.out_res, k), flags=p.flags)
+                          for p in default.pip_classes]
+        sg.node_classes = [NodeTiming(res=scaled(n.res, k), cap=n.cap, delay=scaled(n.delay, k)) for n in default.node_classes]
+        # the cell arcs as well: Vivado's own change with the grade by about the same factor (speed-grades.json, note)
+        for ct in default.cell_types:
+            cell = CellTiming.__new__(CellTiming)
+            cell.strs, cell.type_variant, cell.pin_data = ct.strs, ct.type_variant, {}
+            for name, pin in ct.pin_data.items():
+                cell.pin_data[name] = CellPinTiming(pin=pin.pin, flags=pin.flags,
+                    comb_arcs=[CellPinCombArc(from_pin=a.from_pin, delay=scaled(a.delay, k)) for a in pin.comb_arcs],
+                    reg_arcs=[CellPinRegArc(clock=a.clock, edge=a.edge, setup=scaled(a.setup, k), hold=scaled(a.hold, k),
+                                            clk_q=scaled(a.clk_q, k)) for a in pin.reg_arcs])
+            sg.cell_types.append(cell)
+        ch.timing.speed_grade_idx[grade] = len(ch.timing.speed_grades)
+        ch.timing.speed_grades.append(sg)
 
 def main():
     xlbase = path.join(path.dirname(path.realpath(__file__)), "..")
@@ -516,7 +823,25 @@ def main():
     parser.add_argument("--device", help="name of device to export", type=str, required=True)
     parser.add_argument("--constids", help="name of nextpnr constids file to read", type=str, default=path.join(xlbase, "constids.inc"))
     parser.add_argument("--bba", help="bba file to write", type=str, required=True)
+    parser.add_argument("--timing", help="timing directory: delays for every speed grade (see xilinx_timing.py)", type=str)
+    parser.add_argument("--window", help="x0,y0,x1,y1 (tile grid, inclusive): write a chipdb of that window of the "
+                        "device only, ringed by border tiles that carry a PARTPIN_IN and a PARTPIN_OUT bel on every "
+                        "node crossing the window's edge (a window build's interface to the static design around it)",
+                        type=str)
+    parser.add_argument("--window-map", help="with --window: JSON of the boundary nodes, their wires and bels", type=str)
+    parser.add_argument("--timing-cal", help="JSON of measured timing: per wire class scale factors and per-use delays, "
+                        "per physical LUT pin stage costs (see TIMING_CAL above)", type=str)
     args = parser.parse_args()
+    # --timing-cal corrects X-Ray's delays; a --timing directory replaces them
+    if args.timing and args.timing_cal:
+        parser.error("--timing-cal applies to X-Ray's delays, not to a --timing directory: give one or the other")
+    global TIMING_CAL
+    if args.timing_cal:
+        import json
+        with open(args.timing_cal) as f:
+            TIMING_CAL = json.load(f)
+        print(f"--timing-cal {args.timing_cal}: classes {sorted(TIMING_CAL.get('classes', {}))}, "
+              f"per use {sorted(TIMING_CAL.get('per_use', {}))}, lut pins {'lut_pin' in TIMING_CAL}", file=sys.stderr)
 
     # Init database paths
     metadata_root = args.metadata
@@ -533,17 +858,45 @@ def main():
     if "xc7v" in args.device:
         metadata_root = metadata_root.replace("artix7", "virtex7")
         xraydb_root = xraydb_root.replace("artix7", "virtex7")
+    is_virtex7 = "xc7v" in args.device
     # segbits_*.db / ppips_*.db live alongside the tile_type_*.json we import
     global xraydb_root_for_bits
     xraydb_root_for_bits = xraydb_root
     # Load prjxray device data
     d = xilinx_device.import_device(args.device, xraydb_root, metadata_root)
+    # --window: the chip is the window plus a one-tile ring of border tiles;
+    # grid (0, 0) is the pseudo-constant corner as on a whole device, and
+    # every real tile keeps its own name (TileExtraData) for the fasm.
+    win = None
+    if args.window:
+        wx0, wy0, wx1, wy1 = (int(v) for v in args.window.split(","))
+        assert 0 <= wx0 <= wx1 < d.width and 0 <= wy0 <= wy1 < d.height, "--window is off the tile grid"
+        win = (wx0, wy0, wx1, wy1)
+        chip_w, chip_h = wx1 - wx0 + 3, wy1 - wy0 + 3
+        def inside(tile): return wx0 <= tile.x <= wx1 and wy0 <= tile.y <= wy1
+        def gx(x): return x - wx0 + 1
+        def gy(y): return y - wy0 + 1
+    else:
+        chip_w, chip_h = d.width, d.height
+        def inside(tile): return True
+        def gx(x): return x
+        def gy(y): return y
     # Init constant ids
-    ch = Chip("xilinx", args.device, d.width, d.height)
+    ch = Chip("xilinx", args.device, chip_w, chip_h)
     ch.strs.read_constids(path.join(path.dirname(__file__), args.constids))
-    ch.set_speed_grades(["DEFAULT", ]) # TODO: figure out how speed grades are supposed to work in prjxray
+    global timing_file
+    if args.timing:
+        timing_file = TimingDir(args.timing, ch.timing)
+    else:
+        ch.set_speed_grades(["DEFAULT", ])
+    if win is not None:
+        make_pseudo_corner(ch)
+        ch.set_tile_type(0, 0, "NULL_CORNER").extra_data = TileExtraData(ch.strs.id("PRBORDER"), 0, 0)
+        ch.create_tile_type("PRNULL")
     # Import tile types
     for tile in d.tiles:
+        if not inside(tile):
+            continue
         tile_type = tile.tile_type()
         if tile.x == 0 and tile.y == 0:
             assert tile_type == "NULL"
@@ -551,7 +904,7 @@ def main():
             tile_type = "NULL_CORNER"
         if tile_type not in ch.tile_type_idx:
             import_tiletype(ch, tile)
-        ti = ch.set_tile_type(tile.x, tile.y, tile_type)
+        ti = ch.set_tile_type(gx(tile.x), gy(tile.y), tile_type)
         prefix, tx, ty = tile.split_name()
         ti.extra_data = TileExtraData(ch.strs.id(prefix), tx, ty)
         for site in tile.sites():
@@ -565,6 +918,18 @@ def main():
     # Import nodes
     seen_nodes = set()
     tt_used_wires = {}
+    def used_in_tile(w):
+        tt = w.tile.tile_type()
+        if tt not in tt_used_wires:
+            tt_used_wires[tt] = w.tile.used_wire_indices()
+        return w.index in tt_used_wires[tt]
+    # --window: a node with a usable wire outside the window is a boundary
+    # node.  It gets one more wire in a border tile and a PARTPIN_IN /
+    # PARTPIN_OUT bel pair on it, so a window build can drive it (an input
+    # from the static design) or consume it (an output to it).  Deferred
+    # until the border tile types exist.
+    boundary = []            # (node_wires, timing_class, canonical name, all wire names, border x, border y)
+    border_records = {}      # (bx, by) -> list of canonical names
     print("Processing nodes...")
     for row in range(d.height):
         # TODO: GND and VCC row connectivity...
@@ -575,71 +940,247 @@ def main():
                 uid = n.unique_index()
                 if uid in seen_nodes:
                     continue
+                seen_nodes.add(uid)
+                if win is not None:
+                    ins = [nw for nw in n.wires if inside(nw.tile)]
+                    if not ins:
+                        continue
+                    outs = [nw for nw in n.wires if not inside(nw.tile) and used_in_tile(nw)]
+                    wires_of_node = ins
+                else:
+                    outs = []
+                    wires_of_node = n.wires
                 if len(n.wires) > 1:
                     node_wires = []
                     node_cap = 0
                     node_res = 0
                     # Add interconnect tiles first for better delay estimates in nextpnr
                     for j in range(2):
-                        for w in n.wires:
+                        for w in wires_of_node:
                             if (w.tile.tile_type() in ("INT", "INT_L", "INT_R")) != (j == 0):
                                 continue
-                            if w.tile.tile_type() not in tt_used_wires:
-                                tt_used_wires[w.tile.tile_type()] = w.tile.used_wire_indices()
                             node_cap += int(w.capacitance() * 1000)
                             node_res += int(w.resistance())
                             # prune wires from nodes that just pass through a tile without connecting to
                             # bels/pips, because nextpnr doesn't care about these
-                            if w.index not in tt_used_wires[w.tile.tile_type()]:
+                            if not used_in_tile(w):
                                 continue
-                            node_wires.append(NodeWire(w.tile.x, w.tile.y, w.index))
-                    if len(node_wires) > 1:
+                            node_wires.append(NodeWire(gx(w.tile.x), gy(w.tile.y), w.index))
+                    is_boundary = bool(outs and node_wires)
+                    if timing_file:
+                        # A node of one wire left is still timed as all of its wires
+                        timing_class = timing_file.node_class([(w.tile.tile_type(), w.name()) for w in n.wires])
+                    else:
                         timing_class = f"node_c{node_cap}_c{node_res}"
-                        ch.add_node(node_wires, timing_class=timing_class)
-                        if timing_class not in seen_node_timings:
+                        if is_boundary or len(node_wires) > 1:
+                            ncls = cal_node_class(n.wires)
+                            if ncls:  # --timing-cal: the node's resistance carries its class's (fall) scale factor
+                                node_res = int(node_res * cal_scale(ncls)[1])
+                                timing_class = f"{timing_class}_cal{ncls}"
+                        if (is_boundary or len(node_wires) > 1) and timing_class not in seen_node_timings:
+                            # only for a node that will exist: a whole-device chipdb stays as it was
                             ch.timing.set_node_class("DEFAULT", timing_class, delay=TimingValue(0), cap=TimingValue(node_cap), res=TimingValue(node_res))
                             seen_node_timings.add(timing_class)
+                    if is_boundary:
+                        ow = outs[0]
+                        bx = min(max(gx(ow.tile.x), 0), chip_w - 1)
+                        by = min(max(gy(ow.tile.y), 0), chip_h - 1)
+                        if (bx, by) == (0, 0):
+                            bx = 1
+                        canon = f"{n.wires[0].tile.name}/{n.wires[0].name()}"
+                        names = [f"{nw.tile.name}/{nw.name()}" for nw in n.wires]
+                        boundary.append((node_wires, timing_class, canon, names, bx, by))
+                        border_records.setdefault((bx, by), []).append(canon)
+                    elif len(node_wires) > 1 or (node_wires and timing_file):
+                        ch.add_node(node_wires, timing_class=timing_class)
                     del node_wires
-                seen_nodes.add(uid)
-    # Stub timing class
-    ch.timing.set_pip_class("DEFAULT", "SITE_NULL", delay=TimingValue(20))
-    # Stub bel timings
-    lut = ch.timing.add_cell_variant("DEFAULT", "SLICE_LUTX")
-    for i in range(1, 6+1):
-        lut.add_comb_arc(f"A{i}", "O6", TimingValue(100, 125))
-        if i <= 5: lut.add_comb_arc(f"A{i}", "O5", TimingValue(120, 150))
-    for i in range(1, 8+1):
-        lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, TimingValue(100, 500), TimingValue(100, 200))
-    lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, TimingValue(100, 600), TimingValue(100, 100))
-    lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, TimingValue(100, 100), TimingValue(100, 100))
-    ff = ch.timing.add_cell_variant("DEFAULT", "SLICE_FFX")
-    ff.add_setup_hold("CK", "CE", ClockEdge.RISING, TimingValue(100, 100), TimingValue(0, 0))
-    ff.add_setup_hold("CK", "SR", ClockEdge.RISING, TimingValue(100, 100), TimingValue(0, 0))
-    ff.add_setup_hold("CK", "D", ClockEdge.RISING, TimingValue(100, 100), TimingValue(200, 200))
-    ff.add_clock_out("CK", "Q", ClockEdge.RISING, TimingValue(300, 350))
-
-    # Load SDF for carry and mux
+    if win is not None:
+        window_map = {"window": list(win), "grid": [chip_w, chip_h], "nodes": {}, "wires": {}}
+        for (bx, by), canons in sorted(border_records.items()):
+            tt = ch.create_tile_type(f"PRBORDER_{bx}_{by}")
+            for k, canon in enumerate(canons):
+                dotted = canon.replace("/", ".")
+                bw = tt.create_wire(dotted, "PARTPIN")
+                bw.flags = -1 # a tile wire, not a site wire
+                for z, (kind, pin, pdir, prefix) in enumerate(((PinType.OUTPUT, "O", PinType.OUTPUT, "PIN"),
+                                                               (PinType.INPUT, "I", PinType.INPUT, "POUT"))):
+                    bel = tt.create_bel(f"{prefix}.{dotted}", "PARTPIN_IN" if prefix == "PIN" else "PARTPIN_OUT", z=2 * k + z)
+                    bel.site = -1
+                    bel.extra_data = BelExtraData(name_in_site=ch.strs.id(f"{prefix}.{dotted}"))
+                    tt.add_bel_pin(bel, pin, dotted, pdir)
+        for by in range(chip_h):
+            for bx in range(chip_w):
+                on_the_ring = bx in (0, chip_w - 1) or by in (0, chip_h - 1)
+                if not on_the_ring or (bx, by) == (0, 0):
+                    continue
+                ti = ch.set_tile_type(bx, by, f"PRBORDER_{bx}_{by}" if (bx, by) in border_records else "PRNULL")
+                ti.extra_data = TileExtraData(ch.strs.id("PRBORDER"), bx, by)
+        for node_wires, timing_class, canon, names, bx, by in boundary:
+            dotted = canon.replace("/", ".")
+            ch.add_node(node_wires + [NodeWire(bx, by, dotted)], timing_class=timing_class)
+            tile = f"X{bx}Y{by}"   # nextpnr's own tile naming is the bare grid position
+            window_map["nodes"][canon] = {"in": f"{tile}/PIN.{dotted}", "out": f"{tile}/POUT.{dotted}",
+                                          "root": f"{names[0]}", "wires": names}
+            for nm in names:
+                window_map["wires"][nm] = canon
+        print(f"--window: {len(boundary)} boundary nodes on {len(border_records)} border tiles", file=sys.stderr)
+        if args.window_map:
+            import json
+            with open(args.window_map, "w") as f:
+                json.dump(window_map, f, indent=1)
     timings_root = xraydb_root
     if "kintex7" in xraydb_root: # TODO: missing
         timings_root = xraydb_root.replace("kintex7", "artix7")
-    if "virtex7" in xraydb_root: # TODO: missing
-        timings_root = xraydb_root.replace("virtex7", "artix7")
-    slicem_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "slicem.sdf"))
-    mux = ch.timing.add_cell_variant("DEFAULT", "SELMUX2_1")
-    import_sdf_timings(mux, slicem_sdf.cells[("SELMUX2_1", "SLICEM/F7BMUX")])
-    carry = ch.timing.add_cell_variant("DEFAULT", "CARRY4")
-    import_sdf_timings(carry, slicem_sdf.cells[("CARRY4", "SLICEM")])
+    if timing_file:
+        # An arc or check the directory lacks is X-Ray's: the carry chain's
+        # (CARRY4 in the SLICEM's SDF, and CARRY4_AX, which has DI, in the CLB
+        # tile's), the F7/F8 muxes', and the LUT-RAM's and shift register's (DI2
+        # and O5 among them).
+        slicem_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "slicem.sdf"))
+        clb_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "CLBLL_L.sdf"))
+        def xray(sdf, cell_type, *insts):
+            return [e for inst in insts if (cell_type, inst) in sdf.cells for e in sdf.cells[(cell_type, inst)].entries]
+        ram = xray(slicem_sdf, "LUT_OR_MEM6LRAM", "SLICEM/A6LUT", "SLICEM") + xray(slicem_sdf, "LUT_OR_MEM5LRAM", "SLICEM/A5LUT", "SLICEM")
+        srl = xray(slicem_sdf, "LUT_OR_MEM6SHFREG", "SLICEM/A6LUT", "SLICEM") + xray(slicem_sdf, "LUT_OR_MEM5SHFREG", "SLICEM/A5LUT", "SLICEM")
+        timing_file.cell_variants(fallback={
+            "CARRY4": xray(slicem_sdf, "CARRY4", "SLICEM") + xray(clb_sdf, "CARRY4_AX", "SLICEL"),
+            "SELMUX2_1": xray(slicem_sdf, "SELMUX2_1", "SLICEM/F7BMUX"),
+            "SLICE_LUTX": ram + srl, "X_LUT_AS_DRAM": ram, "X_LUT_AS_SRL": srl})
+    else:
+        # Stub timing class
+        ch.timing.set_pip_class("DEFAULT", "SITE_NULL", delay=TimingValue(20))
+        if TIMING_CAL is not None and TIMING_CAL.get("site_zero"):
+            ch.timing.set_pip_class("DEFAULT", "SITE_ZERO", delay=TimingValue(0))
+            print(f"--timing-cal site_zero: {sorted(SITE_ZERO_SEEN)}", file=sys.stderr)
+        if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
+            # a stage on pin j costs lut_pin[Aj] beyond its IMUX pip: LUTPIN<j> + the LUT arc (LUT_CAL_BASE) + what nextpnr already
+            # prices in every stage outside the fit's IMUX/wire classes (site exit stub, CLB tile pips): lut_stage_overhead, measured by
+            # comparing nextpnr's SDF with the fit's model on the same routes (runs/2026-11-09-npcal/consist.py); 20 if absent
+            ovh = float(TIMING_CAL.get("lut_stage_overhead", 20))
+            for j in range(1, 7):
+                v = TIMING_CAL["lut_pin"][f"A{j}"]
+                ch.timing.set_pip_class("DEFAULT", f"LUTPIN{j}",
+                    delay=cal_tv(float(v["rise"]) - LUT_CAL_BASE - ovh, float(v["fall"]) - LUT_CAL_BASE - ovh))
+                # a LUT route-through goes from pin j's tile wire straight to O6, skipping the permutation pip and the LUT arc,
+                # and costs the same as a stage on pin j (measured: windows 1 and 2 of 2026-11-05, runs/2026-11-09-npcal/layouts.py)
+                ch.timing.set_pip_class("DEFAULT", f"LUTRT{j}",
+                    delay=cal_tv(float(v["rise"]) - ovh, float(v["fall"]) - ovh))
+        # Stub bel timings. On virtex7 the LUT comb delay and the FF D/CK->Q
+        # figures are replaced by the VC707 Vivado-oracle calibration
+        # (docs/extracted-timing.md): nextpnr's generic guesses of 0.30 ns
+        # clk->Q and 0.20 ns FF hold measured as low by 3x and 2x respectively
+        # against Vivado's own probed paths.
+        is_kintex7 = "xc7k" in args.device
+        lut_delay = TimingValue(45, 124) if is_virtex7 else (KINTEX7_LUT_ARC if is_kintex7 else None)
+        lut5_delay = KINTEX7_LUT5_ARC if is_kintex7 else lut_delay
+        if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
+            lut_delay = lut5_delay = TimingValue(LUT_CAL_BASE, LUT_CAL_BASE)  # the pin-dependent part is on the permutation pips
+        ff_d_setup = TimingValue(34) if is_virtex7 else TimingValue(100, 100)
+        ff_d_hold = TimingValue(87) if is_virtex7 else TimingValue(200, 200)
+        ff_clk_q = TimingValue(100, 303) if is_virtex7 else TimingValue(300, 350)
+        # --timing-cal "clk_q" [min, max] (ps): the flip-flop's clock to out, measured, in place of the stub
+        if TIMING_CAL is not None and "clk_q" in TIMING_CAL:
+            ff_clk_q = TimingValue(int(TIMING_CAL["clk_q"][0]), int(TIMING_CAL["clk_q"][1]))
+        def add_lut_timing(lut):
+            for i in range(1, 6+1):
+                lut.add_comb_arc(f"A{i}", "O6", lut_delay or TimingValue(100, 125))
+                if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut5_delay or TimingValue(120, 150))
+            for i in range(1, 8+1):
+                lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, cal_pair("setup", "WA", TimingValue(100, 500)),
+                    cal_pair("hold", "WA", TimingValue(100, 200)))
+            lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, cal_pair("setup", "WE", TimingValue(100, 600)), cal_pair("hold", "WE", TimingValue(100, 100)))
+            lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
+            # DI2 is the data input of the O6 half of a 32-deep LUT-RAM (RAMD32 at
+            # O6) and of an SRL16E: without a setup check those writes go untimed.
+            lut.add_setup_hold("CLK", "DI2", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
+        add_lut_timing(ch.timing.add_cell_variant("DEFAULT", "SLICE_LUTX"))
+        ff = ch.timing.add_cell_variant("DEFAULT", "SLICE_FFX")
+        # --timing-cal "setup" / "hold" {D, CE, SR} (ps, [min, max]): the flip-flop's, measured, in place of the stubs
+        ff.add_setup_hold("CK", "CE", ClockEdge.RISING, cal_pair("setup", "CE", TimingValue(100, 100)), cal_pair("hold", "CE", TimingValue(0, 0)))
+        ff.add_setup_hold("CK", "SR", ClockEdge.RISING, cal_pair("setup", "SR", TimingValue(100, 100)), cal_pair("hold", "SR", TimingValue(0, 0)))
+        ff.add_setup_hold("CK", "D", ClockEdge.RISING, cal_pair("setup", "D", ff_d_setup), cal_pair("hold", "D", ff_d_hold))
+        ff.add_clock_out("CK", "Q", ClockEdge.RISING, ff_clk_q)
 
-    import_bram_timings(ch.timing, parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "BRAM_L.sdf")))
+        # Load SDF for carry and mux
+        slicem_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "slicem.sdf"))
+        mux = ch.timing.add_cell_variant("DEFAULT", "SELMUX2_1")
+        import_sdf_timings(mux, slicem_sdf.cells[("SELMUX2_1", "SLICEM/F7BMUX")])
+        carry = ch.timing.add_cell_variant("DEFAULT", "CARRY4")
+        import_sdf_timings(carry, slicem_sdf.cells[("CARRY4", "SLICEM")])
+        # The DSP48E1: the arcs through it, from the "dsp48e1" table of --timing-cal (ps, [fast-corner min,
+        # slow-corner max] per pair of buses, read off Vivado's timing arcs). Four variants, chosen by the
+        # cell's USE_MULT and PREG (assign_cell_tags): the multiplier or the adder alone (the A:B, C and
+        # cascade inputs to P, table entries "add:..."), each with the product combinational or in the P
+        # register. With PREG the inputs have a setup time against CLK (the arc plus the register's) and P
+        # and PCOUT come from the clock; the carry cascade out stays combinational, as in the silicon.
+        # Input, M and other registers are not modelled: such a cell keeps the unregistered arcs.
+        # Without the table the cell has no arcs, as before -- and then every path through a multiplier is
+        # one nextpnr does not see: on legend64 it reported 8.3 ns to the product register where Vivado has
+        # 25.5 ns, and that path is the one that failed on the board.
+        if TIMING_CAL is not None and "dsp48e1" in TIMING_CAL:
+            widths = {"A": 30, "B": 18, "C": 48, "D": 25, "PCIN": 48, "CARRYIN": 1, "P": 48, "PCOUT": 48, "CARRYOUT": 4,
+                      "ACOUT": 30, "BCOUT": 18, "CARRYCASCOUT": 1, "CARRYCASCIN": 1, "ACIN": 30, "BCIN": 18}
+            table = TIMING_CAL["dsp48e1"]
+            reg_setup, reg_hold = table.get("preg_setup", [100, 300]), table.get("preg_hold", [0, 200])
+            clk_p = table.get("clk->P", [200, 450])
+            def bits(bus): return [bus + (str(i) if widths[bus] > 1 else "") for i in range(widths[bus])]
+            for name, prefix, preg in (("DSP48E1_DSP48E1", "", False), ("X_DSP_PREG", "", True),
+                                       ("X_DSP_ADD", "add:", False), ("X_DSP_ADD_PREG", "add:", True)):
+                dsp = ch.timing.add_cell_variant("DEFAULT", name)
+                worst_to_p = {}
+                for pair, (lo, hi) in sorted(table.items()):
+                    if "->" not in pair or pair.startswith("clk") or pair.startswith("add:") != bool(prefix):
+                        continue
+                    src, dst = pair[len(prefix):].split("->")
+                    registered = preg and dst in ("P", "PCOUT")
+                    if registered:
+                        worst_to_p[src] = max(worst_to_p.get(src, 0), hi)
+                        continue
+                    for a in bits(src):
+                        for b in bits(dst):
+                            dsp.add_comb_arc(a, b, TimingValue(int(lo), int(hi)))
+                if preg:
+                    for src, hi in sorted(worst_to_p.items()):
+                        for a in bits(src):
+                            dsp.add_setup_hold("CLK", a, ClockEdge.RISING, TimingValue(int(reg_setup[0]), int(hi + reg_setup[1])),
+                                               TimingValue(int(reg_hold[0]), int(reg_hold[1])))
+                    for dst in ("P", "PCOUT"):
+                        for b in bits(dst):
+                            dsp.add_clock_out("CLK", b, ClockEdge.RISING, TimingValue(int(clk_p[0]), int(clk_p[1])))
+        # A LUT-RAM or SRL output also changes on the clock, after a write or a
+        # shift. Those cells take one of these variants (assign_cell_tags in
+        # xilinx.cc): the LUT arcs above plus clock-to-out, the slowest of the four
+        # LUTs in the SDF. They are named after the attribute the packer gives
+        # those cells, which is no cell type, so nothing else picks them up.
+        def sdf_clock_out(celltype, port):
+            arcs = [e for (ct, inst), cell in slicem_sdf.cells.items() if ct == celltype for e in cell.entries
+                    if isinstance(e, parse_sdf.IOPath) and e.from_pin == "CLK" and e.to_pin == port]
+            if not arcs:
+                return None
+            return TimingValue(int(min(min(e.rising.minv, e.falling.minv) for e in arcs)*1000),
+                int(max(max(e.rising.maxv, e.falling.maxv) for e in arcs)*1000))
+        for variant, outputs in (("X_LUT_AS_DRAM", (("O6", "LUT_OR_MEM6LRAM"), ("O5", "LUT_OR_MEM5LRAM"))),
+                                 ("X_LUT_AS_SRL", (("O6", "LUT_OR_MEM6SHFREG"), ("MC31", "LUT_OR_MEM6SHFREG")))):
+            clock_outs = [(port, sdf_clock_out(celltype, port)) for port, celltype in outputs]
+            if any(delay is None for port, delay in clock_outs):
+                continue
+            mem = ch.timing.add_cell_variant("DEFAULT", variant)
+            add_lut_timing(mem)
+            for port, delay in clock_outs:
+                mem.add_clock_out("CLK", port, ClockEdge.RISING, delay)
+
+        import_bram_timings(ch.timing, parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "BRAM_L.sdf")), args.device)
 
     # Import package pins
     for package_name, package in sorted(d.packages.items(), key=lambda x:x[0]):
         pkg = ch.create_package(package_name)
         for pin, site in sorted(package.pin_map.items(), key=lambda x:x[0]):
             site_data = d.sites_by_name[site]
+            if not inside(site_data.tile):
+                continue
             bel_name = gen_bel_name(site_data, "PAD")
-            tile_type = ch.tile_type_at(site_data.tile.x, site_data.tile.y)
-            pkg.create_pad(pin, f"X{site_data.tile.x}Y{site_data.tile.y}",
+            tile_type = ch.tile_type_at(gx(site_data.tile.x), gy(site_data.tile.y))
+            pkg.create_pad(pin, f"X{gx(site_data.tile.x)}Y{gy(site_data.tile.y)}",
             f"{site_data.rel_name()}.{bel_name}",
             "", 0) # TODO: bank
     # Report the bitstream-representation census.  A non-zero "no bits" count
@@ -654,6 +1195,11 @@ def main():
           file=sys.stderr)
     for t, c in sorted(nobits_by_tiletype.items(), key=lambda kv: -kv[1])[:10]:
         print("    no bits: %-28s %6d pips" % (t, c), file=sys.stderr)
+    if timing_file:
+        timing_file.report(sys.stderr)
+    # X-Ray's delays alone (no --timing, which brings its own grades, and no --timing-cal, fitted on one grade)
+    if not timing_file and TIMING_CAL is None:
+        add_speed_grades(ch, path.basename(path.normpath(xraydb_root)), args.device)
     ch.write_bba(args.bba)
 
 if __name__ == '__main__':

@@ -129,15 +129,6 @@ Returns a delimiter that can be used to build up bel, wire and pip names out of 
 
 *BaseArch default: returns ' '*
 
-Cell Methods
------------
-
-### CellTypeRangeT getCellTypes() const
-
-Get list of cell types that this architecture accepts.
-
-*BaseArch default: returns list derived from bel types set up by `init_cell_types()`*
-
 Bel Methods
 -----------
 
@@ -220,6 +211,15 @@ Return the type of a given bel.
 Should this bel be hidden from utilities?
 
 *BaseArch default: returns false*
+
+### BelId getBelUtilisationBel(BelId bel) const
+
+The bel that a cell placed on this bel counts on in the device utilisation.
+Two bels that are one resource of the device (a 5-input LUT inside a 6-input
+LUT) return the same bel, and that resource counts once however many cells
+it holds.
+
+*BaseArch default: returns bel*
 
 ### BelAttrsRangeT getBelAttrs(BelId bel) const
 
@@ -531,7 +531,7 @@ result, and for that estimate it is considered more acceptable to return a
 slightly too high result and it is considered less acceptable to return a
 too low result (thus "low upper bound").
 
-### delay\_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
+### delay\_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const
 
 Return a reasonably good estimate for the total `maxDelay()` delay for the
 given arc. This should return a low upper bound for the fastest route for that arc.
