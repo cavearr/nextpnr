@@ -1452,3 +1452,139 @@ TEST_F(XilinxFasmKintex7GtxTest, a_qpll_parameter_that_is_given_is_written)
     EXPECT_EQ(written("QPLL_FBDIV[9:0]"), "0101110000");
     EXPECT_EQ(written("QPLL_FBDIV_RATIO[0]"), "1");
 }
+
+TEST_F(XilinxFasmTest, cached_pip_unavail_flags_match_tile_routing_rules)
+{
+    dict<PseudoPipKey, std::vector<std::string>> ref_pseudo_pips;
+    xlnx_build_pseudo_pip_config(ctx, ref_pseudo_pips);
+
+    auto ref_unavail = [&](PipId pip, bool has_bufr, bool tile_has_bound_bufgctrl) {
+        if (xil->pcie_skips_the_delay(pip))
+            return true;
+        const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
+        const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
+        const auto &tile_data = chip_tile_info(ctx->chip_info, pip.tile);
+        const IdString tt(tile_data.type_name);
+        const std::string tts = tt.str(ctx);
+        const IdString src(tile_data.wires[pip_data.src_wire].name);
+        const IdString dst(tile_data.wires[pip_data.dst_wire].name);
+        const std::string &ss = src.str(ctx);
+        const std::string &ds = dst.str(ctx);
+        if (!has_bufr &&
+            (ds.find("CK_BUFRCLK") != std::string::npos || ds.find("RCLK_BEFORE_DIV") != std::string::npos ||
+             ds.find("RCLK_OUT") != std::string::npos || ds.find("RCLK2RCLK") != std::string::npos))
+            return true;
+        if (tts.rfind("CLK_BUFG_TOP_R", 0) == 0 || tts.rfind("CLK_BUFG_BOT_R", 0) == 0) {
+            if (!tile_has_bound_bufgctrl)
+                return true;
+            if (ds.rfind("CLK_BUFG_BUFGCTRL", 0) == 0 && ds.size() >= 2 && ds.compare(ds.size() - 2, 2, "_O") == 0 &&
+                ss.rfind("CLK_BUFG_BUFGCTRL", 0) == 0 &&
+                ((ss.size() >= 3 && ss.compare(ss.size() - 3, 3, "_I0") == 0) ||
+                 (ss.size() >= 3 && ss.compare(ss.size() - 3, 3, "_I1") == 0)))
+                return true;
+        }
+        if (uint32_t(extra_data.pip_config) & PIP_CFG_NO_BITS) {
+            bool writer_emits_nothing = false;
+            if (tts == "DSP_L" || tts == "DSP_R") {
+                writer_emits_nothing = true;
+            } else if (tts == "RIOI3_SING" || tts == "LIOI3_SING" || tts == "RIOI_SING") {
+                writer_emits_nothing = (ss.find("IMUX") != std::string::npos || ss.find("CTRL0") != std::string::npos) &&
+                                       ds.find("CLK") == std::string::npos;
+            }
+            if (!writer_emits_nothing && !ref_pseudo_pips.count(PseudoPipKey{tt, dst, src}))
+                return true;
+        }
+        return false;
+    };
+
+    // Pick one representative tile per tile type.
+    std::vector<int> rep_tile(ctx->chip_info->tile_types.ssize(), -1);
+    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+        int t = ctx->chip_info->tile_insts[tile].type;
+        if (rep_tile[t] == -1)
+            rep_tile[t] = tile;
+    }
+
+    int bufg_tile = -1;
+    int checked_without_bufr = 0;
+    for (int tile : rep_tile) {
+        if (tile < 0)
+            continue;
+        const auto &tile_data = chip_tile_info(ctx->chip_info, tile);
+        const std::string tts = IdString(tile_data.type_name).str(ctx);
+        if (bufg_tile < 0 && (tts.rfind("CLK_BUFG_TOP_R", 0) == 0 || tts.rfind("CLK_BUFG_BOT_R", 0) == 0))
+            bufg_tile = tile;
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const PipId pip(tile, i);
+            if (tile_data.pips[i].flags != PIP_TILE_ROUTING)
+                continue;
+            ASSERT_EQ(ctx->checkPipAvail(pip), !ref_unavail(pip, false, false)) << tts << " pip=" << i;
+            checked_without_bufr++;
+        }
+    }
+    EXPECT_GT(checked_without_bufr, 1000);
+    ASSERT_GE(bufg_tile, 0);
+
+    // Add a BUFR cell and bind one BUFGCTRL inside bufg_tile, then refresh cached BUFR state.
+    ctx->createCell(ctx->id("test_bufr"), id_BUFR_BUFR);
+    EXPECT_TRUE(xil->refresh_design_has_bufr());
+    BelId bufg_bel;
+    const auto &bt_data = chip_tile_info(ctx->chip_info, bufg_tile);
+    for (int i = 0; i < bt_data.bels.ssize(); i++) {
+        if (ctx->getBelType(BelId(bufg_tile, i)) == id_BUFGCTRL) {
+            bufg_bel = BelId(bufg_tile, i);
+            break;
+        }
+    }
+    ASSERT_NE(bufg_bel, BelId());
+    CellInfo *bufg_cell = ctx->createCell(ctx->id("test_bufg"), id_BUFGCTRL);
+    ctx->bindBel(bufg_bel, bufg_cell, STRENGTH_LOCKED);
+
+    // Check every representative tile plus every CLK_BUFG_{TOP,BOT}_R instance (including any
+    // unbound tile sharing bufg_tile's type) so binding state cannot leak across instances.
+    std::vector<int> tiles_to_check;
+    std::vector<uint8_t> queued(ctx->chip_info->tile_insts.ssize(), 0);
+    for (int tile : rep_tile) {
+        if (tile >= 0 && !queued[tile]) {
+            queued[tile] = 1;
+            tiles_to_check.push_back(tile);
+        }
+    }
+    int other_bufg_tiles = 0;
+    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+        const auto &td = chip_tile_info(ctx->chip_info, tile);
+        const std::string tts = IdString(td.type_name).str(ctx);
+        const bool is_bufg_r = tts.rfind("CLK_BUFG_TOP_R", 0) == 0 || tts.rfind("CLK_BUFG_BOT_R", 0) == 0;
+        if (!is_bufg_r)
+            continue;
+        if (!queued[tile]) {
+            queued[tile] = 1;
+            tiles_to_check.push_back(tile);
+        }
+        if (tile != bufg_tile)
+            other_bufg_tiles++;
+    }
+    EXPECT_GT(other_bufg_tiles, 0);
+
+    for (int tile : tiles_to_check) {
+        const auto &tile_data = chip_tile_info(ctx->chip_info, tile);
+        const bool is_bound = (tile == bufg_tile);
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const PipId pip(tile, i);
+            if (tile_data.pips[i].flags != PIP_TILE_ROUTING)
+                continue;
+            ASSERT_EQ(ctx->checkPipAvail(pip), !ref_unavail(pip, true, is_bound))
+                    << IdString(tile_data.type_name).str(ctx) << " tile=" << tile << " pip=" << i;
+        }
+    }
+
+    // Unbinding the BUFGCTRL must immediately restore unavailability on bufg_tile.
+    ctx->unbindBel(bufg_bel);
+    for (int i = 0; i < bt_data.pips.ssize(); i++) {
+        const PipId pip(bufg_tile, i);
+        if (bt_data.pips[i].flags != PIP_TILE_ROUTING)
+            continue;
+        ASSERT_EQ(ctx->checkPipAvail(pip), !ref_unavail(pip, true, false))
+                << IdString(bt_data.type_name).str(ctx) << " unbound pip=" << i;
+    }
+}

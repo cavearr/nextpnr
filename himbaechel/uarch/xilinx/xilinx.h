@@ -20,6 +20,7 @@
 #ifndef HIMBAECHEL_XILINX_H
 #define HIMBAECHEL_XILINX_H
 
+#include <atomic>
 #include <iosfwd>
 #include "extra_data.h"
 #include "himbaechel_api.h"
@@ -191,11 +192,14 @@ struct XilinxImpl : HimbaechelAPI
     void index_carry4_runs();
 
     // Pips
-    // Lazily-built copy of fasm.cc's pseudo-pip table, so is_pip_unavail can
-    // tell "no bits, and no hand-written fasm either" (a trap) from "no bits,
-    // but fasm.cc emits it anyway" (fine).  Built once on first use.
-    mutable dict<PseudoPipKey, std::vector<std::string>> pseudo_pip_config;
-    mutable bool pseudo_pip_keys_valid = false;
+    // Per-tile-type bitmask caching the static PIP_TILE_ROUTING predicates of is_pip_unavail(),
+    // avoiding string scans and pseudo-pip hash lookups on the router hot path.
+    // Empty inner vector means no pip in that tile type carries any flag.
+    static constexpr uint8_t PIP_UNAVAIL_ALWAYS = 0x01;
+    static constexpr uint8_t PIP_NEEDS_BUFR = 0x02;
+    static constexpr uint8_t PIP_NEEDS_BOUND_BUFGCTRL = 0x04;
+    std::vector<std::vector<uint8_t>> tile_pip_unavail_flags;
+    void init_pip_unavail_flags();
     bool is_pip_unavail(PipId pip) const;
     // The input delay of the PCIe hard block (xilinx.cc, init_pcie_input_delay).  Each PCIE_2_1 input
     // reaches its pin in a PCIE_INT_INTERFACE tile either directly (IMUX -> OUT) or through a delay
@@ -234,8 +238,10 @@ struct XilinxImpl : HimbaechelAPI
     // (RCLK_BEFORE_DIV -> RCLK_OUT -> RCLK2RCLK -> CK_BUFRCLK) runs through a
     // BUFR, so those wires are a buffer's output rather than general routing.
     // Cached: is_pip_unavail is on the router's hot path.
-    mutable bool design_has_bufr = false;
-    mutable bool design_has_bufr_valid = false;
+    // -1 = unknown, 0 = no BUFR in design, 1 = design has at least one BUFR.
+    // Atomic and eagerly populated in preRoute() before router2 spawns worker threads.
+    mutable std::atomic<int8_t> design_has_bufr_state{-1};
+    bool refresh_design_has_bufr() const;
     IdString idelmux_name; // the mux of an HP ILOGIC between the pad and its delay
     // Both inline, as on main: the router asks for every pip it explores.  Without -o pr-reserve and -o pr-window
     // they are the one is_pip_unavail call; those options' rules are out of line (pr_window.cc).
